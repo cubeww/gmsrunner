@@ -1,0 +1,21 @@
+# Build outputs
+/build/
+/out/
+/cmake-build-*/
+
+# Reference corpus & decompilations (local only)
+/references/
+
+# IDE & editor files
+/.vs/
+/.vscode/
+/.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+compile_commands.json
+
+# OS artifacts
+.DS_Store
+Thumbs.db

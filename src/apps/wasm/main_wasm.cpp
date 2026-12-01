@@ -1,0 +1,183 @@
+#include "core/log.h"
+#include "gfx/gl_state.h"
+#include "gfx/renderer_2d.h"
+#include "platform/sdl_host.h"
+#include "platform/vfs.h"
+#include "runtime/game_runtime.h"
+#include "wad/wad_loader.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <memory>
+#include <string>
+
+namespace {
+
+// Persisted across emscripten_set_main_loop_arg ticks.
+struct WasmRuntimeState {
+    gms::SdlHost host;
+    gms::GLStateCache gl;
+    gms::VirtualFileSystem vfs;
+    gms::GameData game_data;
+    gms::Renderer2D renderer;
+    gms::GameRuntime runtime;
+    bool game_loaded = false;
+    double step_accumulator = 0.0;
+};
+
+std::unique_ptr<WasmRuntimeState> g_state;
+
+void forward_host_event(const gms::HostEvent& ev, gms::InputState& input) {
+    switch (ev.type) {
+        case gms::HostEventType::KeyDown:
+            input.on_key_down(ev.keycode, ev.repeat);
+            break;
+        case gms::HostEventType::KeyUp:
+            input.on_key_up(ev.keycode);
+            break;
+        case gms::HostEventType::MouseMove:
+            input.on_mouse_move(ev.mouse_x, ev.mouse_y);
+            break;
+        case gms::HostEventType::MouseButtonDown:
+            input.on_mouse_move(ev.mouse_x, ev.mouse_y);
+            input.on_mouse_button_down(ev.mouse_button);
+            break;
+        case gms::HostEventType::MouseButtonUp:
+            input.on_mouse_move(ev.mouse_x, ev.mouse_y);
+            input.on_mouse_button_up(ev.mouse_button);
+            break;
+        case gms::HostEventType::MouseWheel:
+            input.on_mouse_wheel(ev.wheel_y);
+            break;
+    }
+}
+
+bool try_load_preloaded_game(WasmRuntimeState& state, const char* path_arg) {
+    using namespace gms;
+
+    std::filesystem::path candidate;
+    if (path_arg != nullptr && path_arg[0] != '\0') {
+        candidate = path_from_utf8(path_arg);
+    } else if (std::filesystem::exists("/game/data.win")) {
+        candidate = "/game/data.win";
+    } else if (std::filesystem::exists("/game/game.unx")) {
+        candidate = "/game/game.unx";
+    } else if (std::filesystem::exists("/game/game.ios")) {
+        candidate = "/game/game.ios";
+    } else {
+        return false;
+    }
+
+    if (const Status s = state.vfs.mount_bundle(candidate); !s) {
+        log_error("wasm", s.error().message);
+        return false;
+    }
+    auto loaded = load_game_data(state.vfs);
+    if (!loaded) {
+        log_error("wasm", loaded.error().message);
+        return false;
+    }
+    state.game_data = std::move(loaded.value());
+
+    if (const Status s = state.renderer.init(state.game_data); !s) {
+        log_error("wasm", s.error().message);
+        return false;
+    }
+
+    RuntimeConfig cfg{};
+    cfg.headless = false;
+    cfg.enable_audio_device = true;
+    if (const Status s = state.runtime.init(state.game_data, &state.renderer, cfg); !s) {
+        log_error("wasm", s.error().message);
+        return false;
+    }
+
+    HostWindowBridge bridge{};
+    bridge.set_caption = [&state](const std::string& cap) { state.host.set_window_title(cap); };
+    bridge.set_size = [&state](int w, int h) { state.host.set_window_size(w, h); };
+    bridge.set_fullscreen = [&state](bool fs) { state.host.set_fullscreen(fs); };
+    bridge.is_fullscreen = [&state]() { return state.host.is_fullscreen(); };
+    bridge.get_width = [&state]() { return state.host.window_width(); };
+    bridge.get_height = [&state]() { return state.host.window_height(); };
+    state.runtime.set_window_bridge(std::move(bridge));
+
+    state.host.set_event_callback([&state](const HostEvent& ev) {
+        forward_host_event(ev, state.runtime.input());
+    });
+
+    if (const Status s = state.runtime.start_game(); !s) {
+        log_error("wasm", s.error().message);
+        return false;
+    }
+
+    state.game_loaded = true;
+    log_info("wasm", log_format("Started game: %s", state.game_data.gen8.game_name.c_str()));
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    using namespace gms;
+
+    g_state = std::make_unique<WasmRuntimeState>();
+
+    WindowConfig config{};
+    config.title = "gmsrunner (WebAssembly)";
+    config.width = 960;
+    config.height = 540;
+    config.resizable = true;
+    config.escape_quits = false;
+
+    if (const Status s = g_state->host.initialize(config); !s) {
+        log_error("wasm", s.error().message);
+        return 1;
+    }
+
+    const GLContextInfo info = g_state->gl.query_context_info();
+    log_info("gfx", log_format("GL Vendor:   %s", info.vendor.c_str()));
+    log_info("gfx", log_format("GL Renderer: %s", info.renderer.c_str()));
+    log_info("gfx", log_format("GL Version:  %s", info.version.c_str()));
+    log_info("gfx", log_format("GLSL:        %s", info.glsl_version.c_str()));
+
+    const char* path_arg = (argc >= 2) ? argv[1] : nullptr;
+    try_load_preloaded_game(*g_state, path_arg);
+
+    g_state->host.run_loop([](const FrameInfo& frame) -> bool {
+        auto& st = *g_state;
+        if (!st.game_loaded) {
+            st.gl.set_viewport(0, 0, frame.drawable_width, frame.drawable_height);
+            const float pulse = 0.5f + 0.5f * static_cast<float>(std::sin(frame.elapsed_seconds * 1.5));
+            st.gl.set_clear_color(0.08f, 0.10f + 0.08f * pulse, 0.16f + 0.10f * pulse, 1.0f);
+            st.gl.clear(true, false, false);
+            return true;
+        }
+
+        st.runtime.update_room_mouse_coords(frame.drawable_width, frame.drawable_height);
+
+        const double step_dt = 1.0 / std::max(1.0, st.runtime.target_fps());
+        if (frame.frame_index == 0u) {
+            if (const Status s = st.runtime.step_frame(step_dt); !s) {
+                log_error("wasm", s.error().message);
+                return false;
+            }
+        } else {
+            st.step_accumulator += std::min(frame.dt_seconds, 0.1);
+            int steps = 0;
+            while (st.step_accumulator >= step_dt && steps < 4 && !st.runtime.is_game_ended()) {
+                if (const Status s = st.runtime.step_frame(step_dt); !s) {
+                    log_error("wasm", s.error().message);
+                    return false;
+                }
+                st.step_accumulator -= step_dt;
+                ++steps;
+            }
+        }
+
+        st.runtime.render_frame(frame.drawable_width, frame.drawable_height);
+        return !st.runtime.is_game_ended();
+    });
+
+    return 0;
+}

@@ -1,0 +1,341 @@
+#pragma once
+
+#include "core/result.h"
+#include "vm/instruction.h"
+#include "vm/rvalue.h"
+#include "vm/yy_object.h"
+#include "wad/game_data.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace gms {
+
+class Vm;
+
+// Native signature for builtins and @@...@@ compiler intrinsics.
+using BuiltinFn = RValue (*)(
+    Vm& vm,
+    YYObjectBase* self,
+    YYObjectBase* other,
+    const RValue* args,
+    std::size_t argc);
+
+using DebugMessageCallback = std::function<void(std::string_view)>;
+using ExtraBuiltinReadFn = bool (*)(
+    void* user_data,
+    std::string_view name,
+    YYObjectBase* target,
+    std::int32_t array_idx,
+    RValue& out);
+using ExtraBuiltinWriteFn = bool (*)(
+    void* user_data,
+    std::string_view name,
+    YYObjectBase* target,
+    std::int32_t array_idx,
+    const RValue& val);
+using RoomLoadedCallback = std::function<void(std::int32_t room_index)>;
+
+struct TryHandler {
+    std::int32_t catch_ip = -1;
+    std::int32_t finally_ip = -1;
+    std::size_t stack_depth = 0;
+    std::size_t env_depth = 0;
+    YYObjectBase* saved_self = nullptr;
+    YYObjectBase* saved_other = nullptr;
+    bool in_catch_entry = false;
+    bool armed_finally_from_catch = false;
+};
+
+struct EnvFrame {
+    YYObjectBase* saved_self = nullptr;
+    YYObjectBase* saved_other = nullptr;
+    std::vector<YYObjectBase*> targets;
+    std::size_t cursor = 0;
+};
+
+struct CallFrame {
+    std::uint32_t code_id = 0;
+    std::uint32_t blob_index = 0;
+    std::uint32_t ip = 0;
+    std::uint32_t end_ip = 0;
+    YYObjectBase* self = nullptr;
+    YYObjectBase* other = nullptr;
+    std::size_t stack_base = 0;
+    std::size_t env_base = 0;
+    std::vector<RValue> args;
+    std::unordered_map<std::string, RValue> locals;
+    std::vector<TryHandler> try_stack;
+    bool is_constructor = false;
+    std::int32_t event_owner_obj = -1;
+    std::int32_t event_type = -1;
+    std::int32_t event_subtype = -1;
+};
+
+class Vm {
+public:
+    Vm();
+    ~Vm();
+
+    Vm(const Vm&) = delete;
+    Vm& operator=(const Vm&) = delete;
+
+    // Links bytecode, interns strings, binds builtins & intrinsics.
+    Status init(const GameData& data);
+
+    // Register a custom or built-in function by name (can be called before or after init).
+    void register_builtin(std::string_view name, BuiltinFn fn);
+
+    void set_debug_callback(DebugMessageCallback cb) { debug_cb_ = std::move(cb); }
+    void emit_debug_message(std::string_view msg);
+
+    void set_user_data(void* ptr) noexcept { user_data_ = ptr; }
+    [[nodiscard]] void* user_data() const noexcept { return user_data_; }
+    void set_extra_builtin_hooks(ExtraBuiltinReadFn read_fn, ExtraBuiltinWriteFn write_fn) noexcept {
+        extra_read_fn_ = read_fn;
+        extra_write_fn_ = write_fn;
+    }
+    void set_room_loaded_callback(RoomLoadedCallback cb) { room_loaded_cb_ = std::move(cb); }
+
+    // Headless / Runtime lifecycle
+    Status start_game();
+    Status load_room(std::int32_t room_index);
+    Status step_frame();
+
+    // Direct code execution
+    Result<RValue> execute_code(
+        std::uint32_t code_id,
+        YYObjectBase* self,
+        YYObjectBase* other,
+        const RValue* args = nullptr,
+        std::size_t argc = 0,
+        bool is_constructor = false,
+        std::int32_t event_owner_obj = -1,
+        std::int32_t event_type = -1,
+        std::int32_t event_subtype = -1);
+
+    // Input simulation for headless verification (also populated by SDL in Phase 3)
+    void inject_key_press(std::int32_t vk);
+    void set_key_down(std::int32_t vk, bool down);
+    bool is_key_down(std::int32_t vk) const;
+
+    // World / Instance management API (used by builtins and Phase 3 runtime)
+    InstanceObject* create_instance(
+        double x,
+        double y,
+        std::int32_t object_index,
+        std::int32_t forced_id = -1,
+        bool run_create_events = true,
+        std::int32_t creation_code_id = -1,
+        std::int32_t pre_create_code_id = -1);
+    void destroy_instance(InstanceObject* inst, bool run_destroy_event = true);
+    InstanceObject* find_instance_by_id(std::int32_t instance_id) const;
+    InstanceObject* find_first_instance_of(std::int32_t object_index) const;
+    std::vector<InstanceObject*> find_all_instances_of(std::int32_t object_index) const;
+    bool is_object_or_ancestor(std::int32_t child_obj, std::int32_t target_obj) const noexcept;
+
+    // Event dispatch
+    bool has_event(std::int32_t object_index, std::int32_t event_type, std::int32_t subtype) const;
+    Status perform_event_on_instance(
+        InstanceObject* inst,
+        InstanceObject* other,
+        std::int32_t event_type,
+        std::int32_t subtype);
+    Status perform_event_all(std::int32_t event_type, std::int32_t subtype);
+    Status perform_inherited_event();
+    void flush_destroyed_instances();
+    void advance_frame_counter() noexcept { ++frame_counter_; }
+    [[nodiscard]] std::uint64_t frame_counter() const noexcept { return frame_counter_; }
+    void clear_all_instances();
+
+    // Exception mechanism (used by @@try_hook@@, @@throw@@, runtime errors)
+    void try_hook(std::int32_t catch_byte_off, std::int32_t finally_byte_off);
+    void try_unhook();
+    void finish_catch();
+    void finish_finally();
+    void throw_value(RValue value);
+    void throw_runtime_error(std::string_view message);
+
+    // Static scope helpers
+    StaticObject* get_or_create_static_scope(std::uint32_t code_id);
+    StaticObject* current_static_scope();
+    CallFrame* current_frame() noexcept { return frames_.empty() ? nullptr : &frames_.back(); }
+    const CallFrame* current_frame() const noexcept { return frames_.empty() ? nullptr : &frames_.back(); }
+
+    // Accessors for intrinsics & builtins
+    const GameData& game_data() const noexcept { return *data_; }
+    const LinkedProgram& program() const noexcept { return program_; }
+    GcHeap& heap() noexcept { return heap_; }
+    GlobalScope& global_scope() noexcept { return global_; }
+    const std::vector<std::unique_ptr<InstanceObject>>& instances() const noexcept { return instances_; }
+
+    // Global runtime properties
+    double math_epsilon() const noexcept { return math_epsilon_; }
+    void set_math_epsilon(double eps) noexcept { math_epsilon_ = eps; }
+    std::int64_t current_array_owner() const noexcept { return current_array_owner_; }
+    bool cow_enabled() const noexcept { return data_ != nullptr && data_->profile.compat.copy_on_write_enabled; }
+
+    std::int32_t current_room() const noexcept { return current_room_index_; }
+    std::int32_t pending_room_goto() const noexcept { return pending_room_goto_; }
+    std::int32_t consume_pending_room_goto() noexcept {
+        const std::int32_t r = pending_room_goto_;
+        pending_room_goto_ = -1;
+        return r;
+    }
+    double room_width() const noexcept { return room_width_; }
+    double room_height() const noexcept { return room_height_; }
+    double room_speed() const noexcept { return room_speed_; }
+    bool room_persistent() const noexcept { return room_persistent_; }
+    void request_room_goto(std::int32_t room_index) noexcept { pending_room_goto_ = room_index; }
+    void request_game_restart() noexcept { game_restart_requested_ = true; }
+    bool consume_game_restart() noexcept {
+        const bool r = game_restart_requested_;
+        game_restart_requested_ = false;
+        return r;
+    }
+    void request_game_end() noexcept { game_ended_ = true; }
+    bool is_game_ended() const noexcept { return game_ended_; }
+
+    double score() const noexcept { return score_; }
+    void set_score(double v) noexcept { score_ = v; }
+    double lives() const noexcept { return lives_; }
+    void set_lives(double v);
+    double health() const noexcept { return health_; }
+    void set_health(double v);
+
+    // Resolve an RValue (struct, instance, global, object asset ref, or instance id) to YYObjectBase*
+    YYObjectBase* resolve_object_target(const RValue& val, YYObjectBase* current_self) const;
+
+    // Trigger cycle collection safely using all active VM roots
+    std::size_t collect_gc_cycles();
+
+    // Invoke a callable value (MethodObject, Function Ref, or code/script index) synchronously
+    Result<RValue> call_value(
+        const RValue& callee,
+        YYObjectBase* receiver_self,
+        YYObjectBase* caller_self,
+        const RValue* args,
+        std::size_t argc,
+        bool is_constructor = false);
+
+private:
+    Status run_loop(std::size_t target_frame_depth);
+    void rebind_func_builtins();
+
+    std::int32_t resolve_byte_offset_to_ip(std::uint32_t blob_index, std::int32_t byte_off) const noexcept;
+
+    // Stack helpers
+    void push(RValue v) { stack_.push_back(std::move(v)); }
+    RValue pop();
+    const RValue& peek(std::size_t from_top = 0) const;
+
+    // Variable & built-in property dispatch
+    bool read_builtin_var(std::string_view name, YYObjectBase* target, std::int32_t array_idx, RValue& out);
+    bool write_builtin_var(std::string_view name, YYObjectBase* target, std::int32_t array_idx, const RValue& val);
+
+    RValue read_var_op(const VmInstruction& insn, CallFrame& frame);
+    void write_var_op(const VmInstruction& insn, CallFrame& frame);
+
+    RValue read_from_target(
+        std::int32_t inst_type,
+        YYObjectBase* explicit_obj,
+        std::string_view var_name,
+        bool has_array_index,
+        std::int32_t array_index,
+        CallFrame& frame);
+    void write_to_target(
+        std::int32_t inst_type,
+        YYObjectBase* explicit_obj,
+        std::string_view var_name,
+        bool has_array_index,
+        std::int32_t array_index,
+        RValue value,
+        CallFrame& frame);
+
+    // Array helpers
+    RefArray* prepare_array_for_write(RValue& slot);
+
+    // Exception unwinding
+    bool unwind_exception_internal(std::size_t min_frame_depth);
+
+    // Collision helper for Step collision events
+    void dispatch_collisions();
+    bool instances_collide_bbox(const InstanceObject& a, const InstanceObject& b) const;
+
+    // Find event actions on object hierarchy (returns owning object index & code IDs)
+    bool find_event_handlers(
+        std::int32_t start_object_index,
+        std::int32_t event_type,
+        std::int32_t subtype,
+        std::int32_t& out_owner_obj,
+        std::vector<std::int32_t>& out_code_ids) const;
+
+    const GameData* data_ = nullptr;
+    LinkedProgram program_{};
+    GcHeap heap_{};
+    GlobalScope global_{};
+
+    std::vector<RefString*> interned_strings_;
+    std::vector<StaticObject*> static_scopes_;
+    std::vector<std::int32_t> object_parent_;
+
+    std::unordered_map<std::string, BuiltinFn> builtin_registry_;
+    std::vector<BuiltinFn> func_builtins_;
+
+    std::vector<RValue> stack_;
+    std::vector<CallFrame> frames_;
+    std::vector<EnvFrame> env_stack_;
+
+    // Exception unwinding state
+    bool unwinding_exception_ = false;
+    bool exception_pending_dispatch_ = false;
+    bool unhandled_exception_ = false;
+    RValue current_exception_{};
+    std::string unhandled_error_message_;
+
+    // Array/CoW state
+    std::int64_t current_array_owner_ = 0;
+    RefArray* saved_array_container_ = nullptr;
+    RefArray* current_array_container_ = nullptr;
+
+    // World state
+    std::vector<std::unique_ptr<InstanceObject>> instances_;
+    std::unordered_map<std::int32_t, InstanceObject*> id_to_instance_;
+    std::int32_t next_instance_id_ = 100001;
+
+    std::int32_t current_room_index_ = -1;
+    std::int32_t pending_room_goto_ = -1;
+    double room_width_ = 640.0;
+    double room_height_ = 480.0;
+    double room_speed_ = 60.0;
+    bool room_persistent_ = false;
+    bool first_room_loaded_ = false;
+    bool game_ended_ = false;
+    bool game_restart_requested_ = false;
+
+    void* user_data_ = nullptr;
+    ExtraBuiltinReadFn extra_read_fn_ = nullptr;
+    ExtraBuiltinWriteFn extra_write_fn_ = nullptr;
+    RoomLoadedCallback room_loaded_cb_;
+
+    double math_epsilon_ = kDefaultMathEpsilon;
+    double score_ = 0.0;
+    double lives_ = -1.0;
+    double health_ = 100.0;
+    std::uint64_t frame_counter_ = 0;
+
+    // Input state
+    std::unordered_set<std::int32_t> held_keys_;
+    std::vector<std::int32_t> queued_key_presses_;
+
+    DebugMessageCallback debug_cb_;
+};
+
+} // namespace gms
