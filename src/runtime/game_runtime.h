@@ -2,19 +2,33 @@
 
 #include "audio/audio_engine.h"
 #include "core/result.h"
+#include "gfx/d3d_model.h"
 #include "gfx/renderer_2d.h"
+#include "runtime/asset_manager.h"
+#include "runtime/collision.h"
+#include "runtime/ds_manager.h"
+#include "runtime/file_ini_manager.h"
 #include "runtime/input_state.h"
+#include "runtime/motion_planning.h"
+#include "runtime/particle_system.h"
+#include "runtime/path_manager.h"
+#include "runtime/timeline_manager.h"
 #include "vm/vm.h"
 #include "wad/game_data.h"
 
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <random>
+#include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace gms {
+
+class VirtualFileSystem;
 
 struct ActiveView {
     bool visible = false;
@@ -30,7 +44,9 @@ struct ActiveView {
     double vborder = 32.0;
     double hspeed = -1.0;
     double vspeed = -1.0;
+    double angle = 0.0;
     std::int32_t follow_object = -1;
+    std::int32_t surface_id = -1;
 };
 
 struct ActiveBackground {
@@ -45,15 +61,60 @@ struct ActiveBackground {
     double vspeed = 0.0;
     bool stretch = false;
     double alpha = 1.0;
+    double xscale = 1.0;
+    double yscale = 1.0;
+    std::uint32_t blend = 0xFFFFFFu;
+};
+
+struct RuntimeTile {
+    std::int32_t id = 0;
+    RoomTile tile{};
+    bool visible = true;
+    bool alive = true;
+    float alpha = static_cast<float>(tile.color >> 24u) / 255.0f;
+    void set_alpha(float value) noexcept;
+};
+
+struct SavedRoom {
+    std::string caption, code;
+    std::int32_t width = 0, height = 0, speed = 0;
+    bool persistent = false, show_color = false, view_enabled = false;
+    std::uint32_t color = 0;
+    std::array<ActiveView, 8> views{};
+    std::array<ActiveBackground, 8> backgrounds{};
+    std::vector<RuntimeTile> tiles;
+    std::vector<InstanceHandle> instances;
+};
+
+struct HighscoreEntry {
+    std::string name = "<nobody>";
+    double score = 0.0;
+};
+
+struct LegacyGameDisplay {
+    bool show_score = true, score_caption_set = false, show_lives = false, show_health = false;
+    std::string score_caption, lives_caption, health_caption = "Health: ";
+    std::int32_t cursor_subimage = 0;
+    bool draw_automatic = true;
 };
 
 struct HostWindowBridge {
     std::function<void(const std::string&)> set_caption;
     std::function<void(int, int)> set_size;
+    std::function<void(int, int)> set_position;
+    std::function<void()> center;
     std::function<void(bool)> set_fullscreen;
     std::function<bool()> is_fullscreen;
     std::function<int()> get_width;
     std::function<int()> get_height;
+    std::function<int()> get_x;
+    std::function<int()> get_y;
+    std::function<bool()> has_focus;
+    std::function<void(bool)> set_cursor_visible;
+    std::function<bool()> has_clipboard;
+    std::function<std::string()> get_clipboard;
+    std::function<void(const std::string&)> set_clipboard;
+    std::function<void(int, float, float)> set_gamepad_vibration;
 };
 
 struct RuntimeConfig {
@@ -61,7 +122,8 @@ struct RuntimeConfig {
     bool enable_audio_device = true;
 };
 
-// Orchestrates VM execution, 2D rendering, audio, input, rooms, views, and collisions.
+// Orchestrates VM execution, 2D/3D rendering, surfaces, audio, input, rooms, views,
+// tiles, paths, timelines, precise collisions, motion planning, data structures, files/INI, and particles.
 class GameRuntime {
 public:
     GameRuntime() = default;
@@ -70,33 +132,57 @@ public:
     GameRuntime(const GameRuntime&) = delete;
     GameRuntime& operator=(const GameRuntime&) = delete;
 
-    // Initializes VM, builtins, audio, and (if renderer != nullptr) 2D GPU resources.
-    Status init(const GameData& data, Renderer2D* renderer, const RuntimeConfig& config = {});
+    Status init(
+        const GameData& data,
+        Renderer2D* renderer,
+        const RuntimeConfig& config = {},
+        const VirtualFileSystem* vfs = nullptr);
     void shutdown();
 
     void set_window_bridge(HostWindowBridge bridge) { window_bridge_ = std::move(bridge); }
     Status start_game();
+    Status save_game(std::string_view filename);
+    Status queue_game_load(std::string_view filename, bool dnd_action = false);
     Status end_game() { return vm_.end_game(); }
-    Status step_frame(double dt_seconds = 1.0 / 60.0);
+    Status step_frame(double dt_seconds = 1.0 / 60.0, const std::function<void()>& draw = {});
     void render_frame(int window_width, int window_height);
 
-    // Accessors
+    // Subsystem accessors
     [[nodiscard]] Vm& vm() noexcept { return vm_; }
     [[nodiscard]] const Vm& vm() const noexcept { return vm_; }
     [[nodiscard]] Renderer2D* renderer() noexcept { return renderer_; }
     [[nodiscard]] AudioEngine& audio() noexcept { return audio_; }
     [[nodiscard]] InputState& input() noexcept { return input_; }
     [[nodiscard]] const GameData& game_data() const noexcept { return *data_; }
+    [[nodiscard]] const VirtualFileSystem* vfs() const noexcept { return vfs_; }
     [[nodiscard]] HostWindowBridge& window_bridge() noexcept { return window_bridge_; }
+
+    [[nodiscard]] AssetManager& assets() noexcept { return assets_; }
+    [[nodiscard]] const AssetManager& assets() const noexcept { return assets_; }
+    [[nodiscard]] PathManager& paths() noexcept { return paths_; }
+    [[nodiscard]] const PathManager& paths() const noexcept { return paths_; }
+    [[nodiscard]] TimelineManager& timelines() noexcept { return timelines_; }
+    [[nodiscard]] const TimelineManager& timelines() const noexcept { return timelines_; }
+    [[nodiscard]] CollisionEngine& collision() noexcept { return collision_; }
+    [[nodiscard]] const CollisionEngine& collision() const noexcept { return collision_; }
+    [[nodiscard]] MotionPlanning& mp() noexcept { return mp_; }
+    [[nodiscard]] DsManager& ds() noexcept { return ds_; }
+    [[nodiscard]] FileIniManager& files() noexcept { return files_; }
+    [[nodiscard]] ParticleManager& particles() noexcept { return particles_; }
+    [[nodiscard]] D3DModelManager& d3d_models() noexcept { return d3d_models_; }
 
     [[nodiscard]] bool is_game_ended() const noexcept { return vm_.is_game_ended(); }
     [[nodiscard]] double target_fps() const noexcept {
         return (vm_.room_speed() > 0.0) ? vm_.room_speed() : 60.0;
     }
 
-    // Room navigation helpers
+    // Room navigation & template modification helpers
     std::int32_t next_room_id() const;
     std::int32_t previous_room_id() const;
+    void room_set_view_enabled(std::int32_t room_id, bool enabled);
+    void room_set_view(std::int32_t room_id, int vind, const ActiveView& view);
+    void room_set_background(std::int32_t room_id, int bind, const ActiveBackground& bg);
+    void room_set_background_colour(std::int32_t room_id, std::uint32_t col, bool show);
     void compute_app_surface_size(int& out_w, int& out_h) const noexcept;
     void update_room_mouse_coords(int window_w, int window_h);
 
@@ -114,6 +200,30 @@ public:
     ActiveBackground& background(std::size_t idx) noexcept { return backgrounds_[idx & 7u]; }
     const ActiveBackground& background(std::size_t idx) const noexcept { return backgrounds_[idx & 7u]; }
 
+    // Mutable legacy room tiles (tile_*)
+    std::int32_t tile_add(std::int32_t bg, std::int32_t left, std::int32_t top,
+                          std::int32_t w, std::int32_t h, double x, double y, double depth);
+    bool tile_delete(std::int32_t id);
+    bool tile_exists(std::int32_t id) const noexcept;
+    RuntimeTile* get_tile_mut(std::int32_t id) noexcept;
+    const RuntimeTile* get_tile(std::int32_t id) const noexcept;
+    std::int32_t tile_layer_find(double depth, double x, double y) const noexcept;
+    void tile_layer_delete(double depth);
+    void tile_layer_delete_at(double depth, double x, double y);
+    void tile_layer_hide(double depth);
+    void tile_layer_show(double depth);
+    void tile_layer_shift(double depth, double dx, double dy);
+    void tile_layer_depth(double depth, double new_depth);
+    std::vector<std::int32_t> tile_get_ids() const;
+    std::vector<std::int32_t> tile_get_ids_at_depth(double depth) const;
+    int tile_get_count() const noexcept;
+
+    // Highscore table
+    void highscore_clear();
+    void highscore_add(std::string name, double score);
+    [[nodiscard]] double highscore_value(int place_1_to_10) const noexcept;
+    [[nodiscard]] std::string highscore_name(int place_1_to_10) const;
+
     void set_gui_size(double w, double h) noexcept {
         gui_w_ = w;
         gui_h_ = h;
@@ -125,7 +235,7 @@ public:
     const std::string& room_caption() const noexcept { return room_caption_; }
     void set_room_caption(std::string cap);
 
-    // Headless-safe draw state mirror (used when renderer_ == nullptr, e.g. string_width/height)
+    // Headless-safe draw state mirror
     void set_draw_font(std::int32_t f);
     [[nodiscard]] std::int32_t get_draw_font() const noexcept { return draw_font_; }
     void set_draw_color(std::uint32_t bgr);
@@ -134,22 +244,37 @@ public:
     [[nodiscard]] float get_draw_alpha() const noexcept { return draw_alpha_; }
     void set_draw_halign(std::int32_t h);
     void set_draw_valign(std::int32_t v);
+    [[nodiscard]] std::int32_t get_draw_halign() const noexcept { return draw_halign_; }
+    [[nodiscard]] std::int32_t get_draw_valign() const noexcept { return draw_valign_; }
 
-    // Classic DnD `action_set_relative` state
+    // Classic DnD `action_set_relative`, `action_part*`, & `cursor_sprite` state
     bool action_relative() const noexcept { return action_relative_; }
     void set_action_relative(bool r) noexcept { action_relative_ = r; }
+    std::int32_t& dnd_part_syst() noexcept { return dnd_part_syst_; }
+    std::array<std::int32_t, 16>& dnd_part_types() noexcept { return dnd_part_types_; }
+    std::array<std::int32_t, 16>& dnd_part_emits() noexcept { return dnd_part_emits_; }
+    void reset_dnd_particles() noexcept {
+        dnd_part_syst_ = -1;
+        dnd_part_types_.fill(-1);
+        dnd_part_emits_.fill(-1);
+    }
+    std::int32_t cursor_sprite() const noexcept { return cursor_sprite_; }
+    void set_cursor_sprite(std::int32_t s) noexcept { cursor_sprite_ = s; }
+    LegacyGameDisplay& legacy_display() noexcept { return game_display_; }
+    double last_dt_seconds() const noexcept { return last_dt_seconds_; }
+    double start_time_seconds() const noexcept { return start_time_seconds_; }
+    double current_time_ms() const noexcept;
 
     // RNG
-    std::mt19937& rng() noexcept { return rng_; }
+    RunnerRandom& rng() noexcept { return rng_; }
     std::uint32_t rng_seed() const noexcept { return rng_seed_; }
     void set_rng_seed(std::uint32_t seed) noexcept {
         rng_seed_ = seed;
         rng_.seed(seed);
     }
 
-    // Collision engine (AABB + rotated bbox, backed by Vm cached bounds)
+    // Legacy collision wrappers forwarding to CollisionEngine
     using BBox = InstanceBBox;
-
     BBox compute_bbox(const InstanceObject& inst, double at_x, double at_y) const;
     const BBox& get_bbox(const InstanceObject& inst) const;
     bool bboxes_overlap(const BBox& a, const BBox& b) const noexcept;
@@ -160,9 +285,10 @@ public:
     bool matches_object_filter(const InstanceObject& inst, std::int32_t obj_or_inst) const;
     InstanceObject* instance_place_at(const InstanceObject& self, double x, double y, std::int32_t target, bool solid_only = false) const;
     InstanceObject* instance_at_point(double x, double y, std::int32_t target, const InstanceObject* ignore = nullptr) const;
-    InstanceObject* collision_rect(double x1, double y1, double x2, double y2, std::int32_t target, const InstanceObject* ignore = nullptr) const;
-    InstanceObject* collision_circle(double cx, double cy, double rad, std::int32_t target, const InstanceObject* ignore = nullptr) const;
-    InstanceObject* collision_line(double x1, double y1, double x2, double y2, std::int32_t target, const InstanceObject* ignore = nullptr) const;
+    InstanceObject* collision_rect(double x1, double y1, double x2, double y2, std::int32_t target, const InstanceObject* ignore = nullptr, bool prec = true) const;
+    InstanceObject* collision_circle(double cx, double cy, double rad, std::int32_t target, const InstanceObject* ignore = nullptr, bool prec = true) const;
+    InstanceObject* collision_ellipse(double x1, double y1, double x2, double y2, std::int32_t target, const InstanceObject* ignore = nullptr, bool prec = true) const;
+    InstanceObject* collision_line(double x1, double y1, double x2, double y2, std::int32_t target, const InstanceObject* ignore = nullptr, bool prec = true) const;
     void move_contact(InstanceObject& inst, double dir_deg, double max_dist, bool solid_only);
     void move_outside(InstanceObject& inst, double dir_deg, double max_dist, bool solid_only);
 
@@ -170,7 +296,17 @@ public:
     void draw_instance_self(const InstanceObject& inst);
 
 private:
+    Status apply_game_load(std::span<const std::uint8_t> bytes);
+    SavedRoom capture_room() const;
+    void apply_room_state(SavedRoom room);
+    std::optional<std::vector<std::uint8_t>> pending_game_load_;
+    std::string legacy_load_name_;
+    std::unordered_map<std::int32_t, SavedRoom> suspended_rooms_;
+    LegacyGameDisplay game_display_;
+    static const SpriteAsset* sprite_lookup_trampoline(void* ud, std::int32_t sprite_index);
+
     void on_room_loaded(std::int32_t room_index);
+    Status run_step_events();
     void update_views();
     void update_backgrounds();
     Status dispatch_mouse_events();
@@ -180,16 +316,26 @@ private:
     void render_gms2_layer(const RoomLayer& layer, float vx, float vy, float vw, float vh);
 
     void register_runtime_builtin_vars();
-    static bool extra_builtin_read(void* ud, std::string_view name, YYObjectBase* target, std::int32_t idx, RValue& out);
-    static bool extra_builtin_write(void* ud, std::string_view name, YYObjectBase* target, std::int32_t idx, const RValue& val);
 
     const GameData* data_ = nullptr;
+    const VirtualFileSystem* vfs_ = nullptr;
     Vm vm_{};
     Renderer2D* renderer_ = nullptr;
     AudioEngine audio_{};
     InputState input_{};
     HostWindowBridge window_bridge_{};
     RuntimeConfig config_{};
+
+    // Phase 4 Subsystems
+    AssetManager assets_{};
+    PathManager paths_{};
+    TimelineManager timelines_{};
+    CollisionEngine collision_{};
+    MotionPlanning mp_{};
+    DsManager ds_{};
+    FileIniManager files_{};
+    ParticleManager particles_{};
+    D3DModelManager d3d_models_{};
 
     bool view_enabled_ = false;
     std::int32_t view_current_ = 0;
@@ -198,6 +344,13 @@ private:
     std::uint32_t bg_color_ = 0xC0C0C0u;
     bool bg_show_color_ = true;
     std::array<ActiveBackground, 8> backgrounds_{};
+
+    // Mutable legacy tiles (tile_*)
+    std::vector<RuntimeTile> room_tiles_;
+    std::unordered_map<std::int32_t, std::size_t> tile_id_to_slot_;
+    std::int32_t next_tile_id_ = 10000000;
+
+    std::array<HighscoreEntry, 10> highscores_{};
 
     double gui_w_ = 0.0;
     double gui_h_ = 0.0;
@@ -210,18 +363,42 @@ private:
     float draw_alpha_ = 1.0f;
     std::int32_t draw_halign_ = 0;
     std::int32_t draw_valign_ = 0;
+    std::int32_t cursor_sprite_ = -1;
+    std::int32_t transition_kind_ = 0;
+    std::int32_t transition_steps_ = 80;
+    std::int32_t async_load_ = -1;
+
+    double start_time_seconds_ = 0.0;
+    double last_dt_seconds_ = 1.0 / 60.0;
 
     struct StaticDrawItem {
         double depth = 0.0;
         std::size_t order = 0;
-        std::uint8_t kind = 0; // 0=layer, 1=tile
-        const void* ptr = nullptr;
+        const RoomLayer* layer = nullptr;
     };
-    std::vector<StaticDrawItem> static_draw_items_;
+    std::vector<StaticDrawItem> static_layers_;
+
+    struct RoomOverride {
+        bool has_view_enabled = false;
+        bool view_enabled = false;
+        std::array<bool, 8> has_view{};
+        std::array<ActiveView, 8> views{};
+        std::array<bool, 8> has_bg{};
+        std::array<ActiveBackground, 8> bgs{};
+        bool has_bg_color = false;
+        std::uint32_t bg_color = 0;
+        bool bg_show_color = true;
+    };
+    std::unordered_map<std::int32_t, RoomOverride> room_overrides_;
 
     bool action_relative_ = false;
+    std::int32_t dnd_part_syst_ = -1;
+    std::array<std::int32_t, 16> dnd_part_types_{
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    std::array<std::int32_t, 16> dnd_part_emits_{
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     std::uint32_t rng_seed_ = 0x12345678u;
-    std::mt19937 rng_{0x12345678u};
+    RunnerRandom rng_{};
 };
 
 } // namespace gms

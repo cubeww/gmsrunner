@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -103,6 +104,11 @@ public:
 class GlobalScope final : public YYObjectBase {
 public:
     explicit GlobalScope(GcHeap* heap = nullptr) noexcept : YYObjectBase(ObjectKind::Global, heap, true) {}
+    std::vector<std::uint8_t> declared_variables;
+    void clear_references() noexcept override {
+        YYObjectBase::clear_references();
+        declared_variables.clear();
+    }
 };
 
 class MethodObject final : public YYObjectBase {
@@ -174,15 +180,36 @@ public:
     bool persistent = false;
     bool active = true;
     bool destroying = false;
+    bool running_change_destroy = false;
     bool destroyed = false;
     bool mouse_hovering = false;
 
     std::array<double, 12> alarm{};
 
+    // Path following state (GMS 1.x / 2.x built-in instance variables)
+    std::int32_t path_index = -1;
+    double path_position = 0.0;
+    double path_positionprevious = 0.0;
+    double path_speed = 0.0;
+    double path_scale = 1.0;
+    double path_orientation = 0.0;
+    std::int32_t path_endaction = 0;
+    double path_xstart = 0.0;
+    double path_ystart = 0.0;
+
+    // Timeline playback state (GMS 1.x / 2.x built-in instance variables)
+    std::int32_t timeline_index = -1;
+    double timeline_position = 0.0;
+    double timeline_prevposition = 0.0;
+    double timeline_speed = 1.0;
+    bool timeline_running = false;
+    bool timeline_loop = false;
+
     // Event creation cutoff & intrusive active/object/depth list bookkeeping (WAD 15 runner model).
     std::uint64_t create_counter = 0;
     bool depth_change_queued = false;
     bool active_change_queued = false;
+    std::int32_t previous_object_index = -1; // List membership until the next UpdateActiveLists.
     bool in_depth_list = false;
     std::list<InstanceObject*>::iterator depth_list_it{};
     bool in_object_lists = false;
@@ -278,6 +305,10 @@ public:
     std::uint32_t intern_var_name(std::string_view name);
     std::uint32_t find_var_name(std::string_view name) const noexcept;
     const std::string& var_name_by_id(std::uint32_t id) const noexcept;
+    void init_legacy_variable_ids(bool enabled, const std::vector<LinkedVarSymbol>& variables);
+    std::uint32_t field_name_id(std::string_view name, bool create);
+    std::int32_t legacy_variable_id(std::uint32_t field_id) const;
+    std::uint32_t legacy_field_id(std::int32_t variable_id);
 
 private:
     enum class GcPhase : std::uint8_t {
@@ -305,6 +336,12 @@ private:
     std::array<std::size_t, kNumGenerations> gen_counts_{};
     std::vector<std::string> var_names_;
     std::unordered_map<std::string, std::uint32_t, TransparentStringHash, std::equal_to<>> var_name_to_id_;
+    struct LegacyVariableIds {
+        std::int32_t next = 100000;
+        std::unordered_map<std::uint32_t, std::int32_t> native;
+        std::unordered_map<std::int32_t, std::uint32_t> fields;
+    };
+    std::optional<LegacyVariableIds> legacy_ids_;
 
     std::size_t allocs_since_gc_ = 0;
     std::size_t gc_threshold_ = 2048u;

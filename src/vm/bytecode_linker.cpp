@@ -183,13 +183,18 @@ Status decode_blob(
         };
 
         auto decode_dup = [&]() -> Status {
-            if (!legacy && (low16 & 0x8000u) != 0u) {
+            if (data.profile.wad_version == 15 && (low16 & 0xFF00u) != 0u) {
+                // WAD 15 DoDup stores both swap counts in the low byte.
+                insn.op = VmOp::DupSwap;
+                insn.aux = (low16 >> 4u) & 0x0Fu;
+                insn.extra = static_cast<std::uint8_t>(low16 & 0x0Fu);
+            } else if (!legacy && (low16 & 0x8000u) != 0u) {
                 insn.op = VmOp::DupSwap;
                 insn.aux = static_cast<std::uint16_t>(low16 & 0x07FFu);         // _top (11 bits)
                 insn.extra = static_cast<std::uint8_t>((low16 >> 11u) & 0x0Fu); // _below (4 bits)
             } else {
                 insn.op = VmOp::Dup;
-                insn.extra = static_cast<std::uint8_t>(low16 & 0xFFu);
+                insn.aux = low16 & 0x7FFFu;
             }
             return Status::ok_result();
         };
@@ -610,15 +615,13 @@ Result<LinkedProgram> link_bytecode(const GameData& data) {
             const std::uint32_t next_delta = raw_word & 0x07FFFFFFu;
 
             VmInstruction& insn = prog.blobs[loc.blob_index].instructions[loc.ip];
-            if (insn.op == VmOp::PushImmInt32) {
-                // GMS 2.3+ pushes a function reference via patched PUSH.i!
+            if (insn.op == VmOp::PushImmInt32 || insn.op == VmOp::PushRef) {
+                // GMS 2.3+ / 2024+ pushes a function reference via patched PUSH.i or PushRef!
+                if (insn.op == VmOp::PushRef) insn.type1 = VmDataType::Variable;
                 insn.op = VmOp::PushFuncRef;
             }
             if (insn.op == VmOp::Call || insn.op == VmOp::PushFuncRef) {
                 insn.imm.u32 = static_cast<std::uint32_t>(fi);
-            } else if (insn.op == VmOp::PushRef) {
-                // Keep high asset-type tag bits if present; low 24 bits hold function index.
-                insn.imm.u32 = (raw_word & 0xFF000000u) | (static_cast<std::uint32_t>(fi) & 0x00FFFFFFu);
             }
             ++prog.func_patches_applied;
 

@@ -16,6 +16,24 @@ std::string safe_gl_string(GLenum name) {
 
 } // namespace
 
+std::uint32_t GLStateCache::gm_blend_factor_to_gl(int gm_factor) noexcept {
+    // GM bm_* factor constants (1-based)
+    switch (gm_factor) {
+        case 1:  return GL_ZERO;                // bm_zero
+        case 2:  return GL_ONE;                 // bm_one
+        case 3:  return GL_SRC_COLOR;           // bm_src_colour
+        case 4:  return GL_ONE_MINUS_SRC_COLOR; // bm_inv_src_colour
+        case 5:  return GL_SRC_ALPHA;           // bm_src_alpha
+        case 6:  return GL_ONE_MINUS_SRC_ALPHA; // bm_inv_src_alpha
+        case 7:  return GL_DST_ALPHA;           // bm_dest_alpha
+        case 8:  return GL_ONE_MINUS_DST_ALPHA; // bm_inv_dest_alpha
+        case 9:  return GL_DST_COLOR;           // bm_dest_colour
+        case 10: return GL_ONE_MINUS_DST_COLOR; // bm_inv_dest_colour
+        case 11: return GL_SRC_ALPHA_SATURATE;  // bm_src_alpha_sat
+        default: return GL_SRC_ALPHA;
+    }
+}
+
 GLContextInfo GLStateCache::query_context_info() const {
     GLContextInfo info{};
     info.vendor = safe_gl_string(GL_VENDOR);
@@ -37,6 +55,25 @@ void GLStateCache::set_viewport(int x, int y, int width, int height) {
     vp_w_ = width;
     vp_h_ = height;
     glViewport(x, y, width, height);
+}
+
+void GLStateCache::set_scissor(bool enabled, int x, int y, int width, int height) {
+    if (!scissor_valid_ || scissor_enabled_ != enabled) {
+        scissor_valid_ = true;
+        scissor_enabled_ = enabled;
+        if (enabled) {
+            glEnable(GL_SCISSOR_TEST);
+        } else {
+            glDisable(GL_SCISSOR_TEST);
+        }
+    }
+    if (enabled && (sc_x_ != x || sc_y_ != y || sc_w_ != width || sc_h_ != height)) {
+        sc_x_ = x;
+        sc_y_ = y;
+        sc_w_ = width;
+        sc_h_ = height;
+        glScissor(x, y, width < 0 ? 0 : width, height < 0 ? 0 : height);
+    }
 }
 
 void GLStateCache::set_clear_color(float r, float g, float b, float a) {
@@ -62,7 +99,14 @@ void GLStateCache::clear(bool color, bool depth, bool stencil) {
         mask |= GL_STENCIL_BUFFER_BIT;
     }
     if (mask != 0) {
-        glClear(mask);
+        // Ensure depth/color writes aren't masked out during clear
+        if (depth && depth_write_valid_ && !depth_write_) {
+            glDepthMask(GL_TRUE);
+            glClear(mask);
+            glDepthMask(GL_FALSE);
+        } else {
+            glClear(mask);
+        }
     }
 }
 
@@ -80,25 +124,96 @@ void GLStateCache::set_blend_enabled(bool enabled) {
 }
 
 void GLStateCache::set_blend_mode(BlendMode mode) {
-    if (blend_mode_valid_ && blend_mode_ == mode) {
-        return;
-    }
-    blend_mode_valid_ = true;
-    blend_mode_ = mode;
+    // The runner applies the same factor pair to RGB and alpha for each preset.
+    // In bm_subtract this lets an opaque sprite cut a hole in a surface's alpha.
     switch (mode) {
         case BlendMode::Normal:
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            set_blend_func_ext(5, 6); // src_alpha, inv_src_alpha
             break;
         case BlendMode::Add:
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ONE);
+            set_blend_func_ext(5, 2); // src_alpha, one
             break;
         case BlendMode::Max:
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            set_blend_func_ext(5, 4); // src_alpha, inv_src_color
             break;
         case BlendMode::Subtract:
-            glBlendFuncSeparate(GL_ZERO, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+            set_blend_func_ext(1, 4); // zero, inv_src_color
             break;
     }
+}
+
+void GLStateCache::set_blend_func_ext(int gm_src, int gm_dst) {
+    set_blend_func_ext_sepalpha(gm_src, gm_dst, gm_src, gm_dst);
+}
+
+void GLStateCache::set_blend_func_ext_sepalpha(int gm_src, int gm_dst, int gm_src_alpha, int gm_dst_alpha) {
+    const std::uint32_t sr = gm_blend_factor_to_gl(gm_src);
+    const std::uint32_t dr = gm_blend_factor_to_gl(gm_dst);
+    const std::uint32_t sa = gm_blend_factor_to_gl(gm_src_alpha);
+    const std::uint32_t da = gm_blend_factor_to_gl(gm_dst_alpha);
+    if (blend_func_valid_ &&
+        blend_src_rgb_ == sr && blend_dst_rgb_ == dr &&
+        blend_src_a_ == sa && blend_dst_a_ == da) {
+        return;
+    }
+    blend_func_valid_ = true;
+    blend_src_rgb_ = sr;
+    blend_dst_rgb_ = dr;
+    blend_src_a_ = sa;
+    blend_dst_a_ = da;
+    glBlendFuncSeparate(sr, dr, sa, da);
+}
+
+void GLStateCache::set_depth_test(bool enabled) {
+    if (depth_test_valid_ && depth_test_ == enabled) {
+        return;
+    }
+    depth_test_valid_ = true;
+    depth_test_ = enabled;
+    if (enabled) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
+}
+
+void GLStateCache::set_depth_write(bool enabled) {
+    if (depth_write_valid_ && depth_write_ == enabled) {
+        return;
+    }
+    depth_write_valid_ = true;
+    depth_write_ = enabled;
+    glDepthMask(enabled ? GL_TRUE : GL_FALSE);
+}
+
+void GLStateCache::set_cull_mode(int mode) {
+    if (cull_valid_ && cull_mode_ == mode) {
+        return;
+    }
+    cull_valid_ = true;
+    cull_mode_ = mode;
+    if (mode == 0) {
+        glDisable(GL_CULL_FACE);
+    } else {
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        // mode == 1: cull clockwise (CCW front); mode == 2: cull counter-clockwise (CW front)
+        glFrontFace(mode == 1 ? GL_CCW : GL_CW);
+    }
+}
+
+void GLStateCache::set_color_write(bool r, bool g, bool b, bool a) {
+    if (color_mask_valid_ && mask_r_ == r && mask_g_ == g && mask_b_ == b && mask_a_ == a) {
+        return;
+    }
+    color_mask_valid_ = true;
+    mask_r_ = r;
+    mask_g_ = g;
+    mask_b_ = b;
+    mask_a_ = a;
+    glColorMask(r ? GL_TRUE : GL_FALSE, g ? GL_TRUE : GL_FALSE,
+                b ? GL_TRUE : GL_FALSE, a ? GL_TRUE : GL_FALSE);
 }
 
 void GLStateCache::bind_program(std::uint32_t program) {
@@ -138,9 +253,16 @@ void GLStateCache::bind_texture_2d(std::uint32_t texture, int unit) {
 
 void GLStateCache::reset_cache() {
     vp_x_ = vp_y_ = vp_w_ = vp_h_ = -1;
+    scissor_valid_ = false;
+    scissor_enabled_ = false;
+    sc_x_ = sc_y_ = sc_w_ = sc_h_ = 0;
     clear_r_ = clear_g_ = clear_b_ = clear_a_ = -1.0f;
     blend_valid_ = false;
-    blend_mode_valid_ = false;
+    blend_func_valid_ = false;
+    depth_test_valid_ = false;
+    depth_write_valid_ = false;
+    cull_valid_ = false;
+    color_mask_valid_ = false;
     current_program_ = 0xFFFFFFFFu;
     current_vao_ = 0xFFFFFFFFu;
     current_fbo_ = 0xFFFFFFFFu;

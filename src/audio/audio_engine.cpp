@@ -1,6 +1,7 @@
 #include "audio/audio_engine.h"
 
 #include "core/log.h"
+#include "core/utf8.h"
 
 #if defined(_MSC_VER)
 #pragma warning(push, 0)
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace gms {
 
@@ -70,9 +72,51 @@ void resample_to_stereo_44100(
     }
 }
 
+std::size_t ogg_page_size(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < 27 || std::memcmp(bytes.data(), "OggS", 4) != 0 || bytes[4] != 0) return 0;
+    const std::size_t header = 27u + bytes[26];
+    if (header > bytes.size()) return 0;
+    std::size_t size = header;
+    for (const auto segment : bytes.subspan(27, bytes[26])) size += segment;
+    return size <= bytes.size() ? size : 0;
+}
+
+// stb_vorbis expects a single logical stream. Multiplexed Ogg files start
+// with one beginning-of-stream page per track, before any track's data.
+std::span<const std::uint8_t> vorbis_stream(std::span<const std::uint8_t> bytes,
+                                           std::vector<std::uint8_t>& track) {
+    constexpr std::uint8_t beginning = 2, end = 4;
+    const std::size_t first = ogg_page_size(bytes);
+    if (first == 0) return {};
+    const auto next = bytes.subspan(first);
+    if (next.size() < 27 || (next[5] & beginning) == 0) return bytes;
+
+    std::span<const std::uint8_t> serial;
+    while (!bytes.empty()) {
+        const std::size_t size = ogg_page_size(bytes);
+        if (size == 0) return {};
+        const auto page = bytes.first(size);
+        const auto packet = page.subspan(27u + page[26]);
+        if (serial.empty() && (page[5] & beginning) != 0 && packet.size() >= 7 &&
+            std::memcmp(packet.data(), "\x01vorbis", 7) == 0) {
+            serial = page.subspan(14, 4);
+        }
+        if (!serial.empty() && std::memcmp(page.data() + 14, serial.data(), 4) == 0) {
+            track.insert(track.end(), page.begin(), page.end());
+            if ((page[5] & end) != 0) break;
+        }
+        bytes = bytes.subspan(size);
+    }
+    return track;
+}
+
 bool decode_audio_blob(AudioFormat fmt, std::span<const std::uint8_t> bytes, DecodedSound& out) {
     if (bytes.empty()) {
         return false;
+    }
+
+    if (fmt == AudioFormat::Unknown) {
+        fmt = detect_audio_format(bytes);
     }
 
     if (fmt == AudioFormat::Wav ||
@@ -97,8 +141,11 @@ bool decode_audio_blob(AudioFormat fmt, std::span<const std::uint8_t> bytes, Dec
         int channels = 0;
         int sample_rate = 0;
         short* pcm16 = nullptr;
+        std::vector<std::uint8_t> track;
+        const auto vorbis = vorbis_stream(bytes, track);
+        if (vorbis.empty() || vorbis.size() > std::numeric_limits<int>::max()) return false;
         const int frames = stb_vorbis_decode_memory(
-            bytes.data(), static_cast<int>(bytes.size()), &channels, &sample_rate, &pcm16);
+            vorbis.data(), static_cast<int>(vorbis.size()), &channels, &sample_rate, &pcm16);
         if (frames > 0 && pcm16 != nullptr) {
             const std::size_t total_samples = static_cast<std::size_t>(frames) * static_cast<std::size_t>(channels);
             std::vector<float> tmp(total_samples);
@@ -117,18 +164,21 @@ bool decode_audio_blob(AudioFormat fmt, std::span<const std::uint8_t> bytes, Dec
         }
     }
 
-    if (fmt == AudioFormat::Mp3) {
+    if (fmt == AudioFormat::Mp3 || fmt == AudioFormat::Unknown) {
         drmp3_config cfg{};
         drmp3_uint64 total_frames = 0;
         float* pcm = drmp3_open_memory_and_read_pcm_frames_f32(
             bytes.data(), bytes.size(), &cfg, &total_frames, nullptr);
-        if (pcm != nullptr) {
+        if (pcm != nullptr && total_frames > 0u) {
             resample_to_stereo_44100(pcm, static_cast<std::size_t>(total_frames),
                                      static_cast<int>(cfg.channels), static_cast<int>(cfg.sampleRate), out.pcm_stereo);
             drmp3_free(pcm, nullptr);
             out.duration_seconds = static_cast<double>(out.pcm_stereo.size() / 2u) / static_cast<double>(kOutputSampleRate);
             out.loaded = true;
             return true;
+        }
+        if (pcm != nullptr) {
+            drmp3_free(pcm, nullptr);
         }
     }
 
@@ -158,11 +208,64 @@ AudioBank audio_bank(const GameData& data, std::int32_t group_id) {
     return {};
 }
 
+bool references_audio_blob(const SoundAsset& sound) {
+    // SOND kind 100 streams from the exported filename. Its audio_id can
+    // still contain the index of the preceding embedded sound.
+    return sound.flags != 100u && sound.audio_id >= 0;
+}
+
+bool try_load_external_sound_file(const VirtualFileSystem& vfs, std::string_view rel_path, DecodedSound& out) {
+    if (rel_path.empty()) return false;
+    auto try_one = [&](std::string_view candidate) -> bool {
+        if (candidate.empty()) return false;
+        auto bytes = vfs.read_sandbox_file(candidate);
+        if (!bytes) return false;
+        return decode_audio_blob(AudioFormat::Unknown, bytes.value(), out);
+    };
+    if (try_one(rel_path)) return true;
+    const std::string with_assets = "assets/" + std::string(rel_path);
+    return try_one(with_assets);
+}
+
+bool try_load_companion_for_asset(const VirtualFileSystem& vfs, const SoundAsset& sa, DecodedSound& out) {
+    std::vector<std::string> candidates;
+    if (!sa.file_name.empty()) {
+        candidates.push_back(sa.file_name);
+        if (!sa.type_ext.empty() && ascii_to_lower(sa.file_name).find(ascii_to_lower(sa.type_ext)) == std::string::npos) {
+            candidates.push_back(sa.file_name + sa.type_ext);
+        }
+        // Strip path prefix if the author exported an absolute path
+        const std::size_t slash = sa.file_name.find_last_of("/\\");
+        if (slash != std::string::npos && slash + 1u < sa.file_name.size()) {
+            const std::string base = sa.file_name.substr(slash + 1u);
+            candidates.push_back(base);
+            if (!sa.type_ext.empty()) {
+                candidates.push_back(base + sa.type_ext);
+            }
+        }
+    }
+    if (!sa.name.empty()) {
+        if (!sa.type_ext.empty()) {
+            candidates.push_back(sa.name + sa.type_ext);
+        }
+        candidates.push_back(sa.name + ".mp3");
+        candidates.push_back(sa.name + ".ogg");
+        candidates.push_back(sa.name + ".wav");
+    }
+
+    for (const std::string& cand : candidates) {
+        if (try_load_external_sound_file(vfs, cand, out)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 Result<std::size_t> verify_embedded_audio(const GameData& data) {
     for (const SoundAsset& sound : data.sounds) {
-        if (sound.audio_id >= 0 &&
+        if (references_audio_blob(sound) &&
             static_cast<std::size_t>(sound.audio_id) >= audio_bank(data, sound.group_id).blobs.size()) {
             return Error::make(ErrorCode::InvalidFormat, log_format(
                 "SOND '%s' references missing AUDO[%d] in group %d",
@@ -192,12 +295,27 @@ AudioEngine::~AudioEngine() {
     shutdown();
 }
 
-Status AudioEngine::init(const GameData& data, bool enable_device) {
+Status AudioEngine::init(const GameData& data, bool enable_device, const VirtualFileSystem* vfs) {
     shutdown();
     data_ = &data;
+    vfs_ = vfs;
     sounds_.resize(data.sounds.size());
+    for (std::size_t i = 0; i < data.sounds.size(); ++i) {
+        const SoundAsset& sa = data.sounds[i];
+        DecodedSound& ds = sounds_[i];
+        ds.valid_slot = true;
+        ds.name = sa.name;
+        ds.base_gain = sa.volume;
+        ds.base_pitch = (sa.pitch > 0.0f) ? sa.pitch : 1.0f;
+        ds.kind = (sa.flags & 0x01u) ? 0u : 1u;
+    }
+    emitters_.clear();
+    listener_ = AudioListenerState{};
+    falloff_model_ = AudioFalloffModel::InverseDistanceClamped;
     next_instance_handle_ = 100000;
+    music_voice_handle_ = -1;
     master_gain_ = 1.0f;
+    legacy_global_volume_ = 1.0f;
 
 #if defined(GMS_HAS_SDL_AUDIO)
     if (enable_device) {
@@ -235,29 +353,54 @@ void AudioEngine::shutdown() {
     device_active_ = false;
     voices_.clear();
     sounds_.clear();
+    emitters_.clear();
     data_ = nullptr;
+    vfs_ = nullptr;
+    music_voice_handle_ = -1;
 }
 
-const DecodedSound* AudioEngine::ensure_decoded(std::int32_t sound_index) {
-    if (data_ == nullptr || sound_index < 0 ||
-        static_cast<std::size_t>(sound_index) >= data_->sounds.size()) {
+DecodedSound* AudioEngine::ensure_decoded(std::int32_t sound_index) {
+    if (sound_index < 0 || static_cast<std::size_t>(sound_index) >= sounds_.size()) {
         return nullptr;
     }
     DecodedSound& slot = sounds_[static_cast<std::size_t>(sound_index)];
+    if (!slot.valid_slot) {
+        return nullptr;
+    }
     if (slot.loaded) {
         return &slot;
     }
 
-    const SoundAsset& sa = data_->sounds[static_cast<std::size_t>(sound_index)];
-    if (sa.audio_id < 0) {
-        slot.duration_seconds = std::max(0.0, static_cast<double>(sa.audio_length));
+    // Dynamic stream or replaced external sound
+    if (!slot.external_path.empty()) {
+        if (vfs_ != nullptr) {
+            (void)try_load_external_sound_file(*vfs_, slot.external_path, slot);
+        }
         slot.loaded = true;
         return &slot;
     }
 
-    const AudioBank bank = audio_bank(*data_, sa.group_id);
-    const auto id = static_cast<std::size_t>(sa.audio_id);
-    if (id >= bank.blobs.size() || !decode_audio_blob(bank.blobs[id].format, bank.bytes(bank.blobs[id]), slot)) {
+    if (data_ == nullptr || static_cast<std::size_t>(sound_index) >= data_->sounds.size()) {
+        slot.loaded = true;
+        return &slot;
+    }
+
+    const SoundAsset& sa = data_->sounds[static_cast<std::size_t>(sound_index)];
+    bool decoded_ok = false;
+    if (references_audio_blob(sa)) {
+        const AudioBank bank = audio_bank(*data_, sa.group_id);
+        const auto id = static_cast<std::size_t>(sa.audio_id);
+        if (id < bank.blobs.size() && bank.blobs[id].format != AudioFormat::Empty) {
+            decoded_ok = decode_audio_blob(bank.blobs[id].format, bank.bytes(bank.blobs[id]), slot);
+        }
+    }
+    if (!decoded_ok && vfs_ != nullptr) {
+        decoded_ok = try_load_companion_for_asset(*vfs_, sa, slot);
+        if (decoded_ok) {
+            log_debug("audio", log_format("Loaded external companion audio for SOND[%d] '%s'", sound_index, sa.name.c_str()));
+        }
+    }
+    if (!decoded_ok) {
         slot.duration_seconds = std::max(0.0, static_cast<double>(sa.audio_length));
         slot.loaded = true;
     }
@@ -270,37 +413,100 @@ std::int32_t AudioEngine::play_sound(
     bool loop,
     float gain,
     float offset_sec,
-    float pitch) {
-    if (data_ == nullptr || sound_index < 0 ||
-        static_cast<std::size_t>(sound_index) >= data_->sounds.size()) {
+    float pitch,
+    bool is_legacy) {
+    const DecodedSound* ds = ensure_decoded(sound_index);
+    if (ds == nullptr) {
         return -1;
     }
-
-    // Decode outside mixer lock to avoid stalling the audio callback
-    const DecodedSound* ds = ensure_decoded(sound_index);
-    const SoundAsset& sa = data_->sounds[static_cast<std::size_t>(sound_index)];
 
     std::lock_guard<std::mutex> lock(mutex_);
     ActiveVoice v{};
     v.instance_handle = next_instance_handle_++;
     v.sound_index = sound_index;
-    v.sample_pos = std::max(0.0, static_cast<double>(offset_sec) * static_cast<double>(kOutputSampleRate));
-    v.gain = (gain >= 0.0f) ? gain : sa.volume;
+    const double start = offset_sec == -1.0f ? ds->track_position : std::max(0.0f, offset_sec);
+    v.sample_pos = start * kOutputSampleRate;
+    v.gain = (gain >= 0.0f) ? gain : ds->base_gain;
     v.target_gain = v.gain;
-    v.pitch = (pitch > 0.0f) ? pitch : (sa.pitch > 0.0f ? sa.pitch : 1.0f);
+    v.pitch = (pitch > 0.0f) ? pitch : (ds->base_pitch > 0.0f ? ds->base_pitch : 1.0f);
     v.looping = loop;
     v.paused = false;
-    v.active = (ds != nullptr && (!ds->pcm_stereo.empty() || ds->duration_seconds > 0.0));
+    v.is_legacy = is_legacy;
+    v.active = (!ds->pcm_stereo.empty() || ds->duration_seconds > 0.0);
 
     voices_.push_back(v);
     return v.instance_handle;
 }
 
+std::int32_t AudioEngine::play_sound_at(
+    std::int32_t sound_index,
+    float x, float y, float z,
+    float falloff_ref, float falloff_max, float falloff_factor,
+    bool loop, double priority,
+    float gain, float offset_sec, float pitch) {
+    const std::int32_t handle = play_sound(sound_index, priority, loop, gain, offset_sec, pitch, false);
+    if (handle < 0) return -1;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (ActiveVoice& v : voices_) {
+        if (v.instance_handle == handle) {
+            v.positional = true;
+            v.pos_x = x;
+            v.pos_y = y;
+            v.pos_z = z;
+            v.falloff_ref = std::max(0.001f, falloff_ref);
+            v.falloff_max = std::max(v.falloff_ref, falloff_max);
+            v.falloff_factor = std::max(0.0f, falloff_factor);
+            break;
+        }
+    }
+    return handle;
+}
+
+std::int32_t AudioEngine::play_sound_on(
+    std::int32_t emitter_id,
+    std::int32_t sound_index,
+    bool loop, double priority,
+    float gain, float offset_sec, float pitch) {
+    float egain = gain;
+    float epitch = pitch;
+    bool valid_em = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive) {
+            const AudioEmitterState& em = emitters_[static_cast<std::size_t>(emitter_id)];
+            valid_em = true;
+            if (egain < 0.0f) egain = em.gain;
+            if (epitch <= 0.0f) epitch = em.pitch;
+        }
+    }
+    const std::int32_t handle = play_sound(sound_index, priority, loop, egain, offset_sec, epitch, false);
+    if (handle < 0) return -1;
+    if (valid_em) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (ActiveVoice& v : voices_) {
+            if (v.instance_handle == handle) {
+                v.emitter_id = emitter_id;
+                v.positional = true;
+                break;
+            }
+        }
+    }
+    return handle;
+}
+
 void AudioEngine::stop_sound(std::int32_t sound_or_instance) {
     std::lock_guard<std::mutex> lock(mutex_);
+    stop_sound_locked(sound_or_instance);
+}
+
+void AudioEngine::stop_sound_locked(std::int32_t sound_or_instance) {
     for (ActiveVoice& v : voices_) {
         if (v.instance_handle == sound_or_instance || v.sound_index == sound_or_instance) {
             v.active = false;
+            if (v.instance_handle == music_voice_handle_) {
+                music_voice_handle_ = -1;
+            }
         }
     }
     std::erase_if(voices_, [](const ActiveVoice& v) { return !v.active; });
@@ -309,6 +515,7 @@ void AudioEngine::stop_sound(std::int32_t sound_or_instance) {
 void AudioEngine::stop_all() {
     std::lock_guard<std::mutex> lock(mutex_);
     voices_.clear();
+    music_voice_handle_ = -1;
 }
 
 bool AudioEngine::is_playing(std::int32_t sound_or_instance) const {
@@ -321,9 +528,22 @@ bool AudioEngine::is_playing(std::int32_t sound_or_instance) const {
     return false;
 }
 
+bool AudioEngine::is_paused(std::int32_t sound_or_instance) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const ActiveVoice& v : voices_) {
+        if (v.active && (v.instance_handle == sound_or_instance || v.sound_index == sound_or_instance)) {
+            return v.paused;
+        }
+    }
+    return false;
+}
+
 void AudioEngine::set_sound_gain(std::int32_t sound_or_instance, float gain, double time_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
     const float clamped = std::max(0.0f, gain);
+    if (sound_or_instance >= 0 && static_cast<std::size_t>(sound_or_instance) < sounds_.size()) {
+        sounds_[static_cast<std::size_t>(sound_or_instance)].base_gain = clamped;
+    }
     for (ActiveVoice& v : voices_) {
         if (v.active && (v.instance_handle == sound_or_instance || v.sound_index == sound_or_instance)) {
             if (time_ms <= 0.0) {
@@ -338,12 +558,86 @@ void AudioEngine::set_sound_gain(std::int32_t sound_or_instance, float gain, dou
     }
 }
 
+float AudioEngine::get_sound_gain(std::int32_t sound_or_instance) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const ActiveVoice& v : voices_) {
+        if (v.active && v.instance_handle == sound_or_instance) {
+            return v.gain;
+        }
+    }
+    if (sound_or_instance >= 0 && static_cast<std::size_t>(sound_or_instance) < sounds_.size()) {
+        return sounds_[static_cast<std::size_t>(sound_or_instance)].base_gain;
+    }
+    return 1.0f;
+}
+
 void AudioEngine::set_sound_pitch(std::int32_t sound_or_instance, float pitch) {
     std::lock_guard<std::mutex> lock(mutex_);
     const float p = std::clamp(pitch, 0.05f, 16.0f);
+    if (sound_or_instance >= 0 && static_cast<std::size_t>(sound_or_instance) < sounds_.size()) {
+        sounds_[static_cast<std::size_t>(sound_or_instance)].base_pitch = p;
+    }
     for (ActiveVoice& v : voices_) {
         if (v.active && (v.instance_handle == sound_or_instance || v.sound_index == sound_or_instance)) {
             v.pitch = p;
+        }
+    }
+}
+
+float AudioEngine::get_sound_pitch(std::int32_t sound_or_instance) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const ActiveVoice& v : voices_) {
+        if (v.active && v.instance_handle == sound_or_instance) {
+            return v.pitch;
+        }
+    }
+    if (sound_or_instance >= 0 && static_cast<std::size_t>(sound_or_instance) < sounds_.size()) {
+        return sounds_[static_cast<std::size_t>(sound_or_instance)].base_pitch;
+    }
+    return 1.0f;
+}
+
+double AudioEngine::get_sound_length(std::int32_t sound_or_instance) {
+    std::int32_t sid = sound_or_instance;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const ActiveVoice& v : voices_) {
+            if (v.active && v.instance_handle == sound_or_instance) {
+                sid = v.sound_index;
+                break;
+            }
+        }
+    }
+    const DecodedSound* ds = ensure_decoded(sid);
+    return (ds != nullptr) ? ds->duration_seconds : 0.0;
+}
+
+double AudioEngine::get_track_position(std::int32_t sound_or_instance) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sound_or_instance >= 0 && static_cast<std::size_t>(sound_or_instance) < sounds_.size()) {
+        return sounds_[static_cast<std::size_t>(sound_or_instance)].track_position;
+    }
+    for (const ActiveVoice& v : voices_) {
+        if (v.active && v.instance_handle == sound_or_instance) {
+            return v.sample_pos / static_cast<double>(kOutputSampleRate);
+        }
+    }
+    return 0.0;
+}
+
+void AudioEngine::set_track_position(std::int32_t sound_or_instance, double seconds) {
+    const double position = std::max(0.0, seconds);
+    if (DecodedSound* ds = ensure_decoded(sound_or_instance)) {
+        if (position < ds->duration_seconds) {
+            ds->track_position = position;
+        }
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (ActiveVoice& v : voices_) {
+        if (v.active && v.instance_handle == sound_or_instance) {
+            v.sample_pos = position * kOutputSampleRate;
+            return;
         }
     }
 }
@@ -366,6 +660,20 @@ void AudioEngine::resume_sound(std::int32_t sound_or_instance) {
     }
 }
 
+void AudioEngine::pause_all() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (ActiveVoice& v : voices_) {
+        v.paused = true;
+    }
+}
+
+void AudioEngine::resume_all() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (ActiveVoice& v : voices_) {
+        v.paused = false;
+    }
+}
+
 void AudioEngine::set_master_gain(float gain) {
     std::lock_guard<std::mutex> lock(mutex_);
     master_gain_ = std::max(0.0f, gain);
@@ -374,6 +682,353 @@ void AudioEngine::set_master_gain(float gain) {
 float AudioEngine::get_master_gain() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return master_gain_;
+}
+
+void AudioEngine::set_legacy_global_volume(float vol) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    legacy_global_volume_ = std::clamp(vol, 0.0f, 1.0f);
+}
+
+float AudioEngine::get_legacy_global_volume() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return legacy_global_volume_;
+}
+
+void AudioEngine::play_music(std::int32_t sound_index, bool loop) {
+    stop_music();
+    const std::int32_t h = play_sound(sound_index, 0.0, loop);
+    if (h >= 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        music_voice_handle_ = h;
+        for (ActiveVoice& v : voices_) {
+            if (v.instance_handle == h) {
+                v.is_music = true;
+                break;
+            }
+        }
+    }
+}
+
+void AudioEngine::stop_music() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (music_voice_handle_ >= 0) {
+        for (ActiveVoice& v : voices_) {
+            if (v.instance_handle == music_voice_handle_ || v.is_music) {
+                v.active = false;
+            }
+        }
+        std::erase_if(voices_, [](const ActiveVoice& v) { return !v.active; });
+        music_voice_handle_ = -1;
+    }
+}
+
+void AudioEngine::pause_music() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (ActiveVoice& v : voices_) {
+        if (v.instance_handle == music_voice_handle_ || v.is_music) {
+            v.paused = true;
+        }
+    }
+}
+
+void AudioEngine::resume_music() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (ActiveVoice& v : voices_) {
+        if (v.instance_handle == music_voice_handle_ || v.is_music) {
+            v.paused = false;
+        }
+    }
+}
+
+bool AudioEngine::is_music_playing() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const ActiveVoice& v : voices_) {
+        if (v.active && !v.paused && (v.instance_handle == music_voice_handle_ || v.is_music)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AudioEngine::set_music_gain(float gain, double time_ms) {
+    if (music_voice_handle_ >= 0) {
+        set_sound_gain(music_voice_handle_, gain, time_ms);
+    }
+}
+
+bool AudioEngine::sound_exists(std::int32_t sound_index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sound_index >= 0 &&
+           static_cast<std::size_t>(sound_index) < sounds_.size() &&
+           sounds_[static_cast<std::size_t>(sound_index)].valid_slot;
+}
+
+std::string AudioEngine::sound_get_name(std::int32_t sound_index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sound_index >= 0 && static_cast<std::size_t>(sound_index) < sounds_.size() &&
+        sounds_[static_cast<std::size_t>(sound_index)].valid_slot) {
+        return sounds_[static_cast<std::size_t>(sound_index)].name;
+    }
+    return "";
+}
+
+std::int32_t AudioEngine::sound_get_kind(std::int32_t sound_index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sound_index >= 0 && static_cast<std::size_t>(sound_index) < sounds_.size() &&
+        sounds_[static_cast<std::size_t>(sound_index)].valid_slot) {
+        return static_cast<std::int32_t>(sounds_[static_cast<std::size_t>(sound_index)].kind);
+    }
+    return -1;
+}
+
+std::int32_t AudioEngine::create_stream(std::string_view filename) {
+    DecodedSound ds{};
+    if (vfs_ == nullptr || !try_load_external_sound_file(*vfs_, filename, ds)) {
+        return -1;
+    }
+    ds.name = std::string(filename);
+    ds.kind = 1u;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (std::size_t i = data_->sounds.size(); i < sounds_.size(); ++i) {
+        if (!sounds_[i].valid_slot) {
+            sounds_[i] = std::move(ds);
+            return static_cast<std::int32_t>(i);
+        }
+    }
+    const std::int32_t id = static_cast<std::int32_t>(sounds_.size());
+    sounds_.push_back(std::move(ds));
+    return id;
+}
+
+bool AudioEngine::destroy_stream(std::int32_t sound_index) {
+    if (sound_index < 0 || data_ == nullptr || static_cast<std::size_t>(sound_index) < data_->sounds.size()) {
+        return false;
+    }
+    return delete_sound(sound_index);
+}
+
+bool AudioEngine::delete_sound(std::int32_t sound_index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sound_index < 0 || static_cast<std::size_t>(sound_index) >= sounds_.size()) {
+        return false;
+    }
+    DecodedSound& ds = sounds_[static_cast<std::size_t>(sound_index)];
+    if (!ds.valid_slot) {
+        return false;
+    }
+    stop_sound_locked(sound_index);
+    ds = DecodedSound{};
+    ds.valid_slot = false;
+    return true;
+}
+
+bool AudioEngine::replace_sound(std::int32_t sound_index, std::string_view filename, std::uint32_t kind) {
+    stop_sound(sound_index);
+    DecodedSound replacement{};
+    replacement.valid_slot = true;
+    replacement.name = std::string(filename);
+    replacement.external_path = std::string(filename);
+    replacement.kind = kind;
+    if (vfs_ != nullptr) {
+        (void)try_load_external_sound_file(*vfs_, filename, replacement);
+    }
+    replacement.loaded = true;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sound_index < 0 || static_cast<std::size_t>(sound_index) >= sounds_.size()) {
+        return false;
+    }
+    sounds_[static_cast<std::size_t>(sound_index)] = std::move(replacement);
+    return true;
+}
+
+void AudioEngine::set_falloff_model(AudioFalloffModel model) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    falloff_model_ = model;
+}
+
+void AudioEngine::set_listener_position(float x, float y, float z) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    listener_.x = x;
+    listener_.y = y;
+    listener_.z = z;
+}
+
+void AudioEngine::set_listener_velocity(float vx, float vy, float vz) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    listener_.vx = vx;
+    listener_.vy = vy;
+    listener_.vz = vz;
+}
+
+void AudioEngine::set_listener_orientation(float lx, float ly, float lz, float ux, float uy, float uz) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    listener_.look_x = lx;
+    listener_.look_y = ly;
+    listener_.look_z = lz;
+    listener_.up_x = ux;
+    listener_.up_y = uy;
+    listener_.up_z = uz;
+}
+
+std::int32_t AudioEngine::emitter_create() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (std::size_t i = 0; i < emitters_.size(); ++i) {
+        if (!emitters_[i].alive) {
+            emitters_[i] = AudioEmitterState{};
+            emitters_[i].alive = true;
+            return static_cast<std::int32_t>(i);
+        }
+    }
+    AudioEmitterState em{};
+    em.alive = true;
+    emitters_.push_back(em);
+    return static_cast<std::int32_t>(emitters_.size() - 1u);
+}
+
+void AudioEngine::emitter_free(std::int32_t emitter_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size()) {
+        emitters_[static_cast<std::size_t>(emitter_id)].alive = false;
+    }
+    for (ActiveVoice& v : voices_) {
+        if (v.emitter_id == emitter_id) {
+            v.emitter_id = -1;
+        }
+    }
+}
+
+bool AudioEngine::emitter_exists(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return emitter_id >= 0 &&
+           static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+           emitters_[static_cast<std::size_t>(emitter_id)].alive;
+}
+
+void AudioEngine::emitter_position(std::int32_t emitter_id, float x, float y, float z) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+        emitters_[static_cast<std::size_t>(emitter_id)].alive) {
+        AudioEmitterState& em = emitters_[static_cast<std::size_t>(emitter_id)];
+        em.x = x;
+        em.y = y;
+        em.z = z;
+    }
+}
+
+void AudioEngine::emitter_velocity(std::int32_t emitter_id, float vx, float vy, float vz) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+        emitters_[static_cast<std::size_t>(emitter_id)].alive) {
+        AudioEmitterState& em = emitters_[static_cast<std::size_t>(emitter_id)];
+        em.vx = vx;
+        em.vy = vy;
+        em.vz = vz;
+    }
+}
+
+void AudioEngine::emitter_falloff(std::int32_t emitter_id, float ref, float max_dist, float factor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+        emitters_[static_cast<std::size_t>(emitter_id)].alive) {
+        AudioEmitterState& em = emitters_[static_cast<std::size_t>(emitter_id)];
+        em.falloff_ref = std::max(0.001f, ref);
+        em.falloff_max = std::max(em.falloff_ref, max_dist);
+        em.falloff_factor = std::max(0.0f, factor);
+    }
+}
+
+void AudioEngine::emitter_gain(std::int32_t emitter_id, float gain) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+        emitters_[static_cast<std::size_t>(emitter_id)].alive) {
+        emitters_[static_cast<std::size_t>(emitter_id)].gain = std::max(0.0f, gain);
+    }
+}
+
+void AudioEngine::emitter_pitch(std::int32_t emitter_id, float pitch) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+        emitters_[static_cast<std::size_t>(emitter_id)].alive) {
+        emitters_[static_cast<std::size_t>(emitter_id)].pitch = std::clamp(pitch, 0.05f, 16.0f);
+    }
+}
+
+void AudioEngine::compute_spatial_gains(const ActiveVoice& v, float& out_left, float& out_right) const noexcept {
+    out_left = 1.0f;
+    out_right = 1.0f;
+    if (!v.positional) return;
+
+    float px = v.pos_x;
+    float py = v.pos_y;
+    float pz = v.pos_z;
+    float ref = v.falloff_ref;
+    float max_d = v.falloff_max;
+    float factor = v.falloff_factor;
+    float em_gain = 1.0f;
+    if (v.emitter_id >= 0 && static_cast<std::size_t>(v.emitter_id) < emitters_.size() &&
+        emitters_[static_cast<std::size_t>(v.emitter_id)].alive) {
+        const AudioEmitterState& em = emitters_[static_cast<std::size_t>(v.emitter_id)];
+        px = em.x;
+        py = em.y;
+        pz = em.z;
+        ref = em.falloff_ref;
+        max_d = em.falloff_max;
+        factor = em.falloff_factor;
+        em_gain = em.gain;
+    }
+
+    const float dx = px - listener_.x;
+    const float dy = py - listener_.y;
+    const float dz = pz - listener_.z;
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+    float atten = 1.0f;
+    switch (falloff_model_) {
+        case AudioFalloffModel::None:
+            atten = 1.0f;
+            break;
+        case AudioFalloffModel::InverseDistance:
+        case AudioFalloffModel::InverseDistanceClamped: {
+            const float d = (falloff_model_ == AudioFalloffModel::InverseDistanceClamped)
+                ? std::clamp(dist, ref, max_d) : std::max(dist, ref);
+            const float denom = ref + factor * (d - ref);
+            atten = (denom > 1e-4f) ? (ref / denom) : 1.0f;
+            break;
+        }
+        case AudioFalloffModel::LinearDistance:
+        case AudioFalloffModel::LinearDistanceClamped: {
+            const float d = (falloff_model_ == AudioFalloffModel::LinearDistanceClamped)
+                ? std::clamp(dist, ref, max_d) : std::min(dist, max_d);
+            const float span = std::max(1e-4f, max_d - ref);
+            atten = 1.0f - factor * std::max(0.0f, d - ref) / span;
+            break;
+        }
+        case AudioFalloffModel::ExponentDistance:
+        case AudioFalloffModel::ExponentDistanceClamped: {
+            const float d = (falloff_model_ == AudioFalloffModel::ExponentDistanceClamped)
+                ? std::clamp(dist, ref, max_d) : std::max(dist, ref);
+            atten = std::pow(std::max(1e-4f, d / std::max(1e-4f, ref)), -factor);
+            break;
+        }
+    }
+    atten = std::clamp(atten, 0.0f, 1.0f) * em_gain;
+
+    // Simple stereo pan based on listener right vector (cross(up, look))
+    float rx = listener_.up_y * listener_.look_z - listener_.up_z * listener_.look_y;
+    float ry = listener_.up_z * listener_.look_x - listener_.up_x * listener_.look_z;
+    float rz = listener_.up_x * listener_.look_y - listener_.up_y * listener_.look_x;
+    const float rlen = std::sqrt(rx * rx + ry * ry + rz * rz);
+    float pan = 0.0f;
+    if (rlen > 1e-4f && dist > 1e-4f) {
+        rx /= rlen;
+        ry /= rlen;
+        rz /= rlen;
+        pan = std::clamp((dx * rx + dy * ry + dz * rz) / dist, -1.0f, 1.0f);
+    }
+    out_left = atten * std::min(1.0f, 1.0f - pan * 0.5f);
+    out_right = atten * std::min(1.0f, 1.0f + pan * 0.5f);
 }
 
 void AudioEngine::update(double dt_seconds) {
@@ -389,7 +1044,6 @@ void AudioEngine::update(double dt_seconds) {
             }
         }
         if (!device_active_) {
-            // Advance playback timer in headless / silent mode
             if (v.sound_index >= 0 && static_cast<std::size_t>(v.sound_index) < sounds_.size()) {
                 const DecodedSound& ds = sounds_[static_cast<std::size_t>(v.sound_index)];
                 const double total_frames = !ds.pcm_stereo.empty()
@@ -429,8 +1083,17 @@ void AudioEngine::mix_samples(float* out_stereo, int frame_count) {
             continue;
         }
 
-        const float g = v.gain * master;
-        const double step = static_cast<double>(v.pitch);
+        float sl = 1.0f, sr = 1.0f;
+        compute_spatial_gains(v, sl, sr);
+        const float g_base = v.gain * master * (v.is_legacy ? legacy_global_volume_ : 1.0f);
+        const float gl = g_base * sl;
+        const float gr = g_base * sr;
+        float pitch = v.pitch;
+        if (v.emitter_id >= 0 && static_cast<std::size_t>(v.emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(v.emitter_id)].alive) {
+            pitch = emitters_[static_cast<std::size_t>(v.emitter_id)].pitch;
+        }
+        const double step = static_cast<double>(pitch);
         for (int i = 0; i < frame_count; ++i) {
             if (v.sample_pos >= static_cast<double>(total_frames)) {
                 if (v.looping) {
@@ -445,8 +1108,8 @@ void AudioEngine::mix_samples(float* out_stereo, int frame_count) {
             const float frac = static_cast<float>(v.sample_pos - static_cast<double>(idx0));
             const float l = ds.pcm_stereo[idx0 * 2u + 0u] + (ds.pcm_stereo[idx1 * 2u + 0u] - ds.pcm_stereo[idx0 * 2u + 0u]) * frac;
             const float r = ds.pcm_stereo[idx0 * 2u + 1u] + (ds.pcm_stereo[idx1 * 2u + 1u] - ds.pcm_stereo[idx0 * 2u + 1u]) * frac;
-            out_stereo[i * 2 + 0] += l * g;
-            out_stereo[i * 2 + 1] += r * g;
+            out_stereo[i * 2 + 0] += l * gl;
+            out_stereo[i * 2 + 1] += r * gr;
             v.sample_pos += step;
         }
     }

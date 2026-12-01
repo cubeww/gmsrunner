@@ -39,6 +39,9 @@ add_library(gms_platform STATIC
     "${GMS_SRC_DIR}/platform/vfs.h"
 )
 target_link_libraries(gms_platform PUBLIC gms_core)
+if(WIN32)
+    target_link_libraries(gms_platform PRIVATE shell32)
+endif()
 gms_apply_compiler_options(gms_platform)
 
 add_library(gms_platform_sdl STATIC
@@ -123,11 +126,17 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/builtin_font_png.inc
     CONTENT "${GMS_FONT_PNG_BYTES}\n")
 
 add_library(gms_gfx STATIC
+    "${GMS_SRC_DIR}/gfx/d3d_model.cpp"
+    "${GMS_SRC_DIR}/gfx/d3d_model.h"
     "${GMS_SRC_DIR}/gfx/gl_headers.h"
     "${GMS_SRC_DIR}/gfx/gl_state.cpp"
     "${GMS_SRC_DIR}/gfx/gl_state.h"
+    "${GMS_SRC_DIR}/gfx/mat4.h"
     "${GMS_SRC_DIR}/gfx/renderer_2d.cpp"
     "${GMS_SRC_DIR}/gfx/renderer_2d.h"
+    "${GMS_SRC_DIR}/gfx/renderer_3d.cpp"
+    "${GMS_SRC_DIR}/runtime/asset_manager.cpp"
+    "${GMS_SRC_DIR}/runtime/asset_manager.h"
 )
 target_include_directories(gms_gfx PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(gms_gfx PUBLIC
@@ -162,18 +171,48 @@ gms_apply_compiler_options(gms_audio)
 add_library(gms_runtime STATIC
     "${GMS_SRC_DIR}/runtime/builtins_2d.cpp"
     "${GMS_SRC_DIR}/runtime/builtins_2d.h"
+    "${GMS_SRC_DIR}/runtime/builtins_dnd.cpp"
+    "${GMS_SRC_DIR}/runtime/builtins_dnd.h"
+    "${GMS_SRC_DIR}/runtime/builtins_phase4.h"
+    "${GMS_SRC_DIR}/runtime/builtins_phase4_gfx.cpp"
+    "${GMS_SRC_DIR}/runtime/builtins_phase4_sys.cpp"
+    "${GMS_SRC_DIR}/runtime/collision.cpp"
+    "${GMS_SRC_DIR}/runtime/collision.h"
+    "${GMS_SRC_DIR}/runtime/ds_manager.cpp"
+    "${GMS_SRC_DIR}/runtime/ds_json.cpp"
+    "${GMS_SRC_DIR}/runtime/ds_serialization.cpp"
+    "${GMS_SRC_DIR}/runtime/ds_manager.h"
+    "${GMS_SRC_DIR}/runtime/ds_secure_save.cpp"
+    "${GMS_SRC_DIR}/runtime/file_ini_manager.cpp"
+    "${GMS_SRC_DIR}/runtime/file_ini_manager.h"
     "${GMS_SRC_DIR}/runtime/game_runtime.cpp"
+    "${GMS_SRC_DIR}/runtime/game_save.cpp"
+    "${GMS_SRC_DIR}/runtime/game_save.h"
+    "${GMS_SRC_DIR}/runtime/game_save_instances.cpp"
+    "${GMS_SRC_DIR}/runtime/game_save_room.cpp"
     "${GMS_SRC_DIR}/runtime/game_runtime.h"
     "${GMS_SRC_DIR}/runtime/input_state.cpp"
     "${GMS_SRC_DIR}/runtime/input_state.h"
+    "${GMS_SRC_DIR}/runtime/motion_planning.cpp"
+    "${GMS_SRC_DIR}/runtime/motion_planning.h"
+    "${GMS_SRC_DIR}/runtime/particle_system.cpp"
+    "${GMS_SRC_DIR}/runtime/particle_system.h"
+    "${GMS_SRC_DIR}/runtime/runner_random.h"
+    "${GMS_SRC_DIR}/runtime/path_manager.cpp"
+    "${GMS_SRC_DIR}/runtime/path_manager.h"
+    "${GMS_SRC_DIR}/runtime/timeline_manager.cpp"
+    "${GMS_SRC_DIR}/runtime/timeline_manager.h"
 )
-target_link_libraries(gms_runtime PUBLIC
+target_link_libraries(gms_runtime PRIVATE gms_miniz PUBLIC
     gms_vm
     gms_gfx
     gms_audio
     gms_yyjson
 )
 gms_apply_compiler_options(gms_runtime)
+if(WIN32)
+    target_link_libraries(gms_runtime PRIVATE advapi32)
+endif()
 
 # ---------------------------------------------------------------------------
 # Host executables

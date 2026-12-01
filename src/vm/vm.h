@@ -68,6 +68,8 @@ using ExtraBuiltinWriteFn = bool (*)(
     std::int32_t array_idx,
     const RValue& val);
 using RoomLoadedCallback = std::function<void(std::int32_t room_index)>;
+using GcRootsCallback = std::function<void(GcHeap::GcRoots& roots)>;
+using SpriteLookupFn = const SpriteAsset* (*)(void* user_data, std::int32_t sprite_index);
 
 struct TryHandler {
     std::int32_t catch_ip = -1;
@@ -117,10 +119,16 @@ struct EffectiveEventHandler {
 
 struct ObjectRuntimeInfo {
     std::int32_t parent_id = -1;
+    std::int32_t sprite_index = -1;
+    std::int32_t mask_index = -1;
+    double depth = 0.0;
+    bool visible = true;
+    bool solid = false;
+    bool persistent = false;
     std::vector<std::int32_t> ancestors; // [self_obj, parent, grandparent, ...]
     std::list<InstanceObject*> direct_instances;
     std::list<InstanceObject*> recursive_instances;
-    std::vector<std::int32_t> collision_targets; // sorted ascending, includes inherited
+    std::vector<std::int32_t> collision_targets; // concrete partner types, each object pair owned by one side
     std::unordered_map<std::uint64_t, EffectiveEventHandler> effective_events;
     const EffectiveEventHandler* draw_normal_handler = nullptr;
     bool has_per_instance_mouse_events = false;
@@ -173,12 +181,24 @@ public:
         extra_write_fn_ = write_fn;
     }
     void set_room_loaded_callback(RoomLoadedCallback cb) { room_loaded_cb_ = std::move(cb); }
+    void set_persistent_room_callbacks(
+        std::function<void(std::int32_t, std::vector<InstanceHandle>)> suspend,
+        std::function<bool(std::int32_t)> resume) {
+        suspend_room_cb_ = std::move(suspend);
+        resume_room_cb_ = std::move(resume);
+    }
+    void set_gc_roots_callback(GcRootsCallback cb) { gc_roots_cb_ = std::move(cb); }
+    void set_sprite_lookup_hook(SpriteLookupFn fn) noexcept { sprite_lookup_fn_ = fn; }
+    [[nodiscard]] const SpriteAsset* lookup_sprite(std::int32_t sprite_index) const noexcept;
 
     // Headless / Runtime lifecycle
     Status start_game();
     Status end_game();
     Status load_room(std::int32_t room_index);
     Status step_frame();
+    Status dispatch_collisions(
+        const std::function<bool(const InstanceObject&, const InstanceObject&)>& collide,
+        const std::function<void(InstanceObject&)>& advance_path = {});
 
     // Direct code execution
     Result<RValue> execute_code(
@@ -209,14 +229,21 @@ public:
         bool override_depth = false,
         double initial_depth = 0.0);
     Status destroy_instance(InstanceObject* inst, bool run_destroy_event = true);
+    Status change_instance(InstanceObject* inst, std::int32_t new_object_index, bool perform_events = true);
     void set_instance_depth(InstanceObject* inst, double new_depth);
     void set_instance_active(InstanceObject* inst, bool active);
     void update_active_lists();
+    // Returns true when a room change, restart or game end interrupts the step.
+    [[nodiscard]] bool finish_event_phase();
     [[nodiscard]] std::uint64_t advance_create_counter() noexcept { return current_create_counter_++; }
     [[nodiscard]] std::size_t active_instance_count() const noexcept { return active_instance_count_; }
     [[nodiscard]] const std::list<InstanceObject*>& depth_ordered_instances() const noexcept { return depth_ordered_active_; }
     [[nodiscard]] const std::list<InstanceObject*>& collidable_instances() const noexcept { return collidable_instances_; }
     [[nodiscard]] const ObjectRuntimeInfo* object_info(std::int32_t object_index) const noexcept;
+    [[nodiscard]] ObjectRuntimeInfo* object_info_mut(std::int32_t object_index) noexcept {
+        return (object_index >= 0 && static_cast<std::size_t>(object_index) < object_info_.size())
+            ? &object_info_[static_cast<std::size_t>(object_index)] : nullptr;
+    }
     [[nodiscard]] bool has_pending_active_changes() const noexcept { return !pending_active_changes_.empty(); }
     [[nodiscard]] bool has_any_per_instance_mouse_events() const noexcept { return has_any_per_instance_mouse_events_; }
     [[nodiscard]] bool has_any_outside_or_boundary_events() const noexcept { return has_any_outside_or_boundary_events_; }
@@ -253,14 +280,14 @@ public:
             return;
         }
         if (target >= 0 && static_cast<std::size_t>(target) < object_info_.size()) {
-            if (pending_active_changes_.empty()) {
+            if (pending_active_changes_.empty() && pending_object_changes_.empty()) {
                 for (InstanceObject* inst : object_info_[static_cast<std::size_t>(target)].recursive_instances) {
                     if (inst != nullptr && inst->active && !inst->destroyed) {
                         if (!fn(inst)) return;
                     }
                 }
             } else {
-                // Rare same-event activation/deactivation: walk creation-ordered master list.
+                // Object queries see the current type even before event lists have been relinked.
                 for (const auto& inst : instances_) {
                     if (inst && inst->active && !inst->destroyed &&
                         is_object_or_ancestor(inst->object_index, target)) {
@@ -294,6 +321,11 @@ public:
     void advance_frame_counter() noexcept { ++frame_counter_; }
     [[nodiscard]] std::uint64_t frame_counter() const noexcept { return frame_counter_; }
     void clear_all_instances();
+    std::int64_t next_instance_id() const noexcept { return next_instance_id_; }
+    void restore_game_state(std::int32_t room, std::int32_t pending_room, std::int32_t last_id,
+                            double score, double lives, double health, GlobalScope& globals);
+    void restore_room_state(double width, double height, double speed, bool persistent,
+                            std::vector<InstanceHandle> instances);
 
     // Exception mechanism (used by @@try_hook@@, @@throw@@, runtime errors)
     void try_hook(std::int32_t catch_byte_off, std::int32_t finally_byte_off);
@@ -323,6 +355,9 @@ public:
     bool cow_enabled() const noexcept { return data_ != nullptr && data_->profile.compat.copy_on_write_enabled; }
 
     std::int32_t current_room() const noexcept { return current_room_index_; }
+    bool has_pending_transition() const noexcept {
+        return pending_room_goto_ != -1 || game_restart_requested_ || game_ended_;
+    }
     std::int32_t pending_room_goto() const noexcept { return pending_room_goto_; }
     std::int32_t consume_pending_room_goto() noexcept {
         const std::int32_t r = pending_room_goto_;
@@ -373,7 +408,9 @@ private:
     void clear_program_state();
     void gather_gc_roots(GcHeap::GcRoots& roots) const;
     Status leave_room(bool ending_game);
+    Status run_step_events();
     Status run_loop(std::size_t target_frame_depth);
+    void finish_frame(RValue result);
     void register_core_builtin_vars();
     void rebind_func_builtins();
     void rebind_var_symbols();
@@ -381,7 +418,17 @@ private:
     std::int32_t resolve_byte_offset_to_ip(std::uint32_t blob_index, std::int32_t byte_off) const noexcept;
 
     // Stack helpers
-    void push(RValue v) { stack_.push_back(std::move(v)); }
+    struct StackOperand {
+        RValue value;
+        std::uint8_t width = sizeof(RValue);
+    };
+    void push(RValue v, std::uint8_t width = sizeof(RValue)) {
+        stack_.push_back({std::move(v), width});
+    }
+    bool take_stack_bytes(std::size_t& end, std::size_t bytes, std::size_t base) const noexcept;
+    std::size_t operand_count() const noexcept {
+        return stack_.size() - (frames_.empty() ? 0u : frames_.back().stack_base);
+    }
     RValue pop();
     const RValue& peek(std::size_t from_top = 0) const;
 
@@ -432,7 +479,6 @@ private:
     bool unwind_exception_internal(std::size_t min_frame_depth);
 
     // Collision helper for Step collision events
-    void dispatch_collisions();
     bool instances_collide_bbox(const InstanceObject& a, const InstanceObject& b) const;
 
     // Object-indexed & depth-ordered active list helpers
@@ -463,7 +509,7 @@ private:
     std::vector<BuiltinVarEntry> builtin_vars_;
     std::unordered_map<std::string, std::int32_t> builtin_var_name_to_id_;
 
-    std::vector<RValue> stack_;
+    std::vector<StackOperand> stack_;
     std::vector<RValue> locals_stack_;
     std::vector<RValue> frame_args_stack_;
     // Nested callbacks may append more slots while outer calls still hold theirs.
@@ -491,6 +537,7 @@ private:
     std::list<InstanceObject*> collidable_instances_;
     std::vector<InstanceObject*> pending_depth_changes_;
     std::vector<InstanceObject*> pending_active_changes_;
+    std::vector<InstanceObject*> pending_object_changes_;
     std::uint64_t current_create_counter_ = 0;
     std::size_t active_instance_count_ = 0;
     std::int64_t next_instance_id_ = 100001;
@@ -510,6 +557,10 @@ private:
     ExtraBuiltinReadFn extra_read_fn_ = nullptr;
     ExtraBuiltinWriteFn extra_write_fn_ = nullptr;
     RoomLoadedCallback room_loaded_cb_;
+    std::function<void(std::int32_t, std::vector<InstanceHandle>)> suspend_room_cb_;
+    std::function<bool(std::int32_t)> resume_room_cb_;
+    GcRootsCallback gc_roots_cb_;
+    SpriteLookupFn sprite_lookup_fn_ = nullptr;
 
     double math_epsilon_ = kDefaultMathEpsilon;
     double score_ = 0.0;

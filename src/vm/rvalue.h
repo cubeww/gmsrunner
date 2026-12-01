@@ -71,6 +71,7 @@ struct RefArray {
     std::uint32_t gc_mark_epoch = 0;
     std::uint8_t gc_gen = 0;
     bool gc_releasing = false;
+    bool is_legacy_2d = false;
     std::int64_t owner_id = 0;
     std::vector<RValue> elements;
 

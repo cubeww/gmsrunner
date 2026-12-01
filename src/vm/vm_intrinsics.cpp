@@ -515,6 +515,113 @@ RValue bi_array_resize(Vm&, YYObjectBase*, YYObjectBase*, const RValue* args, st
     return RValue::make_undefined();
 }
 
+RValue bi_array_insert(Vm&, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    if (argc < 3u || !args[0].is_array()) {
+        return RValue::make_undefined();
+    }
+    RefArray* arr = args[0].v.arr;
+    std::int32_t idx = args[1].as_int32();
+    const std::int32_t len = static_cast<std::int32_t>(arr->elements.size());
+    if (idx < 0) idx = std::max(0, len + idx);
+    if (static_cast<std::size_t>(idx) > arr->elements.size()) {
+        arr->resize(static_cast<std::size_t>(idx));
+    }
+    const std::size_t insert_count = argc - 2u;
+    arr->elements.insert(
+        arr->elements.begin() + static_cast<std::ptrdiff_t>(idx),
+        args + 2u,
+        args + 2u + insert_count);
+    return RValue::make_undefined();
+}
+
+RValue bi_array_delete(Vm&, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    if (argc < 3u || !args[0].is_array()) {
+        return RValue::make_undefined();
+    }
+    RefArray* arr = args[0].v.arr;
+    const std::int32_t len = static_cast<std::int32_t>(arr->elements.size());
+    if (len == 0) return RValue::make_undefined();
+    std::int32_t idx = args[1].as_int32();
+    std::int32_t num = args[2].as_int32();
+    if (idx < 0) idx = len + idx;
+    if (num < 0) {
+        idx = idx + num + 1;
+        num = -num;
+    }
+    if (idx < 0) {
+        num += idx;
+        idx = 0;
+    }
+    if (idx >= len || num <= 0) return RValue::make_undefined();
+    const std::int32_t end_idx = std::min(len, idx + num);
+    arr->elements.erase(
+        arr->elements.begin() + static_cast<std::ptrdiff_t>(idx),
+        arr->elements.begin() + static_cast<std::ptrdiff_t>(end_idx));
+    return RValue::make_undefined();
+}
+
+RValue bi_array_concat(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    RefArray* out = vm.heap().alloc_array(0u, vm.current_array_owner());
+    for (std::size_t i = 0; i < argc; ++i) {
+        if (args[i].is_array()) {
+            const auto& elems = args[i].v.arr->elements;
+            out->elements.insert(out->elements.end(), elems.begin(), elems.end());
+        }
+    }
+    return RValue::make_array(out);
+}
+
+RValue bi_array_length_1d(Vm&, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    if (argc < 1u || !args[0].is_array()) {
+        return RValue::make_real(0.0);
+    }
+    const RefArray* arr = args[0].v.arr;
+    if (arr->is_legacy_2d) {
+        if (!arr->elements.empty() && arr->elements[0].is_array()) {
+            return RValue::make_real(static_cast<double>(arr->elements[0].v.arr->length()));
+        }
+        return RValue::make_real(0.0);
+    }
+    return RValue::make_real(static_cast<double>(arr->length()));
+}
+
+RValue bi_array_height_2d(Vm&, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    if (argc < 1u || !args[0].is_array()) return RValue::make_real(0.0);
+    const RefArray* arr = args[0].v.arr;
+    if (arr->is_legacy_2d) return RValue::make_real(static_cast<double>(arr->length()));
+    if (arr->elements.empty()) return RValue::make_real(0.0);
+    if (arr->elements[0].is_array()) return RValue::make_real(static_cast<double>(arr->length()));
+    return RValue::make_real(1.0);
+}
+
+RValue bi_array_length_2d(Vm&, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    if (argc < 2u || !args[0].is_array()) return RValue::make_real(0.0);
+    const RefArray* arr = args[0].v.arr;
+    const std::int32_t row = args[1].as_int32();
+    if (row < 0) return RValue::make_real(0.0);
+    if (!arr->is_legacy_2d && row == 0 && !arr->elements.empty() && !arr->elements[0].is_array()) {
+        return RValue::make_real(static_cast<double>(arr->length()));
+    }
+    if (static_cast<std::size_t>(row) >= arr->elements.size()) return RValue::make_real(0.0);
+    const RValue& elem = arr->elements[static_cast<std::size_t>(row)];
+    if (!elem.is_array()) return RValue::make_real(0.0);
+    return RValue::make_real(static_cast<double>(elem.v.arr->length()));
+}
+
+RValue bi_array_equals(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    if (argc < 2u || !args[0].is_array() || !args[1].is_array()) return RValue::make_bool(false);
+    const RefArray* a = args[0].v.arr;
+    const RefArray* b = args[1].v.arr;
+    if (a == b) return RValue::make_bool(true);
+    if (a->elements.size() != b->elements.size()) return RValue::make_bool(false);
+    for (std::size_t i = 0; i < a->elements.size(); ++i) {
+        if (!rvalue_compare(a->elements[i], b->elements[i], VmCmpOp::Eq, vm.math_epsilon())) {
+            return RValue::make_bool(false);
+        }
+    }
+    return RValue::make_bool(true);
+}
+
 // ---------------------------------------------------------------------------
 // Math Functions
 // ---------------------------------------------------------------------------
@@ -791,7 +898,7 @@ void register_core_builtins(Vm& vm) {
 
     // Arrays
     vm.register_builtin("array_length", bi_array_length);
-    vm.register_builtin("array_length_1d", bi_array_length);
+    vm.register_builtin("array_length_1d", bi_array_length_1d);
     vm.register_builtin("array_create", bi_array_create);
     vm.register_builtin("array_copy", bi_array_copy);
     vm.register_builtin("array_get", bi_array_get);
@@ -799,6 +906,12 @@ void register_core_builtins(Vm& vm) {
     vm.register_builtin("array_push", bi_array_push);
     vm.register_builtin("array_pop", bi_array_pop);
     vm.register_builtin("array_resize", bi_array_resize);
+    vm.register_builtin("array_insert", bi_array_insert);
+    vm.register_builtin("array_delete", bi_array_delete);
+    vm.register_builtin("array_concat", bi_array_concat);
+    vm.register_builtin("array_height_2d", bi_array_height_2d);
+    vm.register_builtin("array_length_2d", bi_array_length_2d);
+    vm.register_builtin("array_equals", bi_array_equals);
 
     // Math
     vm.register_builtin("abs", bi_abs);

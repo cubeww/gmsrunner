@@ -37,6 +37,7 @@ struct Gen8Info {
     std::uint32_t default_window_width = 640;
     std::uint32_t default_window_height = 480;
     std::uint32_t info_flags = 0;
+    [[nodiscard]] bool uses_roaming_save_dir() const noexcept { return (info_flags & 0x2000u) != 0; }
     std::int64_t timestamp = 0;
     std::string display_name;
     std::uint64_t active_targets = 0;
@@ -358,14 +359,14 @@ struct RoomInstance {
 };
 
 struct RoomTile {
-    std::int32_t x = 0;
-    std::int32_t y = 0;
+    double x = 0.0;
+    double y = 0.0;
     std::int32_t asset_id = -1;
     std::int32_t src_x = 0;
     std::int32_t src_y = 0;
     std::int32_t width = 0;
     std::int32_t height = 0;
-    std::int32_t depth = 0;
+    double depth = 0.0;
     std::uint32_t instance_id = 0;
     float scale_x = 1.0f;
     float scale_y = 1.0f;

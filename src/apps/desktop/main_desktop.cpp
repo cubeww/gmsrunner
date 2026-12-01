@@ -127,10 +127,13 @@ void compute_initial_window_size(const gms::GameData& data, int& out_w, int& out
 void forward_host_event(const gms::HostEvent& ev, gms::InputState& input) {
     switch (ev.type) {
         case gms::HostEventType::KeyDown:
-            input.on_key_down(ev.keycode, ev.repeat);
+            input.on_key_down(ev.keycode, ev.repeat, ev.specific_vk);
             break;
         case gms::HostEventType::KeyUp:
-            input.on_key_up(ev.keycode);
+            input.on_key_up(ev.keycode, ev.specific_vk);
+            break;
+        case gms::HostEventType::TextInput:
+            input.on_text_input(ev.text);
             break;
         case gms::HostEventType::MouseMove:
             input.on_mouse_move(ev.mouse_x, ev.mouse_y);
@@ -218,6 +221,10 @@ int main(int argc, char** argv) {
     const GameData& data = loaded.value();
     log_info("app", log_format("Loaded %s (%s)", data.source_name.c_str(), data.profile.summary().c_str()));
 
+    if (const Status s = vfs.mount_desktop_save_dir(data.gen8.game_name, data.source_name, data.gen8.uses_roaming_save_dir()); !s) {
+        log_warn("vfs", s.error().message);
+    }
+
     std::optional<InputReplay> replay;
     if (!args.replay_path.empty()) {
         auto rep = InputReplay::load_json(path_from_utf8(args.replay_path));
@@ -277,7 +284,7 @@ int main(int argc, char** argv) {
     RuntimeConfig rt_cfg{};
     rt_cfg.headless = false;
     rt_cfg.enable_audio_device = !args.no_audio;
-    if (const Status s = runtime.init(data, &renderer, rt_cfg); !s) {
+    if (const Status s = runtime.init(data, &renderer, rt_cfg, &vfs); !s) {
         log_error("runtime", s.error().message);
         renderer.shutdown();
         host.shutdown();
@@ -287,10 +294,20 @@ int main(int argc, char** argv) {
     HostWindowBridge bridge{};
     bridge.set_caption = [&host](const std::string& cap) { host.set_window_title(cap); };
     bridge.set_size = [&host](int w, int h) { host.set_window_size(w, h); };
+    bridge.set_position = [&host](int x, int y) { host.set_window_position(x, y); };
+    bridge.center = [&host]() { host.center_window(); };
     bridge.set_fullscreen = [&host](bool fs) { host.set_fullscreen(fs); };
     bridge.is_fullscreen = [&host]() { return host.is_fullscreen(); };
     bridge.get_width = [&host]() { return host.window_width(); };
     bridge.get_height = [&host]() { return host.window_height(); };
+    bridge.get_x = [&host]() { return host.window_x(); };
+    bridge.get_y = [&host]() { return host.window_y(); };
+    bridge.has_focus = [&host]() { return host.has_focus(); };
+    bridge.set_cursor_visible = [&host](bool vis) { host.set_cursor_visible(vis); };
+    bridge.has_clipboard = [&host]() { return host.has_clipboard_text(); };
+    bridge.get_clipboard = [&host]() { return host.get_clipboard_text(); };
+    bridge.set_clipboard = [&host](const std::string& txt) { host.set_clipboard_text(txt); };
+    bridge.set_gamepad_vibration = [&host](int slot, float l, float r) { host.set_gamepad_vibration(slot, l, r); };
     runtime.set_window_bridge(std::move(bridge));
 
     host.set_event_callback([&runtime](const HostEvent& ev) {
@@ -340,8 +357,13 @@ int main(int argc, char** argv) {
     // Automated captures can omit intermediate window swaps, but still run
     // the same input, Step and Draw code on every frame of the replay.
     const bool fast_forward = replay.has_value() && args.no_vsync && !args.screenshot_path.empty();
+    std::array<GamepadPollState, SdlHost::kMaxGamepads> gp_poll{};
     host.run_loop(
         [&](const FrameInfo& frame) -> bool {
+            host.poll_gamepads(gp_poll);
+            for (std::size_t s = 0; s < SdlHost::kMaxGamepads; ++s) {
+                runtime.input().update_gamepad_slot(s, gp_poll[s].connected, gp_poll[s].description, gp_poll[s].button_values, gp_poll[s].axes);
+            }
             if (replay) {
                 const auto it = replay->frames.find(total_steps);
                 if (it != replay->frames.end()) runtime.input().apply_replay_frame(it->second);

@@ -10,11 +10,14 @@
 #include <emscripten/emscripten.h>
 #endif
 
+#include <algorithm>
+
 namespace gms {
 
 namespace {
 
-std::int32_t sdl_key_to_gm_vk(SDL_Keycode key) noexcept {
+std::int32_t sdl_key_to_gm_vk(SDL_Keycode key, std::int32_t& out_specific) noexcept {
+    out_specific = 0;
     if (key >= SDLK_A && key <= SDLK_Z) {
         return static_cast<std::int32_t>('A' + (key - SDLK_A));
     }
@@ -29,12 +32,12 @@ std::int32_t sdl_key_to_gm_vk(SDL_Keycode key) noexcept {
         case SDLK_TAB:       return 9;
         case SDLK_RETURN:
         case SDLK_KP_ENTER:  return 13;
-        case SDLK_LSHIFT:
-        case SDLK_RSHIFT:    return 16;
-        case SDLK_LCTRL:
-        case SDLK_RCTRL:     return 17;
-        case SDLK_LALT:
-        case SDLK_RALT:      return 18;
+        case SDLK_LSHIFT:    out_specific = 160; return 16;
+        case SDLK_RSHIFT:    out_specific = 161; return 16;
+        case SDLK_LCTRL:     out_specific = 162; return 17;
+        case SDLK_RCTRL:     out_specific = 163; return 17;
+        case SDLK_LALT:      out_specific = 164; return 18;
+        case SDLK_RALT:      out_specific = 165; return 18;
         case SDLK_PAUSE:     return 19;
         case SDLK_ESCAPE:    return 27;
         case SDLK_SPACE:     return 32;
@@ -46,6 +49,7 @@ std::int32_t sdl_key_to_gm_vk(SDL_Keycode key) noexcept {
         case SDLK_UP:        return 38;
         case SDLK_RIGHT:     return 39;
         case SDLK_DOWN:      return 40;
+        case SDLK_PRINTSCREEN: return 44;
         case SDLK_INSERT:    return 45;
         case SDLK_DELETE:    return 46;
         case SDLK_KP_0:      return 96;
@@ -63,6 +67,17 @@ std::int32_t sdl_key_to_gm_vk(SDL_Keycode key) noexcept {
         case SDLK_KP_MINUS:    return 109;
         case SDLK_KP_PERIOD:   return 110;
         case SDLK_KP_DIVIDE:   return 111;
+        case SDLK_SEMICOLON:   return 186;
+        case SDLK_EQUALS:      return 187;
+        case SDLK_COMMA:       return 188;
+        case SDLK_MINUS:       return 189;
+        case SDLK_PERIOD:      return 190;
+        case SDLK_SLASH:       return 191;
+        case SDLK_GRAVE:       return 192;
+        case SDLK_LEFTBRACKET: return 219;
+        case SDLK_BACKSLASH:   return 220;
+        case SDLK_RIGHTBRACKET: return 221;
+        case SDLK_APOSTROPHE:  return 222;
         default:
             if (key >= 32 && key < 127) {
                 return static_cast<std::int32_t>(key);
@@ -78,6 +93,11 @@ std::int32_t sdl_mouse_btn_to_gm(std::uint8_t button) noexcept {
         case SDL_BUTTON_MIDDLE: return 3; // mb_middle
         default:                return 0;
     }
+}
+
+float norm_axis(Sint16 v) noexcept {
+    const float f = static_cast<float>(v) / 32767.0f;
+    return std::clamp(f, -1.0f, 1.0f);
 }
 
 } // namespace
@@ -161,6 +181,8 @@ Status SdlHost::initialize(const WindowConfig& config) {
 #endif
 
     SDL_GL_SetSwapInterval(config_.vsync ? 1 : 0);
+    SDL_StartTextInput(window_);
+    open_initial_gamepads();
     update_drawable_size();
 
     start_time_sec_ = clock_now_seconds();
@@ -168,12 +190,64 @@ Status SdlHost::initialize(const WindowConfig& config) {
     return Status::ok_result();
 }
 
+void SdlHost::open_initial_gamepads() {
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    if (ids != nullptr) {
+        for (int i = 0; i < count; ++i) {
+            handle_gamepad_added(static_cast<std::uint32_t>(ids[i]));
+        }
+        SDL_free(ids);
+    }
+}
+
+void SdlHost::handle_gamepad_added(std::uint32_t instance_id) {
+    for (std::size_t i = 0; i < kMaxGamepads; ++i) {
+        if (gamepads_[i] != nullptr && gamepad_ids_[i] == instance_id) {
+            return;
+        }
+    }
+    for (std::size_t i = 0; i < kMaxGamepads; ++i) {
+        if (gamepads_[i] == nullptr) {
+            SDL_Gamepad* gp = SDL_OpenGamepad(static_cast<SDL_JoystickID>(instance_id));
+            if (gp != nullptr) {
+                gamepads_[i] = gp;
+                gamepad_ids_[i] = instance_id;
+            }
+            return;
+        }
+    }
+}
+
+void SdlHost::handle_gamepad_removed(std::uint32_t instance_id) {
+    for (std::size_t i = 0; i < kMaxGamepads; ++i) {
+        if (gamepads_[i] != nullptr && gamepad_ids_[i] == instance_id) {
+            SDL_CloseGamepad(gamepads_[i]);
+            gamepads_[i] = nullptr;
+            gamepad_ids_[i] = 0u;
+            return;
+        }
+    }
+}
+
+void SdlHost::close_all_gamepads() {
+    for (std::size_t i = 0; i < kMaxGamepads; ++i) {
+        if (gamepads_[i] != nullptr) {
+            SDL_CloseGamepad(gamepads_[i]);
+            gamepads_[i] = nullptr;
+            gamepad_ids_[i] = 0u;
+        }
+    }
+}
+
 void SdlHost::shutdown() {
+    close_all_gamepads();
     if (gl_context_ != nullptr) {
         SDL_GL_DestroyContext(gl_context_);
         gl_context_ = nullptr;
     }
     if (window_ != nullptr) {
+        SDL_StopTextInput(window_);
         SDL_DestroyWindow(window_);
         window_ = nullptr;
     }
@@ -199,6 +273,12 @@ bool SdlHost::pump_events() {
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 update_drawable_size();
                 break;
+            case SDL_EVENT_GAMEPAD_ADDED:
+                handle_gamepad_added(static_cast<std::uint32_t>(event.gdevice.which));
+                break;
+            case SDL_EVENT_GAMEPAD_REMOVED:
+                handle_gamepad_removed(static_cast<std::uint32_t>(event.gdevice.which));
+                break;
             case SDL_EVENT_KEY_DOWN: {
                 if (config_.escape_quits && event.key.key == SDLK_ESCAPE) {
                     quit_requested_ = true;
@@ -206,7 +286,7 @@ bool SdlHost::pump_events() {
                 if (on_event_) {
                     HostEvent he{};
                     he.type = HostEventType::KeyDown;
-                    he.keycode = sdl_key_to_gm_vk(event.key.key);
+                    he.keycode = sdl_key_to_gm_vk(event.key.key, he.specific_vk);
                     he.repeat = event.key.repeat;
                     if (he.keycode != 0) {
                         on_event_(he);
@@ -218,10 +298,19 @@ bool SdlHost::pump_events() {
                 if (on_event_) {
                     HostEvent he{};
                     he.type = HostEventType::KeyUp;
-                    he.keycode = sdl_key_to_gm_vk(event.key.key);
+                    he.keycode = sdl_key_to_gm_vk(event.key.key, he.specific_vk);
                     if (he.keycode != 0) {
                         on_event_(he);
                     }
+                }
+                break;
+            }
+            case SDL_EVENT_TEXT_INPUT: {
+                if (on_event_ && event.text.text != nullptr) {
+                    HostEvent he{};
+                    he.type = HostEventType::TextInput;
+                    he.text = event.text.text;
+                    on_event_(he);
                 }
                 break;
             }
@@ -361,12 +450,110 @@ void SdlHost::set_window_size(int width, int height) {
     }
 }
 
+void SdlHost::set_window_position(int x, int y) {
+    if (window_ != nullptr) {
+        SDL_SetWindowPosition(window_, x, y);
+    }
+}
+
+void SdlHost::center_window() {
+    if (window_ != nullptr) {
+        SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    }
+}
+
 void SdlHost::set_fullscreen(bool fullscreen) {
     fullscreen_ = fullscreen;
     if (window_ != nullptr) {
         SDL_SetWindowFullscreen(window_, fullscreen);
         update_drawable_size();
     }
+}
+
+void SdlHost::set_cursor_visible(bool visible) {
+    if (visible) {
+        SDL_ShowCursor();
+    } else {
+        SDL_HideCursor();
+    }
+}
+
+bool SdlHost::has_focus() const noexcept {
+    if (window_ == nullptr) return true;
+    return (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0u;
+}
+
+int SdlHost::window_x() const noexcept {
+    int x = 0, y = 0;
+    if (window_ != nullptr) SDL_GetWindowPosition(window_, &x, &y);
+    return x;
+}
+
+int SdlHost::window_y() const noexcept {
+    int x = 0, y = 0;
+    if (window_ != nullptr) SDL_GetWindowPosition(window_, &x, &y);
+    return y;
+}
+
+bool SdlHost::has_clipboard_text() const {
+    return SDL_HasClipboardText();
+}
+
+std::string SdlHost::get_clipboard_text() const {
+    char* txt = SDL_GetClipboardText();
+    if (txt == nullptr) return {};
+    std::string out(txt);
+    SDL_free(txt);
+    return out;
+}
+
+void SdlHost::set_clipboard_text(const std::string& text) {
+    (void)SDL_SetClipboardText(text.c_str());
+}
+
+void SdlHost::poll_gamepads(std::array<GamepadPollState, kMaxGamepads>& out) const {
+    for (std::size_t i = 0; i < kMaxGamepads; ++i) {
+        GamepadPollState& st = out[i];
+        st = GamepadPollState{};
+        SDL_Gamepad* gp = gamepads_[i];
+        if (gp == nullptr || !SDL_GamepadConnected(gp)) {
+            continue;
+        }
+        st.connected = true;
+        const char* name = SDL_GetGamepadName(gp);
+        st.description = (name != nullptr) ? name : "Gamepad";
+
+        st.button_values[0] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_SOUTH) ? 1.0f : 0.0f;
+        st.button_values[1] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_EAST) ? 1.0f : 0.0f;
+        st.button_values[2] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_WEST) ? 1.0f : 0.0f;
+        st.button_values[3] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_NORTH) ? 1.0f : 0.0f;
+        st.button_values[4] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) ? 1.0f : 0.0f;
+        st.button_values[5] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) ? 1.0f : 0.0f;
+        st.button_values[6] = std::clamp(norm_axis(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)), 0.0f, 1.0f);
+        st.button_values[7] = std::clamp(norm_axis(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)), 0.0f, 1.0f);
+        st.button_values[8] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK) ? 1.0f : 0.0f;
+        st.button_values[9] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_START) ? 1.0f : 0.0f;
+        st.button_values[10] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_LEFT_STICK) ? 1.0f : 0.0f;
+        st.button_values[11] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_STICK) ? 1.0f : 0.0f;
+        st.button_values[12] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_UP) ? 1.0f : 0.0f;
+        st.button_values[13] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_DOWN) ? 1.0f : 0.0f;
+        st.button_values[14] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_LEFT) ? 1.0f : 0.0f;
+        st.button_values[15] = SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) ? 1.0f : 0.0f;
+
+        st.axes[0] = norm_axis(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX));
+        st.axes[1] = norm_axis(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTY));
+        st.axes[2] = norm_axis(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTX));
+        st.axes[3] = norm_axis(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTY));
+    }
+}
+
+void SdlHost::set_gamepad_vibration(int slot, float left_motor, float right_motor) {
+    if (slot < 0 || static_cast<std::size_t>(slot) >= kMaxGamepads) return;
+    SDL_Gamepad* gp = gamepads_[static_cast<std::size_t>(slot)];
+    if (gp == nullptr) return;
+    const auto lo = static_cast<Uint16>(std::clamp(left_motor, 0.0f, 1.0f) * 65535.0f);
+    const auto hi = static_cast<Uint16>(std::clamp(right_motor, 0.0f, 1.0f) * 65535.0f);
+    (void)SDL_RumbleGamepad(gp, lo, hi, 2000u);
 }
 
 } // namespace gms

@@ -25,6 +25,7 @@ public:
 
     // Sets the writable save area root (native directory or Emscripten IDBFS mount).
     Status mount_save_dir(const std::filesystem::path& path);
+    Status mount_desktop_save_dir(std::string_view project_name, std::string_view source_name, bool roaming);
 
     // Mounts an in-memory file into the read-only bundle overlay (case-insensitive).
     void mount_memory_file(std::string_view virtual_path, std::vector<std::uint8_t> bytes);
@@ -36,10 +37,23 @@ public:
     [[nodiscard]] bool bundle_exists(std::string_view rel_path) const;
     [[nodiscard]] Result<std::vector<std::uint8_t>> read_bundle_file(std::string_view rel_path) const;
 
-    // Read-write save area operations.
+    // Read-write save area operations (sandboxed under save_root_).
     [[nodiscard]] bool save_exists(std::string_view rel_path) const;
     [[nodiscard]] Result<std::vector<std::uint8_t>> read_save_file(std::string_view rel_path) const;
-    Status write_save_file(std::string_view rel_path, std::span<const std::uint8_t> bytes);
+    Status write_save_file(std::string_view rel_path, std::span<const std::uint8_t> bytes) const;
+    Status delete_save_file(std::string_view rel_path) const;
+    Status rename_save_file(std::string_view old_rel_path, std::string_view new_rel_path) const;
+    Status copy_file_to_save(std::string_view src_rel_path, std::string_view dst_rel_path) const;
+
+    // Combined GameMaker sandbox lookup (checks save area first, then bundle area).
+    [[nodiscard]] bool sandbox_exists(std::string_view rel_path) const;
+    [[nodiscard]] Result<std::vector<std::uint8_t>> read_sandbox_file(std::string_view rel_path) const;
+
+    // Directory & file enumeration helpers (for directory_* and file_find_*).
+    [[nodiscard]] bool directory_exists(std::string_view rel_path) const;
+    Status create_directory(std::string_view rel_path) const;
+    Status destroy_directory(std::string_view rel_path) const;
+    [[nodiscard]] std::vector<std::string> find_files(std::string_view mask, std::uint32_t attr_mask) const;
 
     [[nodiscard]] const std::filesystem::path& bundle_root() const noexcept { return bundle_root_; }
     [[nodiscard]] const std::filesystem::path& save_root() const noexcept { return save_root_; }

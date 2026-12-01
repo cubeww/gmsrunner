@@ -76,7 +76,7 @@ enum class VmOp : std::uint8_t {
     PushBuiltin,    // WAD 15+ PUSHBLTN
     PopVar,         // POP into variable/array/stacktop
     PopSwap,        // POP.e swap mode
-    Dup,            // Duplicate top (extra + 1) items
+    Dup,            // Duplicate (aux + 1) units of type1 from the top of the stack
     DupSwap,        // WAD 15+ DUP swap mode
     PopZ,           // Discard top of stack
 
@@ -111,9 +111,9 @@ struct VmInstruction {
     VmOp op = VmOp::Nop;
     VmDataType type1 = VmDataType::Variable;
     VmDataType type2 = VmDataType::Variable;
-    std::uint8_t extra = 0;         // CmpOp for Cmp, count for Dup, ref_type high byte for Var ops, swap_top for DupSwap
+    std::uint8_t extra = 0;         // CmpOp for Cmp, ref_type high byte for Var ops, below count for DupSwap
     std::int16_t inst_type = 0;     // Instance scope (-1 self, -2 other, -3 all, -4 noone, -5 global, -6 builtin, -7 local, -9 stacktop, -15 arg, -16 static, >=0 obj_id) or int16 imm / argc
-    std::uint16_t aux = 0;          // swap_size for DupSwap/PopSwap, break signal for Break, argc for Call/CallV
+    std::uint16_t aux = 0;          // Dup count minus one, top count for DupSwap, size for PopSwap, argc for Call/CallV
     std::uint32_t raw_offset = 0;   // Byte offset within parent bytecode blob (for disassembly/debug)
 
     union {

@@ -513,6 +513,10 @@ int cmd_run(
     }
     const GameData& data = loaded.value();
 
+    if (const Status s = vfs.mount_desktop_save_dir(data.gen8.game_name, data.source_name, data.gen8.uses_roaming_save_dir()); !s) {
+        log_warn("vfs", s.error().message);
+    }
+
     std::optional<InputReplay> replay;
     if (!replay_path.empty()) {
         auto rep = InputReplay::load_json(path_from_utf8(replay_path));
@@ -527,7 +531,7 @@ int cmd_run(
     RuntimeConfig cfg{};
     cfg.headless = true;
     cfg.enable_audio_device = false;
-    if (const Status s = runtime.init(data, nullptr, cfg); !s) {
+    if (const Status s = runtime.init(data, nullptr, cfg, &vfs); !s) {
         log_error("cli", s.error().message);
         return 1;
     }

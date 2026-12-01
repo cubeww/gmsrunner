@@ -65,6 +65,44 @@ constexpr std::uint8_t kRefArray = 0x00u;
 constexpr std::uint8_t kRefStackTop = 0x80u;
 constexpr std::uint8_t kRefRoomInstance = 0xE0u;
 
+// DoDup addresses the VM stack in bytes. A boxed integer takes a full RValue
+// slot, while the same integer from push.i or conv.v.i takes four bytes.
+constexpr std::uint8_t operand_width(VmDataType type) noexcept {
+    switch (type) {
+        case VmDataType::Variable: return sizeof(RValue);
+        case VmDataType::String:   return sizeof(RefString*);
+        case VmDataType::Double:
+        case VmDataType::Int64:    return 8;
+        default:                   return 4;
+    }
+}
+
+// WAD 16 DoPop and DoConvIntToVariable box raw integer operands as GM reals.
+RValue box_variable(RValue value, VmDataType operand_type, const FormatProfile& profile) {
+    if (profile.wad_version == 16 && !profile.is_gms2 &&
+        (operand_type == VmDataType::Int32 || operand_type == VmDataType::Int64)) {
+        return RValue::make_real(value.as_real());
+    }
+    return value;
+}
+
+constexpr std::uint8_t binary_result_width(const VmInstruction& insn) noexcept {
+    const VmDataType a = insn.type1;
+    const VmDataType b = insn.type2;
+    if (a == VmDataType::String || b == VmDataType::String) {
+        if (insn.op != VmOp::Add && insn.op != VmOp::Mul &&
+            !(insn.op == VmOp::Rem && (a == VmDataType::Variable || b == VmDataType::Variable))) {
+            return operand_width(VmDataType::Double);
+        }
+        // GML2VM ranks strings alongside 32-bit operands for promotion even
+        // when a native string pointer occupies eight bytes.
+        const auto rank = [](VmDataType t) { return t == VmDataType::String ? 4 : operand_width(t); };
+        const auto result = rank(a) == rank(b) ? std::min(a, b) : (rank(a) > rank(b) ? a : b);
+        return operand_width(result);
+    }
+    return std::max(operand_width(a), operand_width(b));
+}
+
 } // namespace
 
 Vm::Vm() {
@@ -190,9 +228,9 @@ void Vm::pop_args_into_vector(std::size_t argc, std::vector<RValue>& dst) {
         return;
     }
     const std::size_t n = stack_.size();
-    const std::size_t take = std::min(argc, n);
+    const std::size_t take = std::min(argc, operand_count());
     for (std::size_t i = 0; i < take; ++i) {
-        dst.push_back(std::move(stack_[n - 1u - i]));
+        dst.push_back(std::move(stack_[n - 1u - i].value));
     }
     stack_.resize(n - take);
     for (std::size_t i = take; i < argc; ++i) {
@@ -258,6 +296,8 @@ Status Vm::init(const GameData& data) {
     }
     data_ = &data;
     program_ = std::move(linked.value());
+    heap_.init_legacy_variable_ids(data.profile.wad_version >= 8 && data.profile.wad_version <= 12,
+                                   program_.var_symbols);
 
     // Intern all STRG entries for zero-allocation PushImmString.
     interned_strings_.reserve(data.strings.size());
@@ -350,6 +390,21 @@ Status Vm::leave_room(bool ending_game) {
     if (ending_game) {
         if (const Status s = perform_event_all(kEvOther, kEvOtherGameEnd); !s) return s;
     }
+    if (!ending_game && room_persistent_ && suspend_room_cb_) {
+        flush_destroyed_instances();
+        std::vector<InstanceHandle> residents;
+        for (auto& handle : instances_) {
+            InstanceObject* inst = handle.get();
+            if (inst->persistent && inst->active) continue;
+            unlink_instance_from_all_lists(inst);
+            id_to_instance_.erase(inst->instance_id);
+            if (inst->active) --active_instance_count_;
+            residents.push_back(std::move(handle));
+        }
+        std::erase(instances_, nullptr);
+        suspend_room_cb_(current_room_index_, std::move(residents));
+        return Status::ok_result();
+    }
 
     // Clean Up can create instances in the outgoing room. Those new instances
     // leave with the room without receiving the in-progress cleanup pass.
@@ -396,6 +451,11 @@ Status Vm::load_room(std::int32_t room_index) {
 
     if (room_loaded_cb_) {
         room_loaded_cb_(room_index);
+    }
+    if (resume_room_cb_ && resume_room_cb_(room_index)) {
+        const Status status = perform_event_all(kEvOther, kEvOtherRoomStart);
+        flush_destroyed_instances();
+        return status;
     }
 
     // Instantiate all room instances first (so cross-references by ID exist during Create).
@@ -507,16 +567,38 @@ Status Vm::step_frame() {
     }
     ++frame_counter_;
 
+    if (const Status s = run_step_events(); !s) return s;
+    flush_destroyed_instances();
+
+    (void)step_gc();
+
+    if (game_ended_) return end_game();
+    if (consume_game_restart()) return start_game();
+    const std::int32_t target = consume_pending_room_goto();
+    if (target >= 0) return load_room(target);
+
+    return Status::ok_result();
+}
+
+// Room changes take effect between event phases. All recipients of the
+// current phase finish before the runner skips the rest of the room's step.
+bool Vm::finish_event_phase() {
+    update_active_lists();
+    return has_pending_transition();
+}
+
+Status Vm::run_step_events() {
     for (auto& inst : instances_) {
         if (inst && inst->active && !inst->destroyed) {
             inst->xprevious = inst->x;
             inst->yprevious = inst->y;
+            inst->path_positionprevious = inst->path_position;
         }
     }
 
     // Begin Step
     if (const Status s = perform_event_all(kEvStep, kEvStepBegin); !s) return s;
-    update_active_lists();
+    if (finish_event_phase()) return Status::ok_result();
 
     // Alarms
     {
@@ -543,7 +625,7 @@ Status Vm::step_frame() {
             }
         }
     }
-    update_active_lists();
+    if (finish_event_phase()) return Status::ok_result();
 
     // Injected key presses (KeyPress event + vk_anykey)
     if (!queued_key_presses_.empty()) {
@@ -555,7 +637,7 @@ Status Vm::step_frame() {
                 if (const Status s = perform_event_all(kEvKeyPress, kVkAnyKey); !s) return s;
             }
         }
-        update_active_lists();
+        if (finish_event_phase()) return Status::ok_result();
     }
 
     // Held keys (Keyboard event)
@@ -564,12 +646,12 @@ Status Vm::step_frame() {
             if (const Status s = perform_event_all(kEvKeyboard, vk); !s) return s;
         }
         if (const Status s = perform_event_all(kEvKeyboard, kVkAnyKey); !s) return s;
-        update_active_lists();
+        if (finish_event_phase()) return Status::ok_result();
     }
 
     // Normal Step
     if (const Status s = perform_event_all(kEvStep, kEvStepNormal); !s) return s;
-    update_active_lists();
+    if (finish_event_phase()) return Status::ok_result();
 
     // Basic motion integration
     for (auto& inst : instances_) {
@@ -598,23 +680,14 @@ Status Vm::step_frame() {
     }
 
     // Bbox collision events
-    dispatch_collisions();
-    update_active_lists();
+    if (const Status s = dispatch_collisions([this](const InstanceObject& a, const InstanceObject& b) {
+            return instances_collide_bbox(a, b);
+        }); !s) return s;
+    if (finish_event_phase()) return Status::ok_result();
 
     // End Step
     if (const Status s = perform_event_all(kEvStep, kEvStepEnd); !s) return s;
     update_active_lists();
-
-    flush_destroyed_instances();
-
-    (void)step_gc();
-
-    if (game_ended_) return end_game();
-    if (pending_room_goto_ >= 0) {
-        const std::int32_t target = pending_room_goto_;
-        pending_room_goto_ = -1;
-        return load_room(target);
-    }
 
     return Status::ok_result();
 }
@@ -657,7 +730,14 @@ void Vm::build_object_runtime_tables() {
 
     for (std::size_t i = 0; i < n; ++i) {
         ObjectRuntimeInfo& info = object_info_[i];
-        info.parent_id = data_->objects[i].parent_id;
+        const ObjectAsset& src_oa = data_->objects[i];
+        info.parent_id = src_oa.parent_id;
+        info.sprite_index = src_oa.sprite_index;
+        info.mask_index = src_oa.mask_index;
+        info.depth = static_cast<double>(src_oa.depth);
+        info.visible = src_oa.visible;
+        info.solid = src_oa.solid;
+        info.persistent = src_oa.persistent;
 
         // Build ancestor chain [self, parent, grandparent, ...], cycle-safe.
         std::int32_t cur = static_cast<std::int32_t>(i);
@@ -722,8 +802,30 @@ void Vm::build_object_runtime_tables() {
                 has_any_outside_or_boundary_events_ = true;
             }
         }
+    }
 
-        std::sort(info.collision_targets.begin(), info.collision_targets.end());
+    // Expand inherited collision events to concrete pairs once. Both handlers run on
+    // a single contact, even if they were declared on different ancestor objects.
+    std::vector<std::vector<std::int32_t>> descendants(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        for (const auto ancestor : object_info_[i].ancestors) {
+            descendants[ancestor].push_back(static_cast<std::int32_t>(i));
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        auto& targets = object_info_[i].collision_targets;
+        std::vector<std::int32_t> partners;
+        for (const auto target : targets) {
+            if (target < 0 || static_cast<std::size_t>(target) >= n) continue;
+            for (const auto partner : descendants[target]) {
+                if (static_cast<std::size_t>(partner) < i &&
+                    has_event(partner, kEvCollision, static_cast<std::int32_t>(i))) continue;
+                partners.push_back(partner);
+            }
+        }
+        std::sort(partners.begin(), partners.end());
+        partners.erase(std::unique(partners.begin(), partners.end()), partners.end());
+        targets = std::move(partners);
     }
 }
 
@@ -766,8 +868,9 @@ void Vm::unlink_instance_from_object_lists(InstanceObject* inst) {
         return;
     }
     if (inst->in_object_lists) {
-        if (inst->object_index >= 0 && static_cast<std::size_t>(inst->object_index) < object_info_.size()) {
-            object_info_[static_cast<std::size_t>(inst->object_index)].direct_instances.erase(inst->direct_list_it);
+        const auto linked_type = inst->previous_object_index >= 0 ? inst->previous_object_index : inst->object_index;
+        if (linked_type >= 0 && static_cast<std::size_t>(linked_type) < object_info_.size()) {
+            object_info_[static_cast<std::size_t>(linked_type)].direct_instances.erase(inst->direct_list_it);
         }
         for (const auto& [anc, it] : inst->recursive_list_iters) {
             if (anc >= 0 && static_cast<std::size_t>(anc) < object_info_.size()) {
@@ -788,14 +891,14 @@ void Vm::link_instance_to_depth_list(InstanceObject* inst) {
         return;
     }
     const double d = inst->depth;
-    // Maintain descending depth order (higher depth first), preserving creation order for ties.
-    auto it = depth_ordered_active_.end();
-    while (it != depth_ordered_active_.begin()) {
-        auto prev = std::prev(it);
-        if ((*prev)->current_depth >= d) {
-            break;
-        }
-        it = prev;
+    // Exact mirror of official WAD 15 Run_Room->m_Active (which stores ascending depth with
+    // equal-depth ties appended after older instances, and draws backwards from m_pLast to
+    // m_pFirst). Storing the reversed order here gives:
+    //   - begin()->end(): descending depth, newest-first at equal depth (DoSlowDrawRoom / ExecuteDrawEvent)
+    //   - rbegin()->rend(): ascending depth, oldest-first at equal depth (Perform_Event_All)
+    auto it = depth_ordered_active_.begin();
+    while (it != depth_ordered_active_.end() && (*it)->current_depth > d) {
+        ++it;
     }
     inst->current_depth = d;
     inst->depth_list_it = depth_ordered_active_.insert(it, inst);
@@ -846,7 +949,18 @@ void Vm::set_instance_active(InstanceObject* inst, bool active) {
 }
 
 void Vm::update_active_lists() {
-    // 1. Apply deferred depth changes (WAD 15 ChangeInstanceDepths).
+    // ChangeInstanceTypes runs before depth and activation changes. Event handlers
+    // can change the type of the next node in the list currently being traversed.
+    for (InstanceObject* inst : pending_object_changes_) {
+        unlink_instance_from_object_lists(inst);
+        inst->previous_object_index = -1;
+        if (inst->active && !inst->destroyed) {
+            link_instance_to_object_lists(inst);
+        }
+    }
+    pending_object_changes_.clear();
+
+    // Apply deferred depth changes (WAD 15 ChangeInstanceDepths).
     if (!pending_depth_changes_.empty()) {
         for (InstanceObject* inst : pending_depth_changes_) {
             if (inst != nullptr) {
@@ -912,13 +1026,13 @@ InstanceObject* Vm::create_instance(
     inst->xprevious = x;
     inst->yprevious = y;
 
-    const ObjectAsset& oa = data_->objects[static_cast<std::size_t>(object_index)];
-    inst->sprite_index = oa.sprite_index;
-    inst->mask_index = oa.mask_index;
-    inst->visible = oa.visible;
-    inst->solid = oa.solid;
-    inst->persistent = oa.persistent;
-    inst->depth = override_depth ? initial_depth : static_cast<double>(oa.depth);
+    const ObjectRuntimeInfo& oi = object_info_[static_cast<std::size_t>(object_index)];
+    inst->sprite_index = oi.sprite_index;
+    inst->mask_index = oi.mask_index;
+    inst->visible = oi.visible;
+    inst->solid = oi.solid;
+    inst->persistent = oi.persistent;
+    inst->depth = override_depth ? initial_depth : oi.depth;
     inst->current_depth = inst->depth;
     inst->create_counter = current_create_counter_;
     inst->bbox_dirty = true;
@@ -966,6 +1080,62 @@ Status Vm::destroy_instance(InstanceObject* inst, bool run_destroy_event) {
     return result;
 }
 
+Status Vm::change_instance(InstanceObject* inst, std::int32_t new_object_index, bool perform_events) {
+    if (inst == nullptr || inst->destroyed || data_ == nullptr || inst->object_index == new_object_index ||
+        new_object_index < 0 || static_cast<std::size_t>(new_object_index) >= data_->objects.size()) {
+        return Status::ok_result();
+    }
+    const bool modern = data_->profile.is_gms2;
+    if (perform_events && !inst->destroying && !inst->running_change_destroy) {
+        inst->running_change_destroy = true;
+        Status s = perform_event_on_instance(inst, inst, kEvDestroy, 0);
+        if (s && modern && !inst->destroyed) {
+            s = perform_event_on_instance(inst, inst, kEvCleanUp, 0);
+        }
+        inst->running_change_destroy = false;
+        if (!s) return s;
+        if (inst->destroyed) return Status::ok_result();
+    }
+    if (inst->previous_object_index < 0) {
+        inst->previous_object_index = inst->object_index;
+        pending_object_changes_.push_back(inst);
+    }
+    const ObjectRuntimeInfo& oi = object_info_[static_cast<std::size_t>(new_object_index)];
+    inst->object_index = new_object_index;
+    if (!modern || oi.sprite_index != inst->sprite_index) {
+        inst->sprite_index = oi.sprite_index;
+        const SpriteAsset* sprite = lookup_sprite(oi.sprite_index);
+        const auto frame_count = sprite ? sprite->frame_tpag_indices.size() : 0u;
+        if (std::trunc(inst->image_index) >= static_cast<double>(frame_count)) {
+            inst->image_index = 0.0;
+        }
+    }
+    inst->mask_index = oi.mask_index;
+    inst->visible = oi.visible;
+    inst->solid = oi.solid;
+    inst->persistent = oi.persistent;
+    if (!modern) set_instance_depth(inst, oi.depth);
+    inst->mark_bbox_dirty();
+    if (perform_events && !inst->destroyed) {
+        if (modern) {
+            if (const Status s = perform_event_on_instance(inst, inst, kEvPreCreate, 0); !s) return s;
+        }
+        return perform_event_on_instance(inst, inst, kEvCreate, 0);
+    }
+    return Status::ok_result();
+}
+
+const SpriteAsset* Vm::lookup_sprite(std::int32_t sprite_index) const noexcept {
+    if (sprite_lookup_fn_ != nullptr) {
+        return sprite_lookup_fn_(user_data_, sprite_index);
+    }
+    if (data_ != nullptr && sprite_index >= 0 &&
+        static_cast<std::size_t>(sprite_index) < data_->sprites.size()) {
+        return &data_->sprites[static_cast<std::size_t>(sprite_index)];
+    }
+    return nullptr;
+}
+
 void Vm::flush_destroyed_instances() {
     update_active_lists();
     std::erase_if(instances_, [this](const InstanceHandle& inst) {
@@ -980,7 +1150,47 @@ void Vm::flush_destroyed_instances() {
     });
 }
 
+void Vm::restore_game_state(std::int32_t room, std::int32_t pending_room, std::int32_t last_id,
+                            double score, double lives, double health, GlobalScope& globals) {
+    clear_all_instances();
+    global_.clear_references();
+    for (const auto id : globals.var_order_ids()) {
+        global_.set_var_id(id, *globals.find_own_var_id(id));
+    }
+    global_.declared_variables = std::move(globals.declared_variables);
+    current_room_index_ = room;
+    pending_room_goto_ = pending_room;
+    next_instance_id_ = static_cast<std::int64_t>(last_id) + 1;
+    score_ = score;
+    lives_ = lives;
+    health_ = health;
+    first_room_loaded_ = true;
+}
+
+void Vm::restore_room_state(double width, double height, double speed, bool persistent,
+                            std::vector<InstanceHandle> instances) {
+    room_width_ = width;
+    room_height_ = height;
+    room_speed_ = speed;
+    room_persistent_ = persistent;
+    for (auto& handle : instances) {
+        InstanceObject* inst = handle.get();
+        if (id_to_instance_.contains(inst->instance_id)) continue;
+        id_to_instance_[inst->instance_id] = inst;
+        inst->create_counter = current_create_counter_;
+        inst->mark_bbox_dirty();
+        inst->current_depth = inst->depth;
+        if (inst->active && !inst->destroyed) {
+            ++active_instance_count_;
+            link_instance_to_object_lists(inst);
+            link_instance_to_depth_list(inst);
+        }
+        instances_.push_back(std::move(handle));
+    }
+}
+
 void Vm::clear_all_instances() {
+    pending_object_changes_.clear();
     pending_depth_changes_.clear();
     pending_active_changes_.clear();
     depth_ordered_active_.clear();
@@ -995,6 +1205,7 @@ void Vm::clear_all_instances() {
             inst->destroyed = true;
             inst->in_depth_list = false;
             inst->in_object_lists = false;
+            inst->previous_object_index = -1;
             inst->in_collidable_list = false;
             inst->depth_change_queued = false;
             inst->active_change_queued = false;
@@ -1016,6 +1227,15 @@ const EffectiveEventHandler* Vm::find_event_handler(
     const ObjectRuntimeInfo& info = object_info_[static_cast<std::size_t>(object_index)];
     if (event_type == kEvDraw && subtype == 0) {
         return info.draw_normal_handler;
+    }
+    if (event_type == kEvCollision) {
+        if (const ObjectRuntimeInfo* target = object_info(subtype)) {
+            for (const auto ancestor : target->ancestors) {
+                const auto it = info.effective_events.find(make_event_key(event_type, ancestor));
+                if (it != info.effective_events.end()) return &it->second;
+            }
+            return nullptr;
+        }
     }
     const auto it = info.effective_events.find(make_event_key(event_type, subtype));
     return (it != info.effective_events.end()) ? &it->second : nullptr;
@@ -1175,22 +1395,17 @@ Status Vm::perform_event_all(std::int32_t event_type, std::int32_t subtype) {
     const std::uint64_t cutoff = current_create_counter_++;
     // HandleStep, HandleKey/Press/Release and HandleMouseGlobal use per-object lists.
     // Perform_Event_All broadcasts (including Room Start/End) traverse the room's
-    // active list from lowest depth to highest, retaining insertion order at equal depth.
+    // active list from lowest depth to highest, retaining insertion order at equal depth
+    // (exact reverse of depth_ordered_active_).
     if (event_type != kEvStep && event_type != kEvKeyboard && event_type != kEvKeyPress &&
         event_type != kEvKeyRelease && event_type != kEvMouse) {
         std::vector<std::int32_t> recipients;
-        const auto begin = depth_ordered_active_.begin();
-        for (auto group_end = depth_ordered_active_.end(); group_end != begin;) {
-            auto first = std::prev(group_end);
-            const double depth = (*first)->current_depth;
-            while (first != begin && (*std::prev(first))->current_depth == depth) --first;
-            for (auto it = first; it != group_end; ++it) {
-                InstanceObject* inst = *it;
-                if (inst->active && !inst->destroyed && has_event(inst->object_index, event_type, subtype)) {
-                    recipients.push_back(inst->instance_id);
-                }
+        recipients.reserve(depth_ordered_active_.size());
+        for (auto it = depth_ordered_active_.rbegin(); it != depth_ordered_active_.rend(); ++it) {
+            InstanceObject* inst = *it;
+            if (inst->active && !inst->destroyed && has_event(inst->object_index, event_type, subtype)) {
+                recipients.push_back(inst->instance_id);
             }
-            group_end = first;
         }
         for (std::int32_t id : recipients) {
             InstanceObject* inst = find_instance_by_id(id);
@@ -1215,8 +1430,12 @@ Status Vm::perform_event_all(std::int32_t event_type, std::int32_t subtype) {
             if (inst == nullptr || inst->destroyed || !inst->active || inst->create_counter > cutoff) {
                 continue;
             }
-            if (const Status s = execute_event_handler(inst, inst, event_type, subtype, *handler); !s) {
-                return s;
+            // List membership is stable during dispatch; the effective handler belongs
+            // to the instance's current type if an earlier recipient changed it.
+            const auto* current = inst->object_index == obj_idx ? handler
+                : find_event_handler(inst->object_index, event_type, subtype);
+            if (current != nullptr) {
+                if (const Status s = execute_event_handler(inst, inst, event_type, subtype, *current); !s) return s;
             }
         }
     }
@@ -1260,13 +1479,64 @@ Status Vm::perform_inherited_event() {
     return Status::ok_result();
 }
 
+namespace {
+
+bool uses_wad16_collision_bounds(const GameData& data) noexcept {
+    return data.profile.wad_version == 16 && !data.profile.is_gms2;
+}
+
+// WAD 16 stores integer pixel bounds. Keep the upper edges exclusive here
+// so the same box can be used by all of the runtime's collision queries.
+InstanceBBox wad16_collision_bounds(const InstanceObject& inst, const SpriteAsset& spr,
+                                    double at_x, double at_y, bool truncate) {
+    const auto pixel = [truncate](float value) {
+        return truncate ? std::trunc(value) : std::nearbyint(value);
+    };
+    const float x = static_cast<float>(at_x);
+    const float y = static_cast<float>(at_y);
+    const float sx = static_cast<float>(inst.image_xscale);
+    const float sy = static_cast<float>(inst.image_yscale);
+    const float left = static_cast<float>(spr.bbox_left - spr.origin_x) * sx;
+    const float top = static_cast<float>(spr.bbox_top - spr.origin_y) * sy;
+    if (inst.image_angle == 0.0) {
+        // The far edge is measured from the already quantized near edge.
+        const float x0 = pixel(x + left);
+        const float y0 = pixel(y + top);
+        const float x1 = pixel(x0 + static_cast<float>(spr.bbox_right - spr.bbox_left + 1) * sx);
+        const float y1 = pixel(y0 + static_cast<float>(spr.bbox_bottom - spr.bbox_top + 1) * sy);
+        return {std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1), true};
+    }
+
+    const float right = static_cast<float>(spr.bbox_right + 1 - spr.origin_x) * sx;
+    const float bottom = static_cast<float>(spr.bbox_bottom + 1 - spr.origin_y) * sy;
+    const float radians = static_cast<float>(inst.image_angle) * static_cast<float>(kPi / 180.0);
+    const float c = std::cos(radians);
+    const float s = std::sin(radians);
+    return {
+        pixel((x + std::min(c * left, c * right)) + std::min(s * top, s * bottom)),
+        pixel((std::min(c * top, c * bottom) - std::max(s * left, s * right)) + y),
+        pixel((std::max(c * left, c * right) + std::max(s * top, s * bottom)) + x),
+        pixel((std::max(c * top, c * bottom) - std::min(s * left, s * right)) + y),
+        true
+    };
+}
+
+} // namespace
+
 InstanceBBox Vm::compute_instance_bbox(const InstanceObject& inst, double at_x, double at_y) const {
     InstanceBBox box{};
     const std::int32_t spr_id = (inst.mask_index >= 0) ? inst.mask_index : inst.sprite_index;
-    if (data_ == nullptr || spr_id < 0 || static_cast<std::size_t>(spr_id) >= data_->sprites.size()) {
+    const SpriteAsset* spr_ptr = lookup_sprite(spr_id);
+    if (spr_ptr == nullptr) {
         return box;
     }
-    const SpriteAsset& spr = data_->sprites[static_cast<std::size_t>(spr_id)];
+    const SpriteAsset& spr = *spr_ptr;
+    if (uses_wad16_collision_bounds(*data_)) {
+        constexpr std::uint64_t use_fast_collision = 1ull << 26;
+        const bool truncate = (data_->options.flags & use_fast_collision) != 0 &&
+                              !data_->profile.compat.collision_compatibility;
+        return wad16_collision_bounds(inst, spr, at_x, at_y, truncate);
+    }
 
     const double lx0 = static_cast<double>(spr.bbox_left - spr.origin_x) * inst.image_xscale;
     const double lx1 = static_cast<double>(spr.bbox_right + 1 - spr.origin_x) * inst.image_xscale;
@@ -1321,45 +1591,64 @@ bool Vm::instances_collide_bbox(const InstanceObject& a, const InstanceObject& b
     return (ab.left < bb.right) && (ab.right > bb.left) && (ab.top < bb.bottom) && (ab.bottom > bb.top);
 }
 
-void Vm::dispatch_collisions() {
-    if (data_ == nullptr || collidable_instances_.empty()) return;
+Status Vm::dispatch_collisions(
+    const std::function<bool(const InstanceObject&, const InstanceObject&)>& collide,
+    const std::function<void(InstanceObject&)>& advance_path) {
+    if (data_ == nullptr || collidable_instances_.empty()) return Status::ok_result();
 
-    const std::uint64_t cutoff = current_create_counter_++;
+    const bool retry_motion = !data_->profile.is_gms2 || data_->profile.compat.collision_compatibility;
+    auto restore_position = [](InstanceObject& inst) {
+        inst.x = inst.xprevious;
+        inst.y = inst.yprevious;
+        inst.path_position = inst.path_positionprevious;
+        inst.mark_bbox_dirty();
+    };
+    auto retry_position = [&](InstanceObject& inst) {
+        if (inst.path_index >= 0 && advance_path) advance_path(inst);
+        inst.x += inst.hspeed;
+        inst.y += inst.vspeed;
+        inst.mark_bbox_dirty();
+    };
+
+    const std::uint64_t cutoff = advance_create_counter();
     for (auto it = collidable_instances_.begin(); it != collidable_instances_.end();) {
-        InstanceObject* inst = *it;
-        ++it;
-        if (inst == nullptr || inst->destroyed || !inst->active || inst->create_counter > cutoff) {
-            continue;
-        }
-        const ObjectRuntimeInfo* oinfo = object_info(inst->object_index);
-        if (oinfo == nullptr || oinfo->collision_targets.empty()) {
-            continue;
-        }
-
-        for (std::int32_t target_obj : oinfo->collision_targets) {
-            if (inst->destroyed) break;
-            if (target_obj < 0 || static_cast<std::size_t>(target_obj) >= object_info_.size()) {
-                continue;
-            }
-            const auto& candidates = object_info_[static_cast<std::size_t>(target_obj)].recursive_instances;
-            if (candidates.empty()) continue;
-            const EffectiveEventHandler* handler = find_event_handler(inst->object_index, kEvCollision, target_obj);
-            if (handler == nullptr) continue;
-
+        InstanceObject* inst = *it++;
+        if (inst->destroyed || !inst->active || inst->create_counter > cutoff) continue;
+        const auto source_object = inst->object_index;
+        const ObjectRuntimeInfo* info = object_info(source_object);
+        if (info == nullptr) continue;
+        for (const auto target : info->collision_targets) {
+            if (inst->destroyed || !inst->active || inst->object_index != source_object) break;
+            const auto& candidates = object_info_[target].direct_instances;
             for (auto oit = candidates.begin(); oit != candidates.end();) {
-                InstanceObject* other = *oit;
-                ++oit;
-                if (inst->destroyed) break;
-                if (other == nullptr || other == inst || other->destroyed || !other->active ||
-                    other->create_counter > cutoff) {
-                    continue;
+                InstanceObject* other = *oit++;
+                if (inst->destroyed || !inst->active || inst->object_index != source_object) break;
+                if (other->destroyed || !other->active || other->create_counter > cutoff ||
+                    other->object_index != target ||
+                    (target == source_object && other->instance_id <= inst->instance_id)) continue;
+                if (!collide(*inst, *other)) continue;
+
+                if (inst->solid || other->solid) {
+                    restore_position(*inst);
+                    restore_position(*other);
                 }
-                if (instances_collide_bbox(*inst, *other)) {
-                    (void)execute_event_handler(inst, other, kEvCollision, target_obj, *handler);
+                if (const Status s = perform_event_on_instance(inst, other, kEvCollision, target); !s) return s;
+                if (const Status s = perform_event_on_instance(other, inst, kEvCollision, inst->object_index); !s) return s;
+
+                // GMS1 retries with the velocities left by both collision events.
+                // Gravity, friction and the End of Path event already ran this step.
+                if (retry_motion && (inst->solid || other->solid)) {
+                    retry_position(*inst);
+                    retry_position(*other);
+                    if (!inst->destroyed && !other->destroyed && inst->active && other->active && collide(*inst, *other)) {
+                        restore_position(*inst);
+                        restore_position(*other);
+                    }
                 }
             }
         }
     }
+    return Status::ok_result();
 }
 
 void Vm::set_lives(double v) {
@@ -1431,6 +1720,7 @@ YYObjectBase* Vm::resolve_object_target(const RValue& val, YYObjectBase* current
 void Vm::gather_gc_roots(GcHeap::GcRoots& roots) const {
     roots.objects.clear();
     roots.values.clear();
+    if (gc_roots_cb_) gc_roots_cb_(roots);
     roots.objects.push_back(const_cast<GlobalScope*>(&global_));
     for (const auto& inst : instances_) {
         if (inst) {
@@ -1442,8 +1732,8 @@ void Vm::gather_gc_roots(GcHeap::GcRoots& roots) const {
             roots.objects.push_back(st);
         }
     }
-    for (const RValue& rv : stack_) {
-        roots.values.push_back(&rv);
+    for (const StackOperand& operand : stack_) {
+        roots.values.push_back(&operand.value);
     }
     for (const RValue& lv : locals_stack_) {
         roots.values.push_back(&lv);
@@ -1494,21 +1784,31 @@ std::size_t Vm::step_gc() {
 // Stack & Byte-Offset Lookup
 // ---------------------------------------------------------------------------
 
+bool Vm::take_stack_bytes(std::size_t& end, std::size_t bytes, std::size_t base) const noexcept {
+    while (bytes != 0 && end > base) {
+        const auto width = stack_[end - 1u].width;
+        if (width > bytes) return false;
+        bytes -= width;
+        --end;
+    }
+    return bytes == 0;
+}
+
 RValue Vm::pop() {
-    if (stack_.empty()) {
+    if (operand_count() == 0) {
         return RValue::make_undefined();
     }
-    RValue top = std::move(stack_.back());
+    RValue top = std::move(stack_.back().value);
     stack_.pop_back();
     return top;
 }
 
 const RValue& Vm::peek(std::size_t from_top) const {
     static const RValue kUndefined = RValue::make_undefined();
-    if (from_top >= stack_.size()) {
+    if (from_top >= operand_count()) {
         return kUndefined;
     }
-    return stack_[stack_.size() - 1u - from_top];
+    return stack_[stack_.size() - 1u - from_top].value;
 }
 
 std::int32_t Vm::resolve_byte_offset_to_ip(std::uint32_t blob_index, std::int32_t byte_off) const noexcept {
@@ -1689,6 +1989,10 @@ bool Vm::unwind_exception_internal(std::size_t min_frame_depth) {
     unwinding_exception_ = false;
     unhandled_error_message_ = "Unhandled GML exception: " + current_exception_.to_gml_string();
     log_error("vm", unhandled_error_message_);
+    if (min_frame_depth < frames_.size()) {
+        stack_.resize(frames_[min_frame_depth].stack_base);
+        env_stack_.resize(frames_[min_frame_depth].env_base);
+    }
     frames_.resize(min_frame_depth);
     if (frames_.empty()) {
         locals_stack_.clear();
@@ -1897,19 +2201,11 @@ struct CoreBuiltinVars {
     }
 
     static const SpriteAsset* get_inst_sprite(const Vm& vm, const InstanceObject* inst) noexcept {
-        if (vm.data_ != nullptr && inst->sprite_index >= 0 &&
-            static_cast<std::size_t>(inst->sprite_index) < vm.data_->sprites.size()) {
-            return &vm.data_->sprites[static_cast<std::size_t>(inst->sprite_index)];
-        }
-        return nullptr;
+        return vm.lookup_sprite(inst->sprite_index);
     }
     static const SpriteAsset* get_inst_mask_sprite(const Vm& vm, const InstanceObject* inst) noexcept {
         const std::int32_t mask_id = (inst->mask_index >= 0) ? inst->mask_index : inst->sprite_index;
-        if (vm.data_ != nullptr && mask_id >= 0 &&
-            static_cast<std::size_t>(mask_id) < vm.data_->sprites.size()) {
-            return &vm.data_->sprites[static_cast<std::size_t>(mask_id)];
-        }
-        return nullptr;
+        return vm.lookup_sprite(mask_id);
     }
 
     static bool get_sprite_width(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
@@ -1942,40 +2238,139 @@ struct CoreBuiltinVars {
         out = RValue::make_real(spr ? static_cast<double>(spr->frame_tpag_indices.size()) : 0.0);
         return true;
     }
+    static InstanceBBox script_bbox(Vm& vm, const InstanceObject& inst) {
+        if (uses_wad16_collision_bounds(vm.game_data())) {
+            InstanceBBox box = vm.get_instance_bbox(inst);
+            if (!box.valid) {
+                const double x = std::trunc(static_cast<float>(inst.x));
+                const double y = std::trunc(static_cast<float>(inst.y));
+                return {x, y, x, y, true};
+            }
+            // GML's bbox_right and bbox_bottom are inclusive.
+            box.right -= 1.0;
+            box.bottom -= 1.0;
+            return box;
+        }
+        const SpriteAsset* spr = get_inst_mask_sprite(vm, &inst);
+        if (!spr) return {inst.x, inst.y, inst.x, inst.y, true};
+        const double x0 = inst.x + (spr->bbox_left - spr->origin_x) * inst.image_xscale;
+        const double x1 = inst.x + (spr->bbox_right - spr->origin_x) * inst.image_xscale;
+        const double y0 = inst.y + (spr->bbox_top - spr->origin_y) * inst.image_yscale;
+        const double y1 = inst.y + (spr->bbox_bottom - spr->origin_y) * inst.image_yscale;
+        return {std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1), true};
+    }
+
     static bool get_bbox_left(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
-        const auto* inst = static_cast<const InstanceObject*>(t);
-        const SpriteAsset* mspr = get_inst_mask_sprite(vm, inst);
-        if (mspr == nullptr) { out = RValue::make_real(inst->x); return true; }
-        const double x0 = inst->x + static_cast<double>(mspr->bbox_left - mspr->origin_x) * inst->image_xscale;
-        const double x1 = inst->x + static_cast<double>(mspr->bbox_right - mspr->origin_x) * inst->image_xscale;
-        out = RValue::make_real(std::min(x0, x1));
+        out = RValue::make_real(script_bbox(vm, *static_cast<InstanceObject*>(t)).left);
         return true;
     }
     static bool get_bbox_right(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
-        const auto* inst = static_cast<const InstanceObject*>(t);
-        const SpriteAsset* mspr = get_inst_mask_sprite(vm, inst);
-        if (mspr == nullptr) { out = RValue::make_real(inst->x); return true; }
-        const double x0 = inst->x + static_cast<double>(mspr->bbox_left - mspr->origin_x) * inst->image_xscale;
-        const double x1 = inst->x + static_cast<double>(mspr->bbox_right - mspr->origin_x) * inst->image_xscale;
-        out = RValue::make_real(std::max(x0, x1));
+        out = RValue::make_real(script_bbox(vm, *static_cast<InstanceObject*>(t)).right);
         return true;
     }
     static bool get_bbox_top(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
-        const auto* inst = static_cast<const InstanceObject*>(t);
-        const SpriteAsset* mspr = get_inst_mask_sprite(vm, inst);
-        if (mspr == nullptr) { out = RValue::make_real(inst->y); return true; }
-        const double y0 = inst->y + static_cast<double>(mspr->bbox_top - mspr->origin_y) * inst->image_yscale;
-        const double y1 = inst->y + static_cast<double>(mspr->bbox_bottom - mspr->origin_y) * inst->image_yscale;
-        out = RValue::make_real(std::min(y0, y1));
+        out = RValue::make_real(script_bbox(vm, *static_cast<InstanceObject*>(t)).top);
         return true;
     }
     static bool get_bbox_bottom(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
-        const auto* inst = static_cast<const InstanceObject*>(t);
-        const SpriteAsset* mspr = get_inst_mask_sprite(vm, inst);
-        if (mspr == nullptr) { out = RValue::make_real(inst->y); return true; }
-        const double y0 = inst->y + static_cast<double>(mspr->bbox_top - mspr->origin_y) * inst->image_yscale;
-        const double y1 = inst->y + static_cast<double>(mspr->bbox_bottom - mspr->origin_y) * inst->image_yscale;
-        out = RValue::make_real(std::max(y0, y1));
+        out = RValue::make_real(script_bbox(vm, *static_cast<InstanceObject*>(t)).bottom);
+        return true;
+    }
+
+    static bool get_pointer_null(Vm&, YYObjectBase*, std::int32_t, RValue& out) {
+        out = RValue::make_ptr(nullptr);
+        return true;
+    }
+    static bool get_path_index(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<double>(static_cast<const InstanceObject*>(t)->path_index));
+        return true;
+    }
+    static bool get_path_position(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<const InstanceObject*>(t)->path_position);
+        return true;
+    }
+    static bool set_path_position(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->path_position = val.as_real();
+        return true;
+    }
+    static bool get_path_positionprevious(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<const InstanceObject*>(t)->path_positionprevious);
+        return true;
+    }
+    static bool set_path_positionprevious(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->path_positionprevious = val.as_real();
+        return true;
+    }
+    static bool get_path_speed(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<const InstanceObject*>(t)->path_speed);
+        return true;
+    }
+    static bool set_path_speed(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->path_speed = val.as_real();
+        return true;
+    }
+    static bool get_path_scale(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<const InstanceObject*>(t)->path_scale);
+        return true;
+    }
+    static bool set_path_scale(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->path_scale = val.as_real();
+        return true;
+    }
+    static bool get_path_orientation(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<const InstanceObject*>(t)->path_orientation);
+        return true;
+    }
+    static bool set_path_orientation(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->path_orientation = val.as_real();
+        return true;
+    }
+    static bool get_path_endaction(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<double>(static_cast<const InstanceObject*>(t)->path_endaction));
+        return true;
+    }
+    static bool set_path_endaction(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->path_endaction = val.as_int32();
+        return true;
+    }
+    static bool get_timeline_index(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<double>(static_cast<const InstanceObject*>(t)->timeline_index));
+        return true;
+    }
+    static bool set_timeline_index(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->timeline_index = val.as_int32();
+        return true;
+    }
+    static bool get_timeline_position(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<const InstanceObject*>(t)->timeline_position);
+        return true;
+    }
+    static bool set_timeline_position(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->timeline_position = val.as_real();
+        return true;
+    }
+    static bool get_timeline_speed(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_real(static_cast<const InstanceObject*>(t)->timeline_speed);
+        return true;
+    }
+    static bool set_timeline_speed(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->timeline_speed = val.as_real();
+        return true;
+    }
+    static bool get_timeline_running(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_bool(static_cast<const InstanceObject*>(t)->timeline_running);
+        return true;
+    }
+    static bool set_timeline_running(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->timeline_running = val.as_bool();
+        return true;
+    }
+    static bool get_timeline_loop(Vm&, YYObjectBase* t, std::int32_t, RValue& out) {
+        out = RValue::make_bool(static_cast<const InstanceObject*>(t)->timeline_loop);
+        return true;
+    }
+    static bool set_timeline_loop(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        static_cast<InstanceObject*>(t)->timeline_loop = val.as_bool();
         return true;
     }
 };
@@ -2055,6 +2450,19 @@ void Vm::register_core_builtin_vars() {
     register_builtin_var("bbox_right", &CoreBuiltinVars::get_bbox_right, nullptr, true);
     register_builtin_var("bbox_top", &CoreBuiltinVars::get_bbox_top, nullptr, true);
     register_builtin_var("bbox_bottom", &CoreBuiltinVars::get_bbox_bottom, nullptr, true);
+    register_builtin_var("pointer_null", &CoreBuiltinVars::get_pointer_null, nullptr, false);
+    register_builtin_var("path_index", &CoreBuiltinVars::get_path_index, nullptr, true);
+    register_builtin_var("path_position", &CoreBuiltinVars::get_path_position, &CoreBuiltinVars::set_path_position, true);
+    register_builtin_var("path_positionprevious", &CoreBuiltinVars::get_path_positionprevious, &CoreBuiltinVars::set_path_positionprevious, true);
+    register_builtin_var("path_speed", &CoreBuiltinVars::get_path_speed, &CoreBuiltinVars::set_path_speed, true);
+    register_builtin_var("path_scale", &CoreBuiltinVars::get_path_scale, &CoreBuiltinVars::set_path_scale, true);
+    register_builtin_var("path_orientation", &CoreBuiltinVars::get_path_orientation, &CoreBuiltinVars::set_path_orientation, true);
+    register_builtin_var("path_endaction", &CoreBuiltinVars::get_path_endaction, &CoreBuiltinVars::set_path_endaction, true);
+    register_builtin_var("timeline_index", &CoreBuiltinVars::get_timeline_index, &CoreBuiltinVars::set_timeline_index, true);
+    register_builtin_var("timeline_position", &CoreBuiltinVars::get_timeline_position, &CoreBuiltinVars::set_timeline_position, true);
+    register_builtin_var("timeline_speed", &CoreBuiltinVars::get_timeline_speed, &CoreBuiltinVars::set_timeline_speed, true);
+    register_builtin_var("timeline_running", &CoreBuiltinVars::get_timeline_running, &CoreBuiltinVars::set_timeline_running, true);
+    register_builtin_var("timeline_loop", &CoreBuiltinVars::get_timeline_loop, &CoreBuiltinVars::set_timeline_loop, true);
 }
 
 bool Vm::read_builtin_var_by_id(std::int32_t builtin_id, YYObjectBase* target, std::int32_t array_idx, RValue& out) {
@@ -2160,6 +2568,13 @@ RValue Vm::read_from_target(
             }
             return RValue::make_undefined();
         }
+        if (container.v.arr->is_legacy_2d) {
+            const RValue& row0 = container.v.arr->get(0u);
+            if (row0.is_array()) {
+                return row0.v.arr->get(static_cast<std::size_t>(array_index));
+            }
+            return RValue::make_undefined();
+        }
         return container.v.arr->get(static_cast<std::size_t>(array_index));
     };
 
@@ -2168,6 +2583,20 @@ RValue Vm::read_from_target(
 
     // Arguments scope (-15)
     if (inst_type == kScopeArg) {
+        if (sym != nullptr && sym->arg_index >= 0) {
+            if (const RValue* arg = current_arg_ptr(static_cast<std::size_t>(sym->arg_index))) {
+                return index_array_value(*arg);
+            }
+            return RValue::make_undefined();
+        }
+        if (sym != nullptr && sym->arg_index == -2 && has_array_index) {
+            if (array_index >= 0) {
+                if (const RValue* arg = current_arg_ptr(static_cast<std::size_t>(array_index))) {
+                    return *arg;
+                }
+            }
+            return RValue::make_undefined();
+        }
         RValue out;
         if (bid >= 0 && read_builtin_var_by_id(bid, frame.self, has_array_index ? array_index : 0, out)) {
             return out;
@@ -2284,6 +2713,18 @@ void Vm::write_to_target(
         }
         RefArray* arr = prepare_array_for_write(slot);
         if (array_index >= 32000) {
+            if (!arr->is_legacy_2d) {
+                // Promote existing 1D row-0 elements into arr[0] so a[0, col] and a[row>=1, col] coexist.
+                RefArray* row0 = heap_.alloc_array(0u, arr->owner_id);
+                row0->elements.swap(arr->elements);
+                if (heap_.is_marking()) {
+                    for (const RValue& elem : row0->elements) {
+                        heap_.mark_value(&elem);
+                    }
+                }
+                arr->elements.push_back(RValue::make_array(row0));
+                arr->is_legacy_2d = true;
+            }
             const std::size_t row = static_cast<std::size_t>(array_index / 32000);
             const std::size_t col = static_cast<std::size_t>(array_index % 32000);
             if (row >= arr->elements.size()) {
@@ -2291,6 +2732,14 @@ void Vm::write_to_target(
             }
             RefArray* inner = prepare_array_for_write(arr->elements[row]);
             inner->set(col, value);
+            return;
+        }
+        if (arr->is_legacy_2d) {
+            if (arr->elements.empty()) {
+                arr->resize(1u);
+            }
+            RefArray* row0 = prepare_array_for_write(arr->elements[0]);
+            row0->set(static_cast<std::size_t>(array_index), value);
             return;
         }
         arr->set(static_cast<std::size_t>(array_index), value);
@@ -2475,7 +2924,7 @@ void Vm::write_var_op(const VmInstruction& insn, CallFrame& frame) {
     // Fast path for non-indexed local pop
     if (insn.inst_type == kScopeLocal && ref_type != kRefArray && ref_type != kRefStackTop &&
         ref_type != kRefRoomInstance && insn.aux < frame.local_count) {
-        locals_stack_[frame.local_base + insn.aux] = pop();
+        locals_stack_[frame.local_base + insn.aux] = box_variable(pop(), insn.type2, data_->profile);
         return;
     }
 
@@ -2489,6 +2938,12 @@ void Vm::write_var_op(const VmInstruction& insn, CallFrame& frame) {
     std::int32_t inst_type = static_cast<std::int32_t>(insn.inst_type);
     RValue target;
     YYObjectBase* explicit_obj = nullptr;
+
+    const bool value_on_top = (insn.type1 == VmDataType::Int32);
+    RValue value;
+    if (value_on_top) {
+        value = pop();
+    }
 
     if (ref_type == kRefArray) {
         has_array_idx = true;
@@ -2521,8 +2976,11 @@ void Vm::write_var_op(const VmInstruction& insn, CallFrame& frame) {
         explicit_obj = resolve_object_target(target, frame.self);
     }
 
-    RValue value = pop();
-    write_to_target(inst_type, explicit_obj, sym, insn.aux, has_array_idx, array_idx, std::move(value), frame);
+    if (!value_on_top) {
+        value = pop();
+    }
+    write_to_target(inst_type, explicit_obj, sym, insn.aux, has_array_idx, array_idx,
+                    box_variable(std::move(value), insn.type2, data_->profile), frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -2690,6 +3148,17 @@ Result<RValue> Vm::call_value(
 // Core VM Interpreter Loop
 // ---------------------------------------------------------------------------
 
+void Vm::finish_frame(RValue result) {
+    const CallFrame& frame = frames_.back();
+    if (frame.is_constructor) result = RValue::make_object(frame.self);
+    stack_.resize(frame.stack_base);
+    env_stack_.resize(frame.env_base);
+    frame_args_stack_.resize(frame.arg_base);
+    locals_stack_.resize(frame.local_base);
+    frames_.pop_back();
+    push(std::move(result));
+}
+
 Status Vm::run_loop(std::size_t target_frame_depth) {
     while (frames_.size() > target_frame_depth) {
         if (unhandled_exception_) {
@@ -2703,18 +3172,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
         CallFrame& frame = frames_.back();
         if (frame.ip >= frame.end_ip) {
             // Implicit return / fall-off end of code entry
-            const std::size_t sbase = frame.stack_base;
-            const std::size_t ebase = frame.env_base;
-            const std::size_t abase = frame.arg_base;
-            const std::size_t lbase = frame.local_base;
-            const bool is_ctor = frame.is_constructor;
-            YYObjectBase* self_obj = frame.self;
-            frames_.pop_back();
-            stack_.resize(sbase);
-            env_stack_.resize(ebase);
-            frame_args_stack_.resize(abase);
-            locals_stack_.resize(lbase);
-            push(is_ctor ? RValue::make_object(self_obj) : RValue::make_real(0.0));
+            finish_frame(RValue::make_real(0.0));
             continue;
         }
 
@@ -2730,25 +3188,27 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 switch (insn.type2) {
                     case VmDataType::Double:
                     case VmDataType::Float:
-                        push(RValue::make_real(val.as_real()));
+                        push(RValue::make_real(val.as_real()), operand_width(insn.type2));
                         break;
                     case VmDataType::Int32:
                     case VmDataType::Int16:
                     case VmDataType::Uint32:
-                        push(RValue::make_int32(val.as_int32()));
+                        push(RValue::make_int32(val.as_int32()), operand_width(insn.type2));
                         break;
                     case VmDataType::Int64:
-                        push(RValue::make_int64(val.as_int64()));
+                        push(RValue::make_int64(val.as_int64()), operand_width(insn.type2));
                         break;
                     case VmDataType::Bool:
-                        push(RValue::make_bool(val.as_bool()));
+                        push(RValue::make_bool(val.as_bool()), operand_width(insn.type2));
                         break;
                     case VmDataType::String:
-                        push(RValue::make_string(val.to_gml_string()));
+                        push(RValue::make_string(val.to_gml_string()), operand_width(insn.type2));
                         break;
                     case VmDataType::Variable:
+                        push(box_variable(std::move(val), insn.type1, data_->profile), operand_width(insn.type2));
+                        break;
                     default:
-                        push(std::move(val));
+                        push(std::move(val), operand_width(insn.type2));
                         break;
                 }
                 break;
@@ -2761,11 +3221,11 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                     insn.type1 == VmDataType::String || insn.type2 == VmDataType::String) {
                     std::string s = lhs.to_gml_string();
                     s += rhs.to_gml_string();
-                    push(RValue::make_string(std::move(s)));
+                    push(RValue::make_string(std::move(s)), binary_result_width(insn));
                 } else if (lhs.kind == ValueKind::Int64 && rhs.kind == ValueKind::Int64) {
-                    push(RValue::make_int64(lhs.v.i64 + rhs.v.i64));
+                    push(RValue::make_int64(lhs.v.i64 + rhs.v.i64), binary_result_width(insn));
                 } else {
-                    push(RValue::make_real(lhs.as_real() + rhs.as_real()));
+                    push(RValue::make_real(lhs.as_real() + rhs.as_real()), binary_result_width(insn));
                 }
                 break;
             }
@@ -2774,11 +3234,11 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 const RValue rhs = pop();
                 const RValue lhs = pop();
                 if (lhs.kind == ValueKind::Int64 && rhs.kind == ValueKind::Int64) {
-                    push(RValue::make_int64(lhs.v.i64 - rhs.v.i64));
+                    push(RValue::make_int64(lhs.v.i64 - rhs.v.i64), binary_result_width(insn));
                 } else if (insn.type1 == VmDataType::Int32 && insn.type2 == VmDataType::Int32) {
-                    push(RValue::make_int32(lhs.as_int32() - rhs.as_int32()));
+                    push(RValue::make_int32(lhs.as_int32() - rhs.as_int32()), binary_result_width(insn));
                 } else {
-                    push(RValue::make_real(lhs.as_real() - rhs.as_real()));
+                    push(RValue::make_real(lhs.as_real() - rhs.as_real()), binary_result_width(insn));
                 }
                 break;
             }
@@ -2787,9 +3247,9 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 const RValue rhs = pop();
                 const RValue lhs = pop();
                 if (lhs.kind == ValueKind::Int64 && rhs.kind == ValueKind::Int64) {
-                    push(RValue::make_int64(lhs.v.i64 * rhs.v.i64));
+                    push(RValue::make_int64(lhs.v.i64 * rhs.v.i64), binary_result_width(insn));
                 } else {
-                    push(RValue::make_real(lhs.as_real() * rhs.as_real()));
+                    push(RValue::make_real(lhs.as_real() * rhs.as_real()), binary_result_width(insn));
                 }
                 break;
             }
@@ -2798,11 +3258,15 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 const RValue rhs = pop();
                 const RValue lhs = pop();
                 const double d = rhs.as_real();
-                if (d == 0.0) {
+                const bool both_int =
+                    (lhs.kind == ValueKind::Int32 || lhs.kind == ValueKind::Int64) &&
+                    (rhs.kind == ValueKind::Int32 || rhs.kind == ValueKind::Int64);
+                if (both_int && d == 0.0) {
                     throw_runtime_error("Division by zero");
                     break;
                 }
-                push(RValue::make_real(lhs.as_real() / d));
+                // Match official GameMaker DoDiv: floating-point division follows IEEE-754 (Inf/NaN) without throwing.
+                push(RValue::make_real(lhs.as_real() / d), binary_result_width(insn));
                 break;
             }
 
@@ -2815,7 +3279,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                     throw_runtime_error("Division by zero");
                     break;
                 }
-                push(RValue::make_real(std::trunc(lhs.as_real() / d)));
+                push(RValue::make_real(std::trunc(lhs.as_real() / d)), binary_result_width(insn));
                 break;
             }
 
@@ -2828,7 +3292,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                     throw_runtime_error("Modulo by zero");
                     break;
                 }
-                push(RValue::make_real(std::fmod(lhs.as_real(), d)));
+                push(RValue::make_real(std::fmod(lhs.as_real(), d)), binary_result_width(insn));
                 break;
             }
 
@@ -2836,9 +3300,9 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 const RValue rhs = pop();
                 const RValue lhs = pop();
                 if (insn.type1 == VmDataType::Bool && insn.type2 == VmDataType::Bool) {
-                    push(RValue::make_bool(lhs.as_bool() && rhs.as_bool()));
+                    push(RValue::make_bool(lhs.as_bool() && rhs.as_bool()), binary_result_width(insn));
                 } else {
-                    push(RValue::make_int64(lhs.as_int64() & rhs.as_int64()));
+                    push(RValue::make_int64(lhs.as_int64() & rhs.as_int64()), binary_result_width(insn));
                 }
                 break;
             }
@@ -2847,9 +3311,9 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 const RValue rhs = pop();
                 const RValue lhs = pop();
                 if (insn.type1 == VmDataType::Bool && insn.type2 == VmDataType::Bool) {
-                    push(RValue::make_bool(lhs.as_bool() || rhs.as_bool()));
+                    push(RValue::make_bool(lhs.as_bool() || rhs.as_bool()), binary_result_width(insn));
                 } else {
-                    push(RValue::make_int64(lhs.as_int64() | rhs.as_int64()));
+                    push(RValue::make_int64(lhs.as_int64() | rhs.as_int64()), binary_result_width(insn));
                 }
                 break;
             }
@@ -2858,9 +3322,9 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 const RValue rhs = pop();
                 const RValue lhs = pop();
                 if (insn.type1 == VmDataType::Bool && insn.type2 == VmDataType::Bool) {
-                    push(RValue::make_bool(lhs.as_bool() != rhs.as_bool()));
+                    push(RValue::make_bool(lhs.as_bool() != rhs.as_bool()), binary_result_width(insn));
                 } else {
-                    push(RValue::make_int64(lhs.as_int64() ^ rhs.as_int64()));
+                    push(RValue::make_int64(lhs.as_int64() ^ rhs.as_int64()), binary_result_width(insn));
                 }
                 break;
             }
@@ -2868,9 +3332,9 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
             case VmOp::Neg: {
                 const RValue val = pop();
                 if (val.kind == ValueKind::Int64) {
-                    push(RValue::make_int64(-val.v.i64));
+                    push(RValue::make_int64(-val.v.i64), operand_width(insn.type1));
                 } else {
-                    push(RValue::make_real(-val.as_real()));
+                    push(RValue::make_real(-val.as_real()), operand_width(insn.type1));
                 }
                 break;
             }
@@ -2878,9 +3342,9 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
             case VmOp::Not: {
                 const RValue val = pop();
                 if (insn.type1 == VmDataType::Bool) {
-                    push(RValue::make_bool(!val.as_bool()));
+                    push(RValue::make_bool(!val.as_bool()), operand_width(insn.type1));
                 } else {
-                    push(RValue::make_int64(~val.as_int64()));
+                    push(RValue::make_int64(~val.as_int64()), operand_width(insn.type1));
                 }
                 break;
             }
@@ -2888,14 +3352,14 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
             case VmOp::Shl: {
                 const RValue rhs = pop();
                 const RValue lhs = pop();
-                push(RValue::make_int64(lhs.as_int64() << (rhs.as_int64() & 63)));
+                push(RValue::make_int64(lhs.as_int64() << (rhs.as_int64() & 63)), binary_result_width(insn));
                 break;
             }
 
             case VmOp::Shr: {
                 const RValue rhs = pop();
                 const RValue lhs = pop();
-                push(RValue::make_int64(lhs.as_int64() >> (rhs.as_int64() & 63)));
+                push(RValue::make_int64(lhs.as_int64() >> (rhs.as_int64() & 63)), binary_result_width(insn));
                 break;
             }
 
@@ -2903,46 +3367,46 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 const RValue rhs = pop();
                 const RValue lhs = pop();
                 const bool res = rvalue_compare(lhs, rhs, static_cast<VmCmpOp>(insn.extra), math_epsilon_);
-                push(RValue::make_bool(res));
+                push(RValue::make_bool(res), operand_width(VmDataType::Bool));
                 break;
             }
 
             case VmOp::PushImmInt16:
-                push(RValue::make_int32(static_cast<std::int32_t>(insn.inst_type)));
+                push(RValue::make_int32(static_cast<std::int32_t>(insn.inst_type)), operand_width(VmDataType::Int32));
                 break;
 
             case VmOp::PushImmInt32:
-                push(RValue::make_int32(insn.imm.i32));
+                push(RValue::make_int32(insn.imm.i32), operand_width(VmDataType::Int32));
                 break;
 
             case VmOp::PushImmInt64:
-                push(RValue::make_int64(insn.imm.i64));
+                push(RValue::make_int64(insn.imm.i64), operand_width(VmDataType::Int64));
                 break;
 
             case VmOp::PushImmFloat:
-                push(RValue::make_real(static_cast<double>(insn.imm.f32)));
+                push(RValue::make_real(static_cast<double>(insn.imm.f32)), operand_width(VmDataType::Float));
                 break;
 
             case VmOp::PushImmDouble:
-                push(RValue::make_real(insn.imm.f64));
+                push(RValue::make_real(insn.imm.f64), operand_width(VmDataType::Double));
                 break;
 
             case VmOp::PushImmBool:
-                push(RValue::make_bool(insn.imm.u32 != 0u));
+                push(RValue::make_bool(insn.imm.u32 != 0u), operand_width(VmDataType::Bool));
                 break;
 
             case VmOp::PushImmString: {
                 const std::uint32_t sid = insn.imm.u32;
                 if (sid < interned_strings_.size() && interned_strings_[sid] != nullptr) {
-                    push(RValue::make_string_ref(interned_strings_[sid]));
+                    push(RValue::make_string_ref(interned_strings_[sid]), operand_width(VmDataType::String));
                 } else {
-                    push(RValue::make_string(std::string_view{}));
+                    push(RValue::make_string(std::string_view{}), operand_width(VmDataType::String));
                 }
                 break;
             }
 
             case VmOp::PushFuncRef:
-                push(RValue::make_ref(AssetRefType::Function, static_cast<std::int32_t>(insn.imm.u32)));
+                push(RValue::make_ref(AssetRefType::Function, static_cast<std::int32_t>(insn.imm.u32)), operand_width(insn.type1));
                 break;
 
             case VmOp::PushRef: {
@@ -2970,7 +3434,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
             case VmOp::PopSwap: {
                 // Moves the top RValue beneath (aux - 4) addressing items on the stack.
                 const std::size_t below = (insn.aux >= 5u) ? static_cast<std::size_t>(insn.aux - 4u) : 1u;
-                if (stack_.size() >= below + 1u) {
+                if (operand_count() >= below + 1u) {
                     std::rotate(
                         stack_.end() - static_cast<std::ptrdiff_t>(below + 1u),
                         stack_.end() - 1,
@@ -2980,36 +3444,34 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
             }
 
             case VmOp::Dup: {
-                const std::size_t count = static_cast<std::size_t>(insn.extra) + 1u;
-                if (stack_.size() >= count) {
-                    const std::size_t start = stack_.size() - count;
-                    for (std::size_t i = 0; i < count; ++i) {
-                        RValue copy = stack_[start + i];
-                        stack_.push_back(std::move(copy));
-                    }
+                const std::size_t end = stack_.size();
+                const std::size_t bytes = (static_cast<std::size_t>(insn.aux) + 1u) * operand_width(insn.type1);
+                std::size_t start = end;
+                if (!take_stack_bytes(start, bytes, frame.stack_base)) {
+                    throw_runtime_error("DUP extends outside the current operands");
+                    break;
                 }
+                for (std::size_t i = start; i < end; ++i) stack_.push_back(stack_[i]);
                 break;
             }
 
             case VmOp::DupSwap: {
-                const std::size_t top_n = static_cast<std::size_t>(insn.aux);
-                const std::size_t below_n = static_cast<std::size_t>(insn.extra);
-                const std::size_t total = top_n + below_n;
-                if (top_n > 0u && below_n > 0u && stack_.size() >= total) {
-                    if (insn.type1 == VmDataType::Int16) {
-                        // Reverse rotation: move bottom top_n above top below_n
-                        std::rotate(
-                            stack_.end() - static_cast<std::ptrdiff_t>(total),
-                            stack_.end() - static_cast<std::ptrdiff_t>(below_n),
-                            stack_.end());
-                    } else {
-                        // Standard rotation: move bottom below_n above top top_n
-                        std::rotate(
-                            stack_.end() - static_cast<std::ptrdiff_t>(total),
-                            stack_.end() - static_cast<std::ptrdiff_t>(top_n),
-                            stack_.end());
-                    }
+                // The .e form reverses the two encoded counts. Both .e and
+                // .v count boxed values; .i counts four-byte words.
+                const bool reverse = insn.type1 == VmDataType::Int16;
+                const std::size_t unit = reverse ? sizeof(RValue) : operand_width(insn.type1);
+                std::size_t middle = stack_.size();
+                if (!take_stack_bytes(middle, (reverse ? insn.extra : insn.aux) * unit, frame.stack_base)) {
+                    throw_runtime_error("DUP swap extends outside the current operands");
+                    break;
                 }
+                std::size_t start = middle;
+                if (!take_stack_bytes(start, (reverse ? insn.aux : insn.extra) * unit, frame.stack_base)) {
+                    throw_runtime_error("DUP swap extends outside the current operands");
+                    break;
+                }
+                std::rotate(stack_.begin() + static_cast<std::ptrdiff_t>(start),
+                            stack_.begin() + static_cast<std::ptrdiff_t>(middle), stack_.end());
                 break;
             }
 
@@ -3141,7 +3603,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 const std::size_t argc = static_cast<std::size_t>(insn.aux);
 
                 if (fid >= program_.func_symbols.size()) {
-                    const std::size_t drop = std::min(argc, stack_.size());
+                    const std::size_t drop = std::min(argc, operand_count());
                     stack_.resize(stack_.size() - drop);
                     throw_runtime_error(log_format("Invalid function index %u", fid));
                     break;
@@ -3153,7 +3615,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                     static_cast<std::size_t>(fsym.code_id) < program_.code_entries.size()) {
                     const LinkedCodeEntry& callee_entry = program_.code_entries[static_cast<std::size_t>(fsym.code_id)];
                     if (callee_entry.entry_ip >= callee_entry.end_ip) {
-                        const std::size_t drop = std::min(argc, stack_.size());
+                        const std::size_t drop = std::min(argc, operand_count());
                         stack_.resize(stack_.size() - drop);
                         push(RValue::make_real(0.0));
                     } else {
@@ -3252,7 +3714,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                         static_cast<std::size_t>(m->code_id) < program_.code_entries.size()) {
                         const LinkedCodeEntry& entry = program_.code_entries[static_cast<std::size_t>(m->code_id)];
                         if (entry.entry_ip >= entry.end_ip) {
-                            const std::size_t drop = std::min(argc, stack_.size());
+                            const std::size_t drop = std::min(argc, operand_count());
                             stack_.resize(stack_.size() - drop);
                             push(RValue::make_real(0.0));
                         } else {
@@ -3300,35 +3762,12 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
             }
 
             case VmOp::Ret: {
-                RValue ret_val = pop();
-                const std::size_t sbase = frame.stack_base;
-                const std::size_t ebase = frame.env_base;
-                const std::size_t abase = frame.arg_base;
-                const std::size_t lbase = frame.local_base;
-                const bool is_ctor = frame.is_constructor;
-                YYObjectBase* self_obj = frame.self;
-                frames_.pop_back();
-                stack_.resize(sbase);
-                env_stack_.resize(ebase);
-                frame_args_stack_.resize(abase);
-                locals_stack_.resize(lbase);
-                push(is_ctor ? RValue::make_object(self_obj) : std::move(ret_val));
+                finish_frame(pop());
                 break;
             }
 
             case VmOp::Exit: {
-                const std::size_t sbase = frame.stack_base;
-                const std::size_t ebase = frame.env_base;
-                const std::size_t abase = frame.arg_base;
-                const std::size_t lbase = frame.local_base;
-                const bool is_ctor = frame.is_constructor;
-                YYObjectBase* self_obj = frame.self;
-                frames_.pop_back();
-                stack_.resize(sbase);
-                env_stack_.resize(ebase);
-                frame_args_stack_.resize(abase);
-                locals_stack_.resize(lbase);
-                push(is_ctor ? RValue::make_object(self_obj) : RValue::make_real(0.0));
+                finish_frame(RValue::make_real(0.0));
                 break;
             }
 
@@ -3403,7 +3842,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
 
             case VmOp::IsStaticOK: {
                 StaticObject* st = get_or_create_static_scope(frame.code_id);
-                push(RValue::make_bool(st != nullptr && st->initialized));
+                push(RValue::make_bool(st != nullptr && st->initialized), operand_width(VmDataType::Bool));
                 break;
             }
 
@@ -3426,7 +3865,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
 
             case VmOp::IsNullish:
                 // Peeks top of stack (does NOT pop) and pushes bool
-                push(RValue::make_bool(peek().is_nullish()));
+                push(RValue::make_bool(peek().is_nullish()), operand_width(VmDataType::Bool));
                 break;
 
             case VmOp::Break:

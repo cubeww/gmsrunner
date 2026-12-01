@@ -605,6 +605,11 @@ RValue bi_kb_check_pressed(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* a
     return RValue::make_bool(rt->input().key_pressed(args[0].as_int32()));
 }
 
+RValue bi_kb_check_direct(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    return RValue::make_bool(rt && argc >= 1u && rt->input().key_down_direct(args[0].as_int32()));
+}
+
 RValue bi_kb_check_released(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
     GameRuntime* rt = get_rt(vm);
     if (rt == nullptr || argc < 1u) return RValue::make_bool(false);
@@ -1063,7 +1068,7 @@ RValue bi_audio_play_sound(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* a
     GameRuntime* rt = get_rt(vm);
     if (rt == nullptr || argc < 3u) return RValue::make_real(-1.0);
     const float gain = (argc >= 4u) ? static_cast<float>(args[3].as_real()) : -1.0f;
-    const float offset = (argc >= 5u) ? static_cast<float>(args[4].as_real()) : 0.0f;
+    const float offset = (argc >= 5u) ? static_cast<float>(args[4].as_real()) : -1.0f;
     const float pitch = (argc >= 6u) ? static_cast<float>(args[5].as_real()) : -1.0f;
     const std::int32_t handle = rt->audio().play_sound(
         args[0].as_int32(), args[1].as_real(), args[2].as_bool(), gain, offset, pitch);
@@ -1151,8 +1156,7 @@ RValue bi_random(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::
     GameRuntime* rt = get_rt(vm);
     const double hi = (argc >= 1u) ? args[0].as_real() : 1.0;
     if (rt == nullptr) return RValue::make_real(0.0);
-    std::uniform_real_distribution<double> dist(0.0, 1.0);
-    return RValue::make_real(dist(rt->rng()) * hi);
+    return RValue::make_real(rt->rng().unit() * hi);
 }
 
 RValue bi_random_range(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
@@ -1160,14 +1164,19 @@ RValue bi_random_range(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args,
     if (rt == nullptr || argc < 2u) return RValue::make_real(0.0);
     const double a = args[0].as_real();
     const double b = args[1].as_real();
-    std::uniform_real_distribution<double> dist(0.0, 1.0);
-    return RValue::make_real(a + dist(rt->rng()) * (b - a));
+    if (rt->rng().native()) return RValue::make_real(std::min(a, b) + rt->rng().unit() * std::fabs(b - a));
+    return RValue::make_real(a + rt->rng().unit() * (b - a));
 }
 
 RValue bi_irandom(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
     GameRuntime* rt = get_rt(vm);
     if (rt == nullptr || argc < 1u) return RValue::make_real(0.0);
     const std::int64_t n = args[0].as_int64();
+    if (rt->rng().native()) {
+        const auto magnitude = n < 0 ? 0u - static_cast<std::uint64_t>(n) : static_cast<std::uint64_t>(n);
+        const double draw = static_cast<double>(rt->rng().integer63() % (magnitude + 1));
+        return RValue::make_real(n < 0 ? -draw : draw);
+    }
     if (n <= 0) return RValue::make_real(0.0);
     std::uniform_int_distribution<std::int64_t> dist(0, n);
     return RValue::make_real(static_cast<double>(dist(rt->rng())));
@@ -1180,6 +1189,11 @@ RValue bi_irandom_range(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args
     const std::int64_t b = args[1].as_int64();
     const std::int64_t lo = std::min(a, b);
     const std::int64_t hi = std::max(a, b);
+    if (rt->rng().native()) {
+        const auto span = static_cast<std::uint64_t>(hi) - static_cast<std::uint64_t>(lo) + 1;
+        const auto draw = rt->rng().integer63();
+        return RValue::make_real(static_cast<double>(lo + static_cast<std::int64_t>(span ? draw % span : draw)));
+    }
     std::uniform_int_distribution<std::int64_t> dist(lo, hi);
     return RValue::make_real(static_cast<double>(dist(rt->rng())));
 }
@@ -1196,6 +1210,7 @@ RValue bi_randomize(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*, std::si
 RValue bi_random_set_seed(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
     if (GameRuntime* rt = get_rt(vm); rt != nullptr && argc >= 1u) {
         rt->set_rng_seed(static_cast<std::uint32_t>(args[0].as_int64()));
+        if (rt->rng().native()) return RValue::make_real(0);
     }
     return RValue::make_undefined();
 }
@@ -1209,6 +1224,7 @@ RValue bi_choose(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::
     if (argc == 0u) return RValue::make_undefined();
     GameRuntime* rt = get_rt(vm);
     if (rt == nullptr) return args[0];
+    if (rt->rng().native()) return args[rt->rng()() % argc];
     std::uniform_int_distribution<std::size_t> dist(0u, argc - 1u);
     return args[dist(rt->rng())];
 }
@@ -2061,7 +2077,7 @@ void register_2d_builtins(GameRuntime& runtime) {
 
     // Input (overrides VM headless keyboard_check stub with full InputState!)
     vm.register_builtin("keyboard_check", bi_kb_check);
-    vm.register_builtin("keyboard_check_direct", bi_kb_check);
+    vm.register_builtin("keyboard_check_direct", bi_kb_check_direct);
     vm.register_builtin("keyboard_check_pressed", bi_kb_check_pressed);
     vm.register_builtin("keyboard_check_released", bi_kb_check_released);
     vm.register_builtin("keyboard_clear", bi_kb_clear);
@@ -2142,6 +2158,10 @@ void register_2d_builtins(GameRuntime& runtime) {
     vm.register_builtin("irandom", bi_irandom);
     vm.register_builtin("irandom_range", bi_irandom_range);
     vm.register_builtin("randomize", bi_randomize);
+    vm.register_builtin("random_use_old_version", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
+        if (auto* rt = get_rt(v); rt && n) rt->rng().use_old_polynomial(a[0].as_int32() > 0);
+        return RValue::make_undefined();
+    });
     vm.register_builtin("random_set_seed", bi_random_set_seed);
     vm.register_builtin("random_get_seed", bi_random_get_seed);
     vm.register_builtin("choose", bi_choose);

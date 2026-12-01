@@ -8,6 +8,7 @@
 #include "wad/wad_loader.h"
 
 #include <SDL3/SDL_events.h>
+#include <emscripten/emscripten.h>
 
 #include <cmath>
 #include <filesystem>
@@ -30,6 +31,34 @@ struct WasmRuntimeState {
 
 std::unique_ptr<WasmRuntimeState> g_state;
 
+EM_JS(void, populate_save_area, (const char* path), {
+    const root = UTF8ToString(path);
+    let mounted = false;
+    const ready = (error) => {
+        if (error) {
+            if (mounted) FS.unmount(root);
+            console.warn("Persistent storage unavailable, using temporary game saves.", error);
+        }
+        _gms_start_loaded_game();
+    };
+    try {
+        const saveRoot = FS.mount(IDBFS, { autoPersist: true }, root);
+        mounted = true;
+        // An ofstream can truncate an existing save without issuing a write.
+        // IDBFS reconciles by mtime and normally queues persistence on close
+        // only for files whose write operation ran.
+        const setattr = saveRoot.node_ops.setattr;
+        saveRoot.node_ops.setattr = (node, attr) => {
+            if (attr.size !== undefined) attr.mtime = Math.max(Date.now(), Number(node.mtime) + 1);
+            setattr(node, attr);
+            if (attr.size !== undefined) IDBFS.queuePersist(saveRoot.mount);
+        };
+        FS.syncfs(true, ready);
+    } catch (error) {
+        ready(error);
+    }
+});
+
 // SDL delivers the browser's unload notification synchronously. There may
 // never be another tick in which to poll it.
 void finish_game(WasmRuntimeState& state) {
@@ -50,10 +79,13 @@ bool SDLCALL watch_game_exit(void* userdata, SDL_Event* event) {
 void forward_host_event(const gms::HostEvent& ev, gms::InputState& input) {
     switch (ev.type) {
         case gms::HostEventType::KeyDown:
-            input.on_key_down(ev.keycode, ev.repeat);
+            input.on_key_down(ev.keycode, ev.repeat, ev.specific_vk);
             break;
         case gms::HostEventType::KeyUp:
-            input.on_key_up(ev.keycode);
+            input.on_key_up(ev.keycode, ev.specific_vk);
+            break;
+        case gms::HostEventType::TextInput:
+            input.on_text_input(ev.text);
             break;
         case gms::HostEventType::MouseMove:
             input.on_mouse_move(ev.mouse_x, ev.mouse_y);
@@ -72,7 +104,7 @@ void forward_host_event(const gms::HostEvent& ev, gms::InputState& input) {
     }
 }
 
-bool try_load_preloaded_game(WasmRuntimeState& state, const char* path_arg) {
+void load_preloaded_game(WasmRuntimeState& state, const char* path_arg) {
     using namespace gms;
 
     std::filesystem::path candidate;
@@ -85,19 +117,40 @@ bool try_load_preloaded_game(WasmRuntimeState& state, const char* path_arg) {
     } else if (std::filesystem::exists("/game/game.ios")) {
         candidate = "/game/game.ios";
     } else {
-        return false;
+        return;
     }
 
     if (const Status s = state.vfs.mount_bundle(candidate); !s) {
         log_error("wasm", s.error().message);
-        return false;
+        return;
     }
     auto loaded = load_game_data(state.vfs);
     if (!loaded) {
         log_error("wasm", loaded.error().message);
-        return false;
+        return;
     }
     state.game_data = std::move(loaded.value());
+
+    // The IDBFS mount point is also the database name. Separate mounts keep
+    // games on the same origin from reconciling each other's saves.
+    const Gen8Info& info = state.game_data.gen8;
+    std::string root = "/save/" + std::to_string(info.game_id) + "-";
+    const std::string& name = info.game_name.empty() ? state.game_data.source_name : info.game_name;
+    constexpr char hex[] = "0123456789abcdef";
+    for (char c : name) {
+        const auto byte = static_cast<unsigned char>(c);
+        root.push_back(hex[byte >> 4]);
+        root.push_back(hex[byte & 15]);
+    }
+    if (const Status s = state.vfs.mount_save_dir(path_from_utf8(root)); !s) {
+        log_error("wasm", s.error().message);
+        return;
+    }
+    populate_save_area(root.c_str());
+}
+
+bool start_loaded_game(WasmRuntimeState& state) {
+    using namespace gms;
 
     if (const Status s = state.renderer.init(state.game_data); !s) {
         log_error("wasm", s.error().message);
@@ -107,7 +160,7 @@ bool try_load_preloaded_game(WasmRuntimeState& state, const char* path_arg) {
     RuntimeConfig cfg{};
     cfg.headless = false;
     cfg.enable_audio_device = true;
-    if (const Status s = state.runtime.init(state.game_data, &state.renderer, cfg); !s) {
+    if (const Status s = state.runtime.init(state.game_data, &state.renderer, cfg, &state.vfs); !s) {
         log_error("wasm", s.error().message);
         return false;
     }
@@ -115,10 +168,20 @@ bool try_load_preloaded_game(WasmRuntimeState& state, const char* path_arg) {
     HostWindowBridge bridge{};
     bridge.set_caption = [&state](const std::string& cap) { state.host.set_window_title(cap); };
     bridge.set_size = [&state](int w, int h) { state.host.set_window_size(w, h); };
+    bridge.set_position = [&state](int x, int y) { state.host.set_window_position(x, y); };
+    bridge.center = [&state]() { state.host.center_window(); };
     bridge.set_fullscreen = [&state](bool fs) { state.host.set_fullscreen(fs); };
     bridge.is_fullscreen = [&state]() { return state.host.is_fullscreen(); };
     bridge.get_width = [&state]() { return state.host.window_width(); };
     bridge.get_height = [&state]() { return state.host.window_height(); };
+    bridge.get_x = [&state]() { return state.host.window_x(); };
+    bridge.get_y = [&state]() { return state.host.window_y(); };
+    bridge.has_focus = [&state]() { return state.host.has_focus(); };
+    bridge.set_cursor_visible = [&state](bool vis) { state.host.set_cursor_visible(vis); };
+    bridge.has_clipboard = [&state]() { return state.host.has_clipboard_text(); };
+    bridge.get_clipboard = [&state]() { return state.host.get_clipboard_text(); };
+    bridge.set_clipboard = [&state](const std::string& txt) { state.host.set_clipboard_text(txt); };
+    bridge.set_gamepad_vibration = [&state](int slot, float l, float r) { state.host.set_gamepad_vibration(slot, l, r); };
     state.runtime.set_window_bridge(std::move(bridge));
 
     state.host.set_event_callback([&state](const HostEvent& ev) {
@@ -136,6 +199,12 @@ bool try_load_preloaded_game(WasmRuntimeState& state, const char* path_arg) {
 }
 
 } // namespace
+
+extern "C" EMSCRIPTEN_KEEPALIVE void gms_start_loaded_game() {
+    if (start_loaded_game(*g_state)) {
+        SDL_AddEventWatch(watch_game_exit, g_state.get());
+    }
+}
 
 int main(int argc, char** argv) {
     using namespace gms;
@@ -161,9 +230,7 @@ int main(int argc, char** argv) {
     log_info("gfx", log_format("GLSL:        %s", info.glsl_version.c_str()));
 
     const char* path_arg = (argc >= 2) ? argv[1] : nullptr;
-    if (try_load_preloaded_game(*g_state, path_arg)) {
-        SDL_AddEventWatch(watch_game_exit, g_state.get());
-    }
+    load_preloaded_game(*g_state, path_arg);
 
     g_state->host.run_loop([](const FrameInfo& frame) -> bool {
         auto& st = *g_state;
@@ -173,6 +240,12 @@ int main(int argc, char** argv) {
             st.gl.set_clear_color(0.08f, 0.10f + 0.08f * pulse, 0.16f + 0.10f * pulse, 1.0f);
             st.gl.clear(true, false, false);
             return true;
+        }
+
+        std::array<GamepadPollState, SdlHost::kMaxGamepads> gp_poll{};
+        st.host.poll_gamepads(gp_poll);
+        for (std::size_t s = 0; s < SdlHost::kMaxGamepads; ++s) {
+            st.runtime.input().update_gamepad_slot(s, gp_poll[s].connected, gp_poll[s].description, gp_poll[s].button_values, gp_poll[s].axes);
         }
 
         if (const Status s = run_graphical_tick(st.runtime, st.renderer, frame, st.step_accumulator, false); !s) {

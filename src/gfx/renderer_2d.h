@@ -1,17 +1,24 @@
 #pragma once
 
 #include "core/result.h"
+#include "gfx/d3d_model.h"
 #include "gfx/gl_state.h"
+#include "gfx/mat4.h"
 #include "wad/game_data.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace gms {
+
+class AssetManager;
+class VirtualFileSystem;
 
 struct GpuTexture {
     std::uint32_t handle = 0;
@@ -22,6 +29,10 @@ struct GpuTexture {
 struct BatchVertex {
     float x = 0.0f;
     float y = 0.0f;
+    float z = 0.0f;
+    float nx = 0.0f;
+    float ny = 0.0f;
+    float nz = 1.0f;
     float u = 0.0f;
     float v = 0.0f;
     std::uint32_t rgba = 0xFFFFFFFFu;
@@ -52,7 +63,7 @@ struct TextureGroupRuntime {
     bool fetched = false;
 };
 
-// Unified OpenGL 3.3 Core / WebGL 2.0 2D batch renderer and application surface manager.
+// Unified OpenGL 3.3 Core / WebGL 2.0 2D & legacy 3D batch renderer, FBO surface pool, and texture manager.
 class Renderer2D {
 public:
     Renderer2D() = default;
@@ -61,10 +72,12 @@ public:
     Renderer2D(const Renderer2D&) = delete;
     Renderer2D& operator=(const Renderer2D&) = delete;
 
-    // Initializes GL shaders, batch buffers, and texture-group metadata (pages upload lazily or by group).
+    // Initializes GL shaders, batch buffers, built-in font & particle textures, and texture-group metadata.
     Status init(const GameData& data);
     void shutdown();
 
+    void set_asset_manager(const AssetManager* assets) noexcept { assets_ = assets; }
+    void release_dynamic_image(std::int32_t dyn_id);
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
 
     // Texture-group residency & on-demand GPU upload/unload (WAD 17 TextureLoadManager model).
@@ -89,8 +102,11 @@ public:
     [[nodiscard]] std::size_t resident_texture_bytes() const noexcept { return resident_texture_bytes_; }
     [[nodiscard]] std::size_t peak_resident_texture_bytes() const noexcept { return peak_resident_texture_bytes_; }
 
-    // Frame & Application Surface lifecycle
-    void begin_frame(int app_width, int app_height);
+    // Frame, View, GUI & Application Surface lifecycle
+    void begin_frame(int app_width, int app_height, int window_width, int window_height);
+    void begin_room();
+    void begin_display();
+    void composite_application_surface();
     void begin_view(
         float view_x,
         float view_y,
@@ -99,19 +115,93 @@ public:
         int port_x,
         int port_y,
         int port_w,
-        int port_h);
+        int port_h,
+        float angle_deg = 0.0f,
+        std::int32_t target_surface_id = 0);
     void begin_gui(float gui_w, float gui_h);
     void flush();
     void end_frame_and_present(int window_width, int window_height, bool keep_aspect = true);
 
-    // Captures the current application surface FBO to a PNG file (desktop/verification).
+    // Captures the current application surface FBO (or arbitrary surface) to a PNG file.
     Status save_app_surface_png(const std::filesystem::path& path) const;
 
     [[nodiscard]] PresentRect last_present_rect() const noexcept { return last_present_rect_; }
     [[nodiscard]] int app_surface_width() const noexcept { return app_w_; }
     [[nodiscard]] int app_surface_height() const noexcept { return app_h_; }
+    static constexpr std::int32_t kMissingApplicationSurface = -17899859; // Native runner sentinel.
+    [[nodiscard]] std::int32_t application_surface_id() const noexcept {
+        return app_surface_.alive ? 0 : kMissingApplicationSurface;
+    }
 
-    // Draw state
+    // -----------------------------------------------------------------------
+    // Surfaces (ID 0 = application_surface, ID >= 1 = user surfaces)
+    // -----------------------------------------------------------------------
+    std::int32_t surface_create(int width, int height);
+    void surface_free(std::int32_t id);
+    [[nodiscard]] bool surface_exists(std::int32_t id) const noexcept;
+    bool surface_resize(std::int32_t id, int width, int height);
+    [[nodiscard]] int surface_get_width(std::int32_t id) const noexcept;
+    [[nodiscard]] int surface_get_height(std::int32_t id) const noexcept;
+    bool surface_set_target(std::int32_t id);
+    bool surface_reset_target();
+    [[nodiscard]] std::int32_t surface_get_target() const noexcept { return current_target_surface_; }
+    std::int32_t surface_get_texture(std::int32_t id);
+    std::uint32_t surface_getpixel(std::int32_t id, int x, int y);
+    std::uint32_t surface_getpixel_ext(std::int32_t id, int x, int y);
+    std::uint32_t draw_getpixel_ext(int x, int y);
+    void surface_copy(std::int32_t dst_id, float x, float y, std::int32_t src_id);
+    void surface_copy_part(std::int32_t dst_id, float x, float y, std::int32_t src_id,
+                           float xs, float ys, float ws, float hs);
+    bool surface_save(std::int32_t id, const VirtualFileSystem& vfs, std::string_view filename);
+    bool surface_save_part(std::int32_t id, const VirtualFileSystem& vfs, std::string_view filename,
+                           int x, int y, int w, int h);
+    bool screen_save(const VirtualFileSystem& vfs, std::string_view filename);
+    bool screen_save_part(const VirtualFileSystem& vfs, std::string_view filename, int x, int y, int w, int h);
+    bool read_surface_rgba(std::int32_t id, int x, int y, int w, int h, std::vector<std::uint8_t>& out_rgba);
+
+    void set_application_surface_enable(bool enabled) noexcept { app_surface_enabled_ = enabled; }
+    [[nodiscard]] bool application_surface_is_enabled() const noexcept { return app_surface_enabled_; }
+    void set_application_surface_draw_enable(bool enabled) noexcept { app_surface_draw_enabled_ = enabled; }
+    [[nodiscard]] bool application_surface_draw_is_enabled() const noexcept { return app_surface_draw_enabled_; }
+    void set_surface_depth_disable(bool disable) noexcept { surface_depth_disable_ = disable; }
+    [[nodiscard]] bool surface_depth_disable() const noexcept { return surface_depth_disable_; }
+
+    // Surface drawing
+    void draw_surface_general(
+        std::int32_t id,
+        float left, float top, float width, float height,
+        float x, float y,
+        float xscale, float yscale, float angle_deg,
+        std::uint32_t c1, std::uint32_t c2, std::uint32_t c3, std::uint32_t c4,
+        float alpha);
+    void draw_surface_ext(std::int32_t id, float x, float y, float xscale, float yscale,
+                          float angle_deg, std::uint32_t bgr, float alpha);
+    void draw_surface_part_ext(std::int32_t id, float left, float top, float width, float height,
+                               float x, float y, float xscale, float yscale, std::uint32_t bgr, float alpha);
+    void draw_surface_stretched_ext(std::int32_t id, float x, float y, float w, float h,
+                                    std::uint32_t bgr, float alpha);
+    void draw_surface_tiled_ext(std::int32_t id, float x, float y, float xscale, float yscale,
+                                std::uint32_t bgr, float alpha,
+                                float view_x, float view_y, float view_w, float view_h);
+
+    // -----------------------------------------------------------------------
+    // Unified Texture Handles (sprite_get_texture / background_get_texture / surface_get_texture)
+    // -----------------------------------------------------------------------
+    std::int32_t get_sprite_texture(std::int32_t sprite_index, std::int32_t subimg);
+    std::int32_t get_background_texture(std::int32_t bg_index);
+    std::int32_t get_font_texture(std::int32_t font_index);
+    [[nodiscard]] float texture_get_width(std::int32_t tex_id) const noexcept;
+    [[nodiscard]] float texture_get_height(std::int32_t tex_id) const noexcept;
+    [[nodiscard]] float texture_get_texel_width(std::int32_t tex_id) const noexcept;
+    [[nodiscard]] float texture_get_texel_height(std::int32_t tex_id) const noexcept;
+    void set_texture_interpolation(bool linear);
+    [[nodiscard]] bool get_texture_interpolation() const noexcept { return tex_linear_; }
+    void set_texture_repeat(bool repeat);
+    [[nodiscard]] bool get_texture_repeat() const noexcept { return tex_repeat_; }
+
+    // -----------------------------------------------------------------------
+    // Draw & GPU State
+    // -----------------------------------------------------------------------
     void set_color(std::uint32_t bgr) noexcept { draw_color_ = bgr & 0x00FFFFFFu; }
     [[nodiscard]] std::uint32_t get_color() const noexcept { return draw_color_; }
     void set_alpha(float alpha) noexcept { draw_alpha_ = alpha; }
@@ -123,11 +213,22 @@ public:
     void set_valign(std::int32_t valign) noexcept { draw_valign_ = valign; }
     [[nodiscard]] std::int32_t get_valign() const noexcept { return draw_valign_; }
     void set_blend_mode(BlendMode mode);
+    void set_blend_mode_ext(int gm_src, int gm_dst);
+    void set_blend_mode_ext_sepalpha(int gm_src, int gm_dst, int gm_src_a, int gm_dst_a);
     [[nodiscard]] BlendMode get_blend_mode() const noexcept { return blend_mode_; }
+    void set_alpha_test(bool enabled);
+    [[nodiscard]] bool get_alpha_test() const noexcept { return alpha_test_enable_; }
+    void set_alpha_test_ref(int ref_0_255);
+    [[nodiscard]] int get_alpha_test_ref() const noexcept { return alpha_test_ref_; }
+    void set_color_write_enable(bool r, bool g, bool b, bool a);
+    void set_circle_precision(int prec) noexcept;
+    [[nodiscard]] int get_circle_precision() const noexcept { return circle_precision_; }
 
     void clear_color(std::uint32_t bgr, float alpha = 1.0f);
 
-    // High-level GameMaker 2D draw operations
+    // -----------------------------------------------------------------------
+    // High-Level GameMaker 2D Draw Operations
+    // -----------------------------------------------------------------------
     void draw_tpag(
         std::int32_t tpag_index,
         float x,
@@ -165,6 +266,22 @@ public:
         std::uint32_t bgr = 0xFFFFFFu,
         float alpha = 1.0f);
 
+    void draw_sprite_general(
+        std::int32_t sprite_index,
+        std::int32_t subimg,
+        float left, float top, float width, float height,
+        float x, float y,
+        float xscale, float yscale, float angle_deg,
+        std::uint32_t c1, std::uint32_t c2, std::uint32_t c3, std::uint32_t c4,
+        float alpha);
+
+    void draw_sprite_pos(
+        std::int32_t sprite_index,
+        std::int32_t subimg,
+        float x1, float y1, float x2, float y2,
+        float x3, float y3, float x4, float y4,
+        float alpha);
+
     void draw_sprite_stretched(
         std::int32_t sprite_index,
         std::int32_t subimg,
@@ -201,9 +318,34 @@ public:
         float view_w,
         float view_h,
         std::uint32_t bgr = 0xFFFFFFu,
-        float alpha = 1.0f);
+        float alpha = 1.0f,
+        float xscale = 1.0f,
+        float yscale = 1.0f,
+        float angle_deg = 0.0f);
+
+    void draw_background_part_ext(
+        std::int32_t bg_index,
+        float left, float top, float width, float height,
+        float x, float y, float xscale, float yscale,
+        std::uint32_t bgr, float alpha);
+
+    void draw_background_general(
+        std::int32_t bg_index,
+        float left, float top, float width, float height,
+        float x, float y, float xscale, float yscale, float angle_deg,
+        std::uint32_t c1, std::uint32_t c2, std::uint32_t c3, std::uint32_t c4,
+        float alpha);
 
     void draw_room_tile(const RoomTile& tile);
+
+    // Built-in procedural particle shape texture (0..13 = pt_shape_pixel..pt_shape_snow)
+    void draw_particle_shape(
+        int shape_id,
+        float x, float y,
+        float xscale, float yscale,
+        float angle_deg,
+        std::uint32_t bgr,
+        float alpha);
 
     void draw_text(
         std::string_view text,
@@ -217,18 +359,115 @@ public:
         float sep = -1.0f,
         float max_w = -1.0f);
 
+    void draw_text_color(
+        std::string_view text,
+        float x, float y,
+        float xscale, float yscale, float angle_deg,
+        std::uint32_t c1, std::uint32_t c2, std::uint32_t c3, std::uint32_t c4,
+        float alpha,
+        float sep = -1.0f, float max_w = -1.0f);
+
     // Primitives
     void draw_rectangle(float x1, float y1, float x2, float y2, bool outline,
                         std::uint32_t c1, std::uint32_t c2, std::uint32_t c3, std::uint32_t c4, float alpha);
+    void draw_roundrect(float x1, float y1, float x2, float y2, float rx, float ry, bool outline,
+                        std::uint32_t c1, std::uint32_t c2, float alpha);
     void draw_circle(float cx, float cy, float radius, bool outline,
-                     std::uint32_t c_inner, std::uint32_t c_outer, float alpha, int segments = 24);
+                     std::uint32_t c_inner, std::uint32_t c_outer, float alpha, int segments = -1);
     void draw_ellipse(float x1, float y1, float x2, float y2, bool outline,
-                      std::uint32_t c_inner, std::uint32_t c_outer, float alpha, int segments = 24);
+                      std::uint32_t c_inner, std::uint32_t c_outer, float alpha, int segments = -1);
     void draw_line(float x1, float y1, float x2, float y2, float width,
                    std::uint32_t c1, std::uint32_t c2, float alpha);
     void draw_triangle(float x1, float y1, float x2, float y2, float x3, float y3, bool outline,
                        std::uint32_t c1, std::uint32_t c2, std::uint32_t c3, float alpha);
     void draw_point(float x, float y, std::uint32_t bgr, float alpha);
+    void draw_arrow(float x1, float y1, float x2, float y2, float size);
+    void draw_healthbar(float x1, float y1, float x2, float y2, float amount,
+                        std::uint32_t backcol, std::uint32_t mincol, std::uint32_t maxcol,
+                        int direction, bool showback, bool showborder);
+
+    // Immediate-mode vertex primitives (draw_primitive_* and d3d_primitive_*)
+    void primitive_begin(int kind, std::int32_t tex_id = 0, bool is_3d = false);
+    void primitive_vertex(float x, float y, float z,
+                          float nx, float ny, float nz,
+                          float u, float v,
+                          std::uint32_t bgr, float alpha,
+                          bool has_color = false, bool has_normal = false);
+    void primitive_end();
+
+    // -----------------------------------------------------------------------
+    // Legacy 3D (d3d_*) & Matrices (matrix_*)
+    // -----------------------------------------------------------------------
+    bool d3d_start();
+    bool d3d_end();
+    [[nodiscard]] bool is_d3d_active() const noexcept { return d3d_mode_; }
+    void d3d_set_hidden(bool enable);
+    void d3d_set_perspective(bool enable);
+    void d3d_set_culling(bool enable);
+    void d3d_set_zwriteenable(bool enable);
+    void d3d_set_shading(bool smooth);
+    void d3d_set_depth(float depth) noexcept;
+    [[nodiscard]] float d3d_get_depth() const noexcept { return d3d_depth_; }
+
+    void d3d_set_fog(bool enable, std::uint32_t bgr, float start, float end);
+    void d3d_set_lighting(bool enable);
+    [[nodiscard]] bool d3d_get_lighting() const noexcept { return lighting_enable_; }
+    void d3d_light_define_ambient(std::uint32_t bgr);
+    [[nodiscard]] std::uint32_t d3d_light_get_ambient() const noexcept { return ambient_bgr_; }
+    void d3d_light_define_direction(int ind, float dx, float dy, float dz, std::uint32_t bgr);
+    void d3d_light_define_point(int ind, float x, float y, float z, float range, std::uint32_t bgr);
+    void d3d_light_enable(int ind, bool enable);
+
+    void d3d_set_projection(float xfrom, float yfrom, float zfrom,
+                            float xto, float yto, float zto,
+                            float xup, float yup, float zup);
+    void d3d_set_projection_ext(float xfrom, float yfrom, float zfrom,
+                                float xto, float yto, float zto,
+                                float xup, float yup, float zup,
+                                float angle_deg, float aspect, float znear, float zfar);
+    void d3d_set_projection_ortho(float x, float y, float w, float h, float angle_deg);
+    void d3d_set_projection_perspective(float x, float y, float w, float h, float angle_deg);
+
+    // World transform & stack
+    void d3d_transform_set_identity();
+    void d3d_transform_set_translation(float xt, float yt, float zt);
+    void d3d_transform_set_scaling(float xs, float ys, float zs);
+    void d3d_transform_set_rotation_x(float angle_deg);
+    void d3d_transform_set_rotation_y(float angle_deg);
+    void d3d_transform_set_rotation_z(float angle_deg);
+    void d3d_transform_set_rotation_axis(float xa, float ya, float za, float angle_deg);
+    void d3d_transform_add_translation(float xt, float yt, float zt);
+    void d3d_transform_add_scaling(float xs, float ys, float zs);
+    void d3d_transform_add_rotation_x(float angle_deg);
+    void d3d_transform_add_rotation_y(float angle_deg);
+    void d3d_transform_add_rotation_z(float angle_deg);
+    void d3d_transform_add_rotation_axis(float xa, float ya, float za, float angle_deg);
+    bool d3d_transform_stack_clear();
+    [[nodiscard]] bool d3d_transform_stack_empty() const noexcept { return transform_stack_.empty(); }
+    bool d3d_transform_stack_push();
+    bool d3d_transform_stack_pop();
+    bool d3d_transform_stack_top();
+    bool d3d_transform_stack_discard();
+    Vec3 d3d_transform_vertex(float x, float y, float z) const noexcept;
+
+    // Matrix get/set (0=view, 1=projection, 2=world)
+    [[nodiscard]] Mat4 matrix_get(int type) const noexcept;
+    void matrix_set(int type, const Mat4& mat);
+
+    // Immediate 3D shapes & models
+    void d3d_draw_block(float x1, float y1, float z1, float x2, float y2, float z2,
+                        std::int32_t tex_id, float hrep, float vrep);
+    void d3d_draw_cylinder(float x1, float y1, float z1, float x2, float y2, float z2,
+                           std::int32_t tex_id, float hrep, float vrep, bool closed, int steps);
+    void d3d_draw_cone(float x1, float y1, float z1, float x2, float y2, float z2,
+                       std::int32_t tex_id, float hrep, float vrep, bool closed, int steps);
+    void d3d_draw_ellipsoid(float x1, float y1, float z1, float x2, float y2, float z2,
+                            std::int32_t tex_id, float hrep, float vrep, int steps);
+    void d3d_draw_wall(float x1, float y1, float z1, float x2, float y2, float z2,
+                       std::int32_t tex_id, float hrep, float vrep);
+    void d3d_draw_floor(float x1, float y1, float z1, float x2, float y2, float z2,
+                        std::int32_t tex_id, float hrep, float vrep);
+    void d3d_model_draw(const D3DModel& model, float x, float y, float z, std::int32_t tex_id);
 
     // Pure-CPU text measurement (works without an active GL context in headless mode!)
     static void measure_text_cpu(
@@ -238,22 +477,89 @@ public:
         float& out_w,
         float& out_h,
         float sep = -1.0f,
-        float max_w = -1.0f);
+        float max_w = -1.0f,
+        const AssetManager* assets = nullptr);
 
     [[nodiscard]] std::size_t frame_draw_calls() const noexcept { return frame_draw_calls_; }
     [[nodiscard]] GLStateCache& gl_state() noexcept { return gl_; }
 
 private:
+    struct GpuSurface {
+        std::int32_t id = -1;
+        std::uint32_t fbo = 0;
+        std::uint32_t color_tex = 0;
+        std::uint32_t depth_rbo = 0;
+        int width = 0;
+        int height = 0;
+        bool has_depth = true;
+        bool alive = false;
+    };
+
+    struct SurfaceStackEntry {
+        std::int32_t target_id = 0;
+        int vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
+        bool scissor_en = false;
+        int sc_x = 0, sc_y = 0, sc_w = 0, sc_h = 0;
+        Mat4 view_mat{};
+        Mat4 proj_mat{};
+        bool proj_is_ortho = true;
+        float va_x = 0, va_y = 0, va_w = 0, va_h = 0, va_a = 0;
+        bool in_gui = false;
+    };
+
+    struct TextureHandleEntry {
+        std::uint32_t gl_tex = 0;
+        int width = 0;
+        int height = 0;
+        float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+        bool is_surface = false;
+        std::int32_t surface_id = -1;
+        bool owns_gl_tex = false;
+    };
+
+    struct LightState {
+        bool enabled = false;
+        bool is_point = false;
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        float range = 0.0f;
+        float r = 1.0f, g = 1.0f, b = 1.0f;
+    };
+
     Status create_shader_program();
+    void init_particle_textures();
     void ensure_app_surface(int width, int height);
     void destroy_app_surface();
-    GpuTexture upload_rgba_texture(int width, int height, const std::uint8_t* rgba, std::int32_t filter);
+    void create_surface_gpu(GpuSurface& surf, int width, int height, bool with_depth);
+    void read_surface_pixels(const GpuSurface& surface, int x, int y, int w, int h,
+                             std::vector<std::uint8_t>& rgba);
+    bool save_surface_region(const GpuSurface& surface, const VirtualFileSystem& vfs, std::string_view filename,
+                             int x, int y, int w, int h);
+    std::uint32_t read_pixel(const GpuSurface* surf, int x, int y);
+    void destroy_surface_gpu(GpuSurface& surf);
+    GpuSurface* find_surface(std::int32_t id) noexcept;
+    const GpuSurface* find_surface(std::int32_t id) const noexcept;
+
+    GpuTexture upload_rgba_texture(int width, int height, const std::uint8_t* rgba,
+                                   std::int32_t filter, bool repeat = false);
     const GpuTexture* ensure_texture_loaded(std::uint32_t sheet_id);
+    const GpuTexture* ensure_dynamic_image_loaded(std::int32_t dyn_id);
     bool upload_texture_sheet(std::uint32_t sheet_id);
     void delete_texture_sheet(std::uint32_t sheet_id);
     void refresh_group_status(std::int32_t group_idx) noexcept;
-    void set_ortho(float left, float right, float bottom, float top);
+    bool resolve_tpag_or_dynamic(std::int32_t tpag_index,
+                                 std::uint32_t& out_tex, int& out_tex_w, int& out_tex_h,
+                                 float& out_u0, float& out_v0, float& out_u1, float& out_v1,
+                                 float& out_tx, float& out_ty, float& out_tw, float& out_th,
+                                 float& out_bw, float& out_bh);
+    bool resolve_texture_handle(std::int32_t tex_id, std::uint32_t& out_gl_tex,
+                                float& out_u0, float& out_v0, float& out_u1, float& out_v1,
+                                bool& out_is_surface) const noexcept;
+    std::int32_t register_tpag_as_standalone_texture(std::int32_t tpag_index);
+
+    void set_view_area(float x, float y, float w, float h, float angle_deg);
+    void set_ortho_2d(float left, float right, float bottom, float top);
     void set_batch_state(std::uint32_t tex_handle, std::uint32_t prim_mode);
+    void apply_current_sampler_params(std::uint32_t tex_handle);
     void push_quad(
         std::uint32_t tex_handle,
         float x0, float y0, float u0, float v0, std::uint32_t c0,
@@ -265,6 +571,7 @@ private:
         float x0, float y0, std::uint32_t c0,
         float x1, float y1, std::uint32_t c1,
         float x2, float y2, std::uint32_t c2);
+    void submit_d3d_vertices(D3DPrimKind kind, const std::vector<D3DVertex>& verts, std::int32_t tex_id);
 
     static std::uint32_t pack_bgr_alpha(std::uint32_t bgr, float alpha) noexcept;
     static std::vector<std::string> split_text_lines(
@@ -275,37 +582,72 @@ private:
         float max_w);
 
     const GameData* data_ = nullptr;
+    const AssetManager* assets_ = nullptr;
     GLStateCache gl_{};
     bool initialized_ = false;
 
+    // Unified 2D/3D shader program & uniforms
     std::uint32_t program_ = 0;
-    std::int32_t u_mvp_loc_ = -1;
+    std::int32_t u_world_loc_ = -1;
+    std::int32_t u_view_loc_ = -1;
+    std::int32_t u_proj_loc_ = -1;
     std::int32_t u_tex_loc_ = -1;
+    std::int32_t u_alpha_test_enable_loc_ = -1;
+    std::int32_t u_alpha_test_ref_loc_ = -1;
+    std::int32_t u_fog_enable_loc_ = -1;
+    std::int32_t u_fog_start_loc_ = -1;
+    std::int32_t u_fog_end_loc_ = -1;
+    std::int32_t u_fog_color_loc_ = -1;
+    std::int32_t u_lighting_enable_loc_ = -1;
+    std::int32_t u_flat_shading_loc_ = -1;
+    std::int32_t u_ambient_color_loc_ = -1;
+    std::int32_t u_light_pos_dir_loc_ = -1;
+    std::int32_t u_light_col_type_loc_ = -1;
 
     std::uint32_t vao_ = 0;
     std::uint32_t vbo_ = 0;
     std::uint32_t white_tex_ = 0;
 
-    // Application Surface FBO
-    std::uint32_t app_fbo_ = 0;
-    std::uint32_t app_color_tex_ = 0;
+    // Surfaces (ID 0 = application_surface, ID >= 1 = user surfaces)
+    GpuSurface app_surface_{};
+    // Retains the completed window image, including Post Draw and GUI, for idle refreshes.
+    GpuSurface display_surface_{};
     int app_w_ = 0;
     int app_h_ = 0;
+    int requested_app_w_ = 0;
+    int requested_app_h_ = 0;
     PresentRect last_present_rect_{};
+    bool app_surface_enabled_ = true;
+    bool app_surface_draw_enabled_ = true;
+    bool surface_depth_disable_ = false;
+    std::int32_t next_surface_id_ = 1;
+    std::unordered_map<std::int32_t, GpuSurface> user_surfaces_;
+    std::int32_t current_target_surface_ = -1;
+    std::vector<SurfaceStackEntry> surface_stack_;
 
+    // WAD TXTR sheets & DynamicImage GPU textures
     std::vector<GpuTexture> textures_;
     std::vector<bool> texture_decode_failed_;
     std::vector<std::int32_t> sheet_to_group_;
     std::vector<TextureGroupRuntime> texture_groups_;
     std::unordered_map<std::string, std::int32_t> group_name_to_idx_;
+    std::unordered_map<std::int32_t, GpuTexture> dynamic_gpu_textures_;
     std::int32_t texture_filter_ = 0;
+    bool tex_linear_ = false;
+    bool tex_repeat_ = false;
     bool texture_explicit_mode_ = false;
     std::size_t uploaded_texture_count_ = 0;
     std::size_t total_texture_uploads_ = 0;
     std::size_t resident_texture_bytes_ = 0;
     std::size_t peak_resident_texture_bytes_ = 0;
 
+    // Unified texture handles (1-based; 0 = white)
+    std::vector<TextureHandleEntry> texture_handles_;
+    std::unordered_map<std::int32_t, std::int32_t> tpag_to_tex_handle_;
+    std::unordered_map<std::int32_t, std::int32_t> surface_to_tex_handle_;
+
     GpuTexture builtin_font_tex_{};
+    std::array<GpuTexture, 14> particle_shape_tex_{};
     std::vector<std::unordered_map<std::uint16_t, std::size_t>> font_glyph_maps_;
 
     // Batch state
@@ -313,16 +655,51 @@ private:
     std::vector<BatchVertex> vertices_;
     std::uint32_t current_batch_tex_ = 0;
     std::uint32_t current_prim_mode_ = 0;
-    float current_mvp_[16]{};
     std::size_t frame_draw_calls_ = 0;
 
-    // GML draw state
+    // Immediate primitive builder
+    bool prim_building_ = false;
+    D3DPrimKind prim_kind_ = D3DPrimKind::TriangleList;
+    std::int32_t prim_tex_id_ = 0;
+    bool prim_is_3d_ = false;
+    std::vector<D3DVertex> prim_verts_;
+
+    // Matrices & view area
+    Mat4 world_mat_ = Mat4::identity();
+    Mat4 view_mat_ = Mat4::identity();
+    Mat4 proj_mat_ = Mat4::identity();
+    bool proj_is_ortho_ = true;
+    std::vector<Mat4> transform_stack_;
+    float cur_va_x_ = 0.0f, cur_va_y_ = 0.0f, cur_va_w_ = 640.0f, cur_va_h_ = 480.0f, cur_va_a_ = 0.0f;
+    bool in_gui_ = false;
+
+    // GML draw & D3D state
     std::uint32_t draw_color_ = 0xFFFFFFu;
     float draw_alpha_ = 1.0f;
     std::int32_t draw_font_ = -1;
     std::int32_t draw_halign_ = 0; // 0=left, 1=center, 2=right
     std::int32_t draw_valign_ = 0; // 0=top, 1=middle, 2=bottom
     BlendMode blend_mode_ = BlendMode::Normal;
+    bool alpha_test_enable_ = false;
+    int alpha_test_ref_ = 0;
+    int circle_precision_ = 24;
+
+    bool d3d_mode_ = false;
+    bool d3d_hidden_ = false;
+    bool d3d_perspective_ = false;
+    bool d3d_culling_ = false;
+    bool d3d_zwrite_ = true;
+    bool d3d_smooth_shading_ = true;
+    float d3d_depth_ = 0.0f;
+
+    bool fog_enable_ = false;
+    std::uint32_t fog_bgr_ = 0u;
+    float fog_start_ = 0.0f;
+    float fog_end_ = 0.0f;
+
+    bool lighting_enable_ = false;
+    std::uint32_t ambient_bgr_ = 0u;
+    std::array<LightState, 8> lights_{};
 };
 
 } // namespace gms

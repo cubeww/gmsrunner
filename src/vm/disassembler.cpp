@@ -133,7 +133,7 @@ std::string disassemble_instruction(
             line += log_format(" size=%u", static_cast<unsigned>(insn.aux));
             break;
         case VmOp::Dup:
-            line += log_format(".%s +%u", vm_type_suffix(insn.type1), static_cast<unsigned>(insn.extra));
+            line += log_format(".%s +%u", vm_type_suffix(insn.type1), static_cast<unsigned>(insn.aux));
             break;
         case VmOp::DupSwap:
             line += log_format(

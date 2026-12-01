@@ -10,6 +10,60 @@ namespace gms {
 
 namespace {
 
+// The v540 format writes variable IDs, not names. The native VARI linker
+// numbers user variables starting at 100000, skipping these built-ins.
+// This table is shared by the WAD 8–12 runners, including their physics API.
+constexpr std::string_view kLegacyBuiltinNames[] = {
+    "alarm", "argument", "argument0", "argument1",
+    "argument10", "argument11", "argument12", "argument13",
+    "argument14", "argument15", "argument2", "argument3",
+    "argument4", "argument5", "argument6", "argument7",
+    "argument8", "argument9", "argument_count", "argument_relative",
+    "async_load", "background_alpha", "background_blend", "background_color",
+    "background_foreground", "background_height", "background_hspeed", "background_htiled",
+    "background_index", "background_showcolor", "background_visible", "background_vspeed",
+    "background_vtiled", "background_width", "background_x", "background_xscale",
+    "background_y", "background_yscale", "bbox_bottom", "bbox_left",
+    "bbox_right", "bbox_top", "browser_height", "browser_width",
+    "caption_health", "caption_lives", "caption_score", "current_day",
+    "current_hour", "current_minute", "current_month", "current_second",
+    "current_time", "current_weekday", "current_year", "cursor_sprite",
+    "debug_mode", "delta_time", "depth", "direction",
+    "display_aa", "error_last", "error_occurred", "event_action",
+    "event_number", "event_object", "event_type", "fps",
+    "friction", "game_guid", "game_id", "gamemaker_pro",
+    "gamemaker_registered", "gravity", "gravity_direction", "health",
+    "hspeed", "id", "image_alpha", "image_angle",
+    "image_blend", "image_index", "image_number", "image_single",
+    "image_speed", "image_xscale", "image_yscale", "instance_count",
+    "instance_id", "keyboard_key", "keyboard_lastchar", "keyboard_lastkey",
+    "keyboard_string", "lives", "mask_index", "mouse_button",
+    "mouse_lastbutton", "mouse_x", "mouse_y", "object_index",
+    "os_browser", "os_device", "os_type", "os_version",
+    "path_endaction", "path_index", "path_orientation", "path_position",
+    "path_positionprevious", "path_scale", "path_speed", "persistent",
+    "phy_active", "phy_angular_velocity", "phy_bullet", "phy_col_normal_x",
+    "phy_col_normal_y", "phy_collision_points", "phy_collision_x", "phy_collision_y",
+    "phy_com_x", "phy_com_y", "phy_dynamic", "phy_fixed_rotation",
+    "phy_inertia", "phy_kinematic", "phy_linear_velocity_x", "phy_linear_velocity_y",
+    "phy_mass", "phy_position_x", "phy_position_y", "phy_rotation",
+    "phy_sleeping", "phy_speed_x", "phy_speed_y", "program_directory",
+    "room", "room_caption", "room_first", "room_height",
+    "room_last", "room_persistent", "room_speed", "room_width",
+    "score", "secure_mode", "show_health", "show_lives",
+    "show_score", "solid", "speed", "sprite_height",
+    "sprite_index", "sprite_width", "sprite_xoffset", "sprite_yoffset",
+    "temp_directory", "timeline_index", "timeline_loop", "timeline_position",
+    "timeline_running", "timeline_speed", "transition_kind", "transition_steps",
+    "view_angle", "view_current", "view_enabled", "view_hborder",
+    "view_hport", "view_hspeed", "view_hview", "view_object",
+    "view_surface_id", "view_vborder", "view_visible", "view_vspeed",
+    "view_wport", "view_wview", "view_xport", "view_xview",
+    "view_yport", "view_yview", "visible", "vspeed",
+    "webgl_enabled", "working_directory", "x", "xprevious",
+    "xstart", "y", "yprevious", "ystart",
+};
+
 inline std::uint64_t gc_now_us() noexcept {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<std::uint64_t>(
@@ -145,42 +199,42 @@ bool YYObjectBase::remove_var_id(std::uint32_t var_id) {
 
 bool YYObjectBase::has_own_var(std::string_view name) const {
     if (heap_ == nullptr) return false;
-    return has_own_var_id(heap_->find_var_name(name));
+    return has_own_var_id(heap_->field_name_id(name, false));
 }
 
 bool YYObjectBase::has_var(std::string_view name) const {
     if (heap_ == nullptr) return false;
-    return has_var_id(heap_->find_var_name(name));
+    return has_var_id(heap_->field_name_id(name, false));
 }
 
 const RValue* YYObjectBase::find_own_var(std::string_view name) const {
     if (heap_ == nullptr) return nullptr;
-    return find_own_var_id(heap_->find_var_name(name));
+    return find_own_var_id(heap_->field_name_id(name, false));
 }
 
 const RValue* YYObjectBase::find_var(std::string_view name) const {
     if (heap_ == nullptr) return nullptr;
-    return find_var_id(heap_->find_var_name(name));
+    return find_var_id(heap_->field_name_id(name, false));
 }
 
 RValue* YYObjectBase::find_own_var_mut(std::string_view name) {
     if (heap_ == nullptr) return nullptr;
-    return find_own_var_mut_id(heap_->find_var_name(name));
+    return find_own_var_mut_id(heap_->field_name_id(name, false));
 }
 
 RValue& YYObjectBase::get_or_create_var(std::string_view name) {
-    const std::uint32_t id = (heap_ != nullptr) ? heap_->intern_var_name(name) : 0u;
+    const std::uint32_t id = (heap_ != nullptr) ? heap_->field_name_id(name, true) : 0u;
     return get_or_create_var_id(id);
 }
 
 void YYObjectBase::set_var(std::string_view name, RValue value) {
-    const std::uint32_t id = (heap_ != nullptr) ? heap_->intern_var_name(name) : 0u;
+    const std::uint32_t id = (heap_ != nullptr) ? heap_->field_name_id(name, true) : 0u;
     set_var_id(id, std::move(value));
 }
 
 bool YYObjectBase::remove_var(std::string_view name) {
     if (heap_ == nullptr) return false;
-    return remove_var_id(heap_->find_var_name(name));
+    return remove_var_id(heap_->field_name_id(name, false));
 }
 
 std::vector<std::string> YYObjectBase::var_names() const {
@@ -412,6 +466,7 @@ RefArray* GcHeap::alloc_array(std::size_t initial_size, std::int64_t owner_id) {
 
 RefArray* GcHeap::clone_array(const RefArray& src, std::int64_t new_owner_id) {
     auto* dst = alloc_array(0u, new_owner_id);
+    dst->is_legacy_2d = src.is_legacy_2d;
     dst->elements = src.elements;
     return dst;
 }
@@ -771,6 +826,52 @@ std::uint32_t GcHeap::intern_var_name(std::string_view name) {
     var_names_.push_back(key);
     var_name_to_id_.emplace(std::move(key), id);
     return id;
+}
+
+void GcHeap::init_legacy_variable_ids(bool enabled, const std::vector<LinkedVarSymbol>& variables) {
+    legacy_ids_.reset();
+    if (!enabled) return;
+    auto& ids = legacy_ids_.emplace();
+    for (const auto name : kLegacyBuiltinNames) ids.native.emplace(intern_var_name(name), -1);
+    for (const auto& variable : variables) field_name_id(variable.name, true);
+}
+
+std::uint32_t GcHeap::field_name_id(std::string_view name, bool create) {
+    if (!legacy_ids_) return create ? intern_var_name(name) : find_var_name(name);
+
+    // Code_Variable_Find assigns an ID even for a reflective existence check.
+    const auto name_id = intern_var_name(name);
+    auto& ids = *legacy_ids_;
+    if (const auto it = ids.native.find(name_id); it != ids.native.end()) {
+        return it->second < 0 ? name_id : ids.fields.at(it->second);
+    }
+    if (ids.next == std::numeric_limits<std::int32_t>::max()) return YYObjectBase::kInvalidVarId;
+    const auto slot = ids.next++;
+    ids.native.emplace(name_id, slot);
+    const auto [it, inserted] = ids.fields.emplace(slot, name_id);
+    if (!inserted) var_names_[it->second] = var_names_[name_id];
+    return it->second;
+}
+
+std::int32_t GcHeap::legacy_variable_id(std::uint32_t field_id) const {
+    if (legacy_ids_) {
+        const auto it = legacy_ids_->native.find(field_id);
+        if (it != legacy_ids_->native.end()) return it->second;
+    }
+    return -1;
+}
+
+std::uint32_t GcHeap::legacy_field_id(std::int32_t variable_id) {
+    if (!legacy_ids_ || variable_id < 100000) return YYObjectBase::kInvalidVarId;
+    auto& ids = *legacy_ids_;
+    if (const auto it = ids.fields.find(variable_id); it != ids.fields.end()) return it->second;
+    // A fresh process can load values for names the game hasn't looked up
+    // yet. Keep their numeric IDs without advancing the name allocation order.
+    const auto field_id = static_cast<std::uint32_t>(var_names_.size());
+    var_names_.emplace_back();
+    ids.fields.emplace(variable_id, field_id);
+    ids.native.emplace(field_id, variable_id);
+    return field_id;
 }
 
 std::uint32_t GcHeap::find_var_name(std::string_view name) const noexcept {
