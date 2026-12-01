@@ -20,6 +20,11 @@ namespace gms {
 
 class Vm;
 
+struct ReleaseInstance {
+    void operator()(InstanceObject* instance) const noexcept { instance->release(); }
+};
+using InstanceHandle = std::unique_ptr<InstanceObject, ReleaseInstance>;
+
 // Native signature for builtins and @@...@@ compiler intrinsics.
 using BuiltinFn = RValue (*)(
     Vm& vm,
@@ -57,6 +62,7 @@ struct TryHandler {
 struct EnvFrame {
     YYObjectBase* saved_self = nullptr;
     YYObjectBase* saved_other = nullptr;
+    RValue target_value;
     std::vector<YYObjectBase*> targets;
     std::size_t cursor = 0;
 };
@@ -68,6 +74,7 @@ struct CallFrame {
     std::uint32_t end_ip = 0;
     YYObjectBase* self = nullptr;
     YYObjectBase* other = nullptr;
+    RValue receiver_value;
     std::size_t stack_base = 0;
     std::size_t env_base = 0;
     std::vector<RValue> args;
@@ -106,6 +113,7 @@ public:
 
     // Headless / Runtime lifecycle
     Status start_game();
+    Status end_game();
     Status load_room(std::int32_t room_index);
     Status step_frame();
 
@@ -135,7 +143,7 @@ public:
         bool run_create_events = true,
         std::int32_t creation_code_id = -1,
         std::int32_t pre_create_code_id = -1);
-    void destroy_instance(InstanceObject* inst, bool run_destroy_event = true);
+    Status destroy_instance(InstanceObject* inst, bool run_destroy_event = true);
     InstanceObject* find_instance_by_id(std::int32_t instance_id) const;
     InstanceObject* find_first_instance_of(std::int32_t object_index) const;
     std::vector<InstanceObject*> find_all_instances_of(std::int32_t object_index) const;
@@ -174,7 +182,7 @@ public:
     const LinkedProgram& program() const noexcept { return program_; }
     GcHeap& heap() noexcept { return heap_; }
     GlobalScope& global_scope() noexcept { return global_; }
-    const std::vector<std::unique_ptr<InstanceObject>>& instances() const noexcept { return instances_; }
+    const std::vector<InstanceHandle>& instances() const noexcept { return instances_; }
 
     // Global runtime properties
     double math_epsilon() const noexcept { return math_epsilon_; }
@@ -226,6 +234,7 @@ public:
         bool is_constructor = false);
 
 private:
+    Status leave_room(bool ending_game);
     Status run_loop(std::size_t target_frame_depth);
     void rebind_func_builtins();
 
@@ -279,8 +288,8 @@ private:
 
     const GameData* data_ = nullptr;
     LinkedProgram program_{};
-    GcHeap heap_{};
     GlobalScope global_{};
+    GcHeap heap_{};
 
     std::vector<RefString*> interned_strings_;
     std::vector<StaticObject*> static_scopes_;
@@ -306,9 +315,9 @@ private:
     RefArray* current_array_container_ = nullptr;
 
     // World state
-    std::vector<std::unique_ptr<InstanceObject>> instances_;
+    std::vector<InstanceHandle> instances_;
     std::unordered_map<std::int32_t, InstanceObject*> id_to_instance_;
-    std::int32_t next_instance_id_ = 100001;
+    std::int64_t next_instance_id_ = 100001;
 
     std::int32_t current_room_index_ = -1;
     std::int32_t pending_room_goto_ = -1;
@@ -318,6 +327,7 @@ private:
     bool room_persistent_ = false;
     bool first_room_loaded_ = false;
     bool game_ended_ = false;
+    bool game_end_dispatched_ = false;
     bool game_restart_requested_ = false;
 
     void* user_data_ = nullptr;

@@ -1,3 +1,4 @@
+#include "audio/audio_engine.h"
 #include "core/log.h"
 #include "platform/vfs.h"
 #include "runtime/game_runtime.h"
@@ -32,8 +33,8 @@ void print_usage() {
         "\n"
         "Usage:\n"
         "  gmsrunner-cli info\n"
-        "  gmsrunner-cli inspect <path-to-bundle-or-data-file> [--decode-textures]\n"
-        "  gmsrunner-cli inspect-manifest <path-to-manifest.json> [--decode-textures]\n"
+        "  gmsrunner-cli inspect <path-to-bundle-or-data-file> [--verify | --decode-textures]\n"
+        "  gmsrunner-cli inspect-manifest <path-to-manifest.json> [--verify | --decode-textures]\n"
         "  gmsrunner-cli link-manifest <path-to-manifest.json>\n"
         "  gmsrunner-cli disasm <path-to-bundle-or-data-file> [code-name-or-index]\n"
         "  gmsrunner-cli run <path-to-bundle-or-data-file> [--headless] [--frames N] [--replay <gameplay.json>] [--print-room]\n");
@@ -51,7 +52,7 @@ bool verify_textures(const gms::GameData& data, std::size_t& decoded_count, std:
     decoded_count = 0;
     for (std::size_t i = 0; i < data.textures.size(); ++i) {
         const auto& tex = data.textures[i];
-        if (tex.format == gms::TextureFormat::External || tex.blob.empty()) {
+        if (tex.format == gms::TextureFormat::External) {
             continue;
         }
         const auto img = gms::decode_texture_image(data.slice(tex.blob));
@@ -70,7 +71,28 @@ bool verify_textures(const gms::GameData& data, std::size_t& decoded_count, std:
     return true;
 }
 
-int cmd_inspect(std::string_view path, bool decode_textures) {
+enum class Verification { None, Textures, All };
+
+struct DecodeCounts {
+    std::size_t textures = 0;
+    std::size_t audio = 0;
+};
+
+gms::Result<DecodeCounts> verify_resources(const gms::GameData& data, Verification mode) {
+    DecodeCounts counts{};
+    std::string error;
+    if (mode != Verification::None && !verify_textures(data, counts.textures, error)) {
+        return gms::Error::make(gms::ErrorCode::InvalidFormat, std::move(error));
+    }
+    if (mode == Verification::All) {
+        const auto audio = gms::verify_embedded_audio(data);
+        if (!audio) return audio.error();
+        counts.audio = audio.value();
+    }
+    return counts;
+}
+
+int cmd_inspect(std::string_view path, Verification mode) {
     using namespace gms;
 
     VirtualFileSystem vfs;
@@ -79,7 +101,7 @@ int cmd_inspect(std::string_view path, bool decode_textures) {
         return 1;
     }
 
-    const auto loaded = load_game_data(vfs);
+    const auto loaded = load_game_data(vfs, {.require_valid_audio_group_files = mode == Verification::All});
     if (!loaded) {
         log_error("cli", loaded.error().message);
         return 1;
@@ -154,20 +176,22 @@ int cmd_inspect(std::string_view path, bool decode_textures) {
             data.tags.size());
     }
 
-    if (decode_textures) {
-        std::size_t decoded_count = 0;
-        std::string err;
-        if (!verify_textures(data, decoded_count, err)) {
-            log_error("cli", err);
+    if (mode != Verification::None) {
+        const auto verified = verify_resources(data, mode);
+        if (!verified) {
+            log_error("cli", verified.error().message);
             return 1;
         }
-        std::printf("Textures decoded cleanly: %zu / %zu\n", decoded_count, data.textures.size());
+        std::printf("Embedded textures decoded: %zu\n", verified.value().textures);
+        if (mode == Verification::All) {
+            std::printf("Embedded audio blobs decoded: %zu\n", verified.value().audio);
+        }
     }
 
     return 0;
 }
 
-int cmd_inspect_manifest(std::string_view manifest_path_sv, bool decode_textures) {
+int cmd_inspect_manifest(std::string_view manifest_path_sv, Verification mode) {
     using namespace gms;
 
     const std::filesystem::path manifest_path = path_from_utf8(manifest_path_sv);
@@ -193,6 +217,7 @@ int cmd_inspect_manifest(std::string_view manifest_path_sv, bool decode_textures
     std::size_t yyc_count = 0;
     std::size_t total_textures_decoded = 0;
     std::size_t total_audio_blobs = 0;
+    std::size_t total_audio_decoded = 0;
     std::size_t total_shaders = 0;
 
     std::size_t idx = 0;
@@ -208,6 +233,10 @@ int cmd_inspect_manifest(std::string_view manifest_path_sv, bool decode_textures
         yyjson_val* expected_chunks = yyjson_obj_get(item, "observed_chunks");
         const std::size_t expected_chunk_count = yyjson_is_arr(expected_chunks) ? yyjson_arr_size(expected_chunks) : 0u;
 
+        if (!title || !data_file || !yyjson_is_arr(expected_chunks)) {
+            log_error("manifest", log_format("Entry %zu requires title, data_file and observed_chunks", idx));
+            continue;
+        }
         const std::filesystem::path full_path = base_dir / path_from_utf8(data_file);
 
         VirtualFileSystem vfs;
@@ -217,7 +246,7 @@ int cmd_inspect_manifest(std::string_view manifest_path_sv, bool decode_textures
             continue;
         }
 
-        const auto loaded = load_game_data(vfs);
+        const auto loaded = load_game_data(vfs, {.require_valid_audio_group_files = mode == Verification::All});
         if (!loaded) {
             log_error("manifest", log_format("[FAIL] WAD %llu %s: load failed: %s",
                                              static_cast<unsigned long long>(expected_wad), title, loaded.error().message.c_str()));
@@ -244,14 +273,23 @@ int cmd_inspect_manifest(std::string_view manifest_path_sv, bool decode_textures
             ok = false;
             mismatch = log_format("CODE count mismatch (got %zu, expected %llu)",
                                   gd.code_entries.size(), static_cast<unsigned long long>(expected_code));
-        } else if (decode_textures) {
-            std::size_t decoded = 0;
-            std::string tex_err;
-            if (!verify_textures(gd, decoded, tex_err)) {
+        }
+        for (std::size_t i = 0; ok && i < expected_chunk_count; ++i) {
+            const char* expected = yyjson_get_str(yyjson_arr_get(expected_chunks, i));
+            if (!expected || gd.chunk_order[i].as_view() != expected) {
                 ok = false;
-                mismatch = tex_err;
+                mismatch = log_format("Chunk %zu mismatch (got %.4s, expected %s)",
+                                      i, gd.chunk_order[i].chars.data(), expected ? expected : "<invalid>");
+            }
+        }
+        if (ok) {
+            const auto verified = verify_resources(gd, mode);
+            if (!verified) {
+                ok = false;
+                mismatch = verified.error().message;
             } else {
-                total_textures_decoded += decoded;
+                total_textures_decoded += verified.value().textures;
+                total_audio_decoded += verified.value().audio;
             }
         }
 
@@ -281,8 +319,11 @@ int cmd_inspect_manifest(std::string_view manifest_path_sv, bool decode_textures
         yyc_count,
         total_shaders,
         total_audio_blobs);
-    if (decode_textures) {
+    if (mode != Verification::None) {
         std::printf(" | TexturesDecoded=%zu", total_textures_decoded);
+    }
+    if (mode == Verification::All) {
+        std::printf(" | AudioDecoded=%zu", total_audio_decoded);
     }
     std::printf("\n");
 
@@ -491,13 +532,12 @@ int cmd_run(
         return 1;
     }
 
-    for (std::int32_t vk : held_keys) {
-        runtime.input().on_key_down(vk, false);
-    }
-
     if (const Status s = runtime.start_game(); !s) {
         log_error("cli", s.error().message);
         return 1;
+    }
+    for (std::int32_t vk : held_keys) {
+        runtime.input().on_key_down(vk, false);
     }
 
     const std::uint64_t total_frames = (frames == 0u && replay.has_value()) ? (replay->max_frame + 1u) : frames;
@@ -563,33 +603,26 @@ int main(int argc, char** argv) {
     if (cmd == "info" || cmd == "--version") {
         return cmd_info();
     }
-    if (cmd == "inspect") {
+    if (cmd == "inspect" || cmd == "inspect-manifest") {
         if (argc < 3) {
-            gms::log_error("cli", "inspect requires a bundle or data file path");
+            gms::log_error("cli", gms::log_format("%s requires a path", argv[1]));
             return 1;
         }
-        bool decode_tex = false;
+        Verification mode = Verification::None;
         for (int i = 3; i < argc; ++i) {
-            if (std::string_view(argv[i]) == "--decode-textures") {
-                decode_tex = true;
-            } else if (std::string_view(argv[i]) == "--verbose") {
+            const std::string_view arg(argv[i]);
+            if (arg == "--verify") {
+                mode = Verification::All;
+            } else if (arg == "--decode-textures") {
+                if (mode == Verification::None) mode = Verification::Textures;
+            } else if (arg == "--verbose") {
                 gms::set_log_level(gms::LogLevel::Debug);
+            } else {
+                gms::log_error("cli", gms::log_format("Unknown %s option: %s", argv[1], argv[i]));
+                return 1;
             }
         }
-        return cmd_inspect(argv[2], decode_tex);
-    }
-    if (cmd == "inspect-manifest") {
-        if (argc < 3) {
-            gms::log_error("cli", "inspect-manifest requires a manifest.json path");
-            return 1;
-        }
-        bool decode_tex = false;
-        for (int i = 3; i < argc; ++i) {
-            if (std::string_view(argv[i]) == "--decode-textures") {
-                decode_tex = true;
-            }
-        }
-        return cmd_inspect_manifest(argv[2], decode_tex);
+        return cmd == "inspect" ? cmd_inspect(argv[2], mode) : cmd_inspect_manifest(argv[2], mode);
     }
     if (cmd == "link-manifest") {
         if (argc < 3) {

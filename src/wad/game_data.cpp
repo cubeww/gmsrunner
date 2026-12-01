@@ -41,8 +41,8 @@ AudioFormat detect_audio_format(std::span<const std::uint8_t> bytes) noexcept {
     if (bytes.empty()) {
         return AudioFormat::Empty;
     }
-    // Many WAD 8-13 games emit 4-byte zero placeholder blobs for external audio files.
-    if (bytes.size() <= 4u) {
+    // Legacy packages reserve zero-filled slots for sounds supplied as external files.
+    if (bytes.size() <= 4u || bytes.size() == 128u) {
         bool all_zero = true;
         for (std::uint8_t b : bytes) {
             if (b != 0u) {

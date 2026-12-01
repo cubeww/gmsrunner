@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <utility>
 
 namespace gms {
@@ -20,7 +21,9 @@ constexpr std::int32_t kEvStep = 3;
 constexpr std::int32_t kEvCollision = 4;
 constexpr std::int32_t kEvKeyboard = 5;
 constexpr std::int32_t kEvOther = 7;
+constexpr std::int32_t kEvDraw = 8;
 constexpr std::int32_t kEvKeyPress = 9;
+constexpr std::int32_t kEvCleanUp = 12;
 constexpr std::int32_t kEvPreCreate = 14;
 
 constexpr std::int32_t kEvStepNormal = 0;
@@ -28,7 +31,9 @@ constexpr std::int32_t kEvStepBegin = 1;
 constexpr std::int32_t kEvStepEnd = 2;
 
 constexpr std::int32_t kEvOtherGameStart = 2;
+constexpr std::int32_t kEvOtherGameEnd = 3;
 constexpr std::int32_t kEvOtherRoomStart = 4;
+constexpr std::int32_t kEvOtherRoomEnd = 5;
 constexpr std::int32_t kEvOtherNoMoreLives = 6;
 constexpr std::int32_t kEvOtherNoMoreHealth = 9;
 
@@ -81,8 +86,7 @@ Vm::~Vm() {
     env_stack_.clear();
     stack_.clear();
     current_exception_ = RValue::make_undefined();
-    instances_.clear();
-    id_to_instance_.clear();
+    clear_all_instances();
     global_.clear_references();
     for (RefString* s : interned_strings_) {
         if (s != nullptr) {
@@ -163,11 +167,13 @@ Status Vm::init(const GameData& data) {
     room_speed_ = (data.gen8.game_speed_fps > 0.0f) ? static_cast<double>(data.gen8.game_speed_fps) : 60.0;
     room_width_ = static_cast<double>(data.gen8.default_window_width);
     room_height_ = static_cast<double>(data.gen8.default_window_height);
-    next_instance_id_ = 100001;
+    next_instance_id_ = static_cast<std::int64_t>(std::max(100000, data.gen8.last_object_id)) + 1;
     current_room_index_ = -1;
     pending_room_goto_ = -1;
     first_room_loaded_ = false;
     game_ended_ = false;
+    game_end_dispatched_ = false;
+    game_restart_requested_ = false;
     score_ = 0.0;
     lives_ = -1.0;
     health_ = 100.0;
@@ -183,6 +189,17 @@ Status Vm::init(const GameData& data) {
 Status Vm::start_game() {
     if (data_ == nullptr) {
         return Error::make(ErrorCode::InvalidFormat, "VM not initialized");
+    }
+    if (current_room_index_ >= 0) {
+        if (const Status s = end_game(); !s) return s;
+        current_room_index_ = -1;
+        pending_room_goto_ = -1;
+        first_room_loaded_ = false;
+        game_ended_ = false;
+        game_end_dispatched_ = false;
+        game_restart_requested_ = false;
+        score_ = 0.0;
+        lives_ = -1.0;
     }
 
     // 1. Execute all GLOB global init scripts with self = global (GMS 2.3+).
@@ -203,10 +220,43 @@ Status Vm::start_game() {
         first_room = 0;
     }
 
+    if (game_ended_) return end_game();
     if (first_room >= 0) {
         return load_room(first_room);
     }
     return Status::ok_result();
+}
+
+Status Vm::leave_room(bool ending_game) {
+    if (current_room_index_ < 0) return Status::ok_result();
+
+    if (const Status s = perform_event_all(kEvOther, kEvOtherRoomEnd); !s) return s;
+    if (ending_game) {
+        if (const Status s = perform_event_all(kEvOther, kEvOtherGameEnd); !s) return s;
+    }
+
+    // Clean Up can create instances in the outgoing room. Those new instances
+    // leave with the room without receiving the in-progress cleanup pass.
+    const std::size_t departing_count = instances_.size();
+    for (std::size_t i = 0; i < departing_count; ++i) {
+        InstanceObject* inst = instances_[i].get();
+        if (inst && (ending_game || !inst->persistent)) {
+            if (const Status s = destroy_instance(inst, false); !s) return s;
+        }
+    }
+    for (std::size_t i = departing_count; i < instances_.size(); ++i) {
+        instances_[i]->active = false;
+        instances_[i]->destroyed = true;
+    }
+    flush_destroyed_instances();
+    return Status::ok_result();
+}
+
+Status Vm::end_game() {
+    game_ended_ = true;
+    if (game_end_dispatched_) return Status::ok_result();
+    game_end_dispatched_ = true;
+    return leave_room(true);
 }
 
 Status Vm::load_room(std::int32_t room_index) {
@@ -215,6 +265,7 @@ Status Vm::load_room(std::int32_t room_index) {
         return Error::make(ErrorCode::OutOfBounds, log_format("Invalid room index %d", room_index));
     }
 
+    if (const Status s = leave_room(false); !s) return s;
     const RoomAsset& room = data_->rooms[static_cast<std::size_t>(room_index)];
     current_room_index_ = room_index;
     pending_room_goto_ = -1;
@@ -227,15 +278,6 @@ Status Vm::load_room(std::int32_t room_index) {
         room_loaded_cb_(room_index);
     }
 
-    // Remove non-persistent instances from any previous room.
-    for (auto& ptr : instances_) {
-        if (ptr && !ptr->persistent) {
-            ptr->destroyed = true;
-            ptr->active = false;
-        }
-    }
-    flush_destroyed_instances();
-
     // Instantiate all room instances first (so cross-references by ID exist during Create).
     struct PendingCreate {
         InstanceObject* inst = nullptr;
@@ -246,6 +288,7 @@ Status Vm::load_room(std::int32_t room_index) {
     created.reserve(room.instances.size());
 
     for (const RoomInstance& ri : room.instances) {
+        if (ri.object_id < 0 || find_instance_by_id(ri.instance_id) != nullptr) continue;
         InstanceObject* inst = create_instance(
             static_cast<double>(ri.x),
             static_cast<double>(ri.y),
@@ -268,6 +311,20 @@ Status Vm::load_room(std::int32_t room_index) {
             }
             created.push_back(PendingCreate{inst, ri.creation_code_id, ri.pre_create_code_id});
         }
+    }
+
+    if (!first_room_loaded_ && !room.instance_creation_order.empty()) {
+        std::unordered_map<std::int32_t, std::size_t> rank;
+        for (std::int32_t id : room.instance_creation_order) {
+            rank.try_emplace(id, rank.size());
+        }
+        auto creation_rank = [&](const PendingCreate& pc) {
+            const auto it = rank.find(pc.inst->instance_id);
+            return it == rank.end() ? rank.size() : it->second;
+        };
+        std::stable_sort(created.begin(), created.end(), [&](const PendingCreate& a, const PendingCreate& b) {
+            return creation_rank(a) < creation_rank(b);
+        });
     }
 
     // Fire PreCreate -> Create -> Instance Creation Code for each newly created instance.
@@ -316,12 +373,12 @@ Status Vm::load_room(std::int32_t room_index) {
     }
 
     flush_destroyed_instances();
-    return Status::ok_result();
+    return game_ended_ ? end_game() : Status::ok_result();
 }
 
 Status Vm::step_frame() {
     if (game_ended_) {
-        return Status::ok_result();
+        return end_game();
     }
     ++frame_counter_;
 
@@ -420,7 +477,8 @@ Status Vm::step_frame() {
         collect_gc_cycles();
     }
 
-    if (pending_room_goto_ >= 0 && !game_ended_) {
+    if (game_ended_) return end_game();
+    if (pending_room_goto_ >= 0) {
         const std::int32_t target = pending_room_goto_;
         pending_room_goto_ = -1;
         return load_room(target);
@@ -457,14 +515,18 @@ InstanceObject* Vm::create_instance(
     bool run_create_events,
     std::int32_t creation_code_id,
     std::int32_t pre_create_code_id) {
-    auto inst = std::make_unique<InstanceObject>(&heap_);
+    if (object_index < 0 || data_ == nullptr ||
+        static_cast<std::size_t>(object_index) >= data_->objects.size()) {
+        return nullptr;
+    }
+    if (forced_id < 0 && next_instance_id_ > std::numeric_limits<std::int32_t>::max()) return nullptr;
+    InstanceHandle inst(heap_.alloc_instance());
+    inst->add_ref(); // The world holds one reference until the instance is removed.
     if (forced_id >= 0) {
         inst->instance_id = forced_id;
-        if (forced_id >= next_instance_id_) {
-            next_instance_id_ = forced_id + 1;
-        }
+        next_instance_id_ = std::max(next_instance_id_, static_cast<std::int64_t>(forced_id) + 1);
     } else {
-        inst->instance_id = next_instance_id_++;
+        inst->instance_id = static_cast<std::int32_t>(next_instance_id_++);
     }
 
     inst->object_index = object_index;
@@ -475,16 +537,13 @@ InstanceObject* Vm::create_instance(
     inst->xprevious = x;
     inst->yprevious = y;
 
-    if (data_ != nullptr && object_index >= 0 &&
-        static_cast<std::size_t>(object_index) < data_->objects.size()) {
-        const ObjectAsset& oa = data_->objects[static_cast<std::size_t>(object_index)];
-        inst->sprite_index = oa.sprite_index;
-        inst->mask_index = oa.mask_index;
-        inst->visible = oa.visible;
-        inst->solid = oa.solid;
-        inst->persistent = oa.persistent;
-        inst->depth = static_cast<double>(oa.depth);
-    }
+    const ObjectAsset& oa = data_->objects[static_cast<std::size_t>(object_index)];
+    inst->sprite_index = oa.sprite_index;
+    inst->mask_index = oa.mask_index;
+    inst->visible = oa.visible;
+    inst->solid = oa.solid;
+    inst->persistent = oa.persistent;
+    inst->depth = static_cast<double>(oa.depth);
 
     InstanceObject* raw = inst.get();
     id_to_instance_[raw->instance_id] = raw;
@@ -508,27 +567,40 @@ InstanceObject* Vm::create_instance(
     return raw;
 }
 
-void Vm::destroy_instance(InstanceObject* inst, bool run_destroy_event) {
-    if (inst == nullptr || inst->destroyed) {
-        return;
-    }
+Status Vm::destroy_instance(InstanceObject* inst, bool run_destroy_event) {
+    if (inst == nullptr || inst->destroyed || inst->destroying) return Status::ok_result();
+    inst->destroying = true;
+    Status result;
     if (run_destroy_event) {
-        (void)perform_event_on_instance(inst, inst, kEvDestroy, 0);
+        result = perform_event_on_instance(inst, inst, kEvDestroy, 0);
+    }
+    if (result) {
+        result = perform_event_on_instance(inst, inst, kEvCleanUp, 0);
     }
     inst->destroyed = true;
     inst->active = false;
-    id_to_instance_.erase(inst->instance_id);
+    return result;
 }
 
 void Vm::flush_destroyed_instances() {
-    std::erase_if(instances_, [](const std::unique_ptr<InstanceObject>& p) {
-        return p == nullptr || p->destroyed;
+    std::erase_if(instances_, [this](const InstanceHandle& inst) {
+        if (!inst) return true;
+        if (!inst->destroyed) return false;
+        const auto it = id_to_instance_.find(inst->instance_id);
+        if (it != id_to_instance_.end() && it->second == inst.get()) {
+            id_to_instance_.erase(it);
+        }
+        return true;
     });
 }
 
 void Vm::clear_all_instances() {
-    instances_.clear();
+    for (const auto& inst : instances_) {
+        inst->active = false;
+        inst->destroyed = true;
+    }
     id_to_instance_.clear();
+    instances_.clear();
 }
 
 bool Vm::has_event(std::int32_t object_index, std::int32_t event_type, std::int32_t subtype) const {
@@ -656,12 +728,17 @@ Status Vm::perform_event_all(std::int32_t event_type, std::int32_t subtype) {
     std::vector<InstanceObject*> snapshot;
     snapshot.reserve(instances_.size());
     for (const auto& inst : instances_) {
-        if (inst && inst->active && !inst->destroyed) {
+        if (inst && inst->active && !inst->destroyed && (event_type != kEvDraw || inst->visible)) {
             snapshot.push_back(inst.get());
         }
     }
+    if (event_type == kEvDraw) {
+        std::stable_sort(snapshot.begin(), snapshot.end(), [](const InstanceObject* a, const InstanceObject* b) {
+            return a->depth > b->depth;
+        });
+    }
     for (InstanceObject* inst : snapshot) {
-        if (inst->destroyed) continue;
+        if (inst->destroyed || (event_type == kEvDraw && !inst->visible)) continue;
         if (const Status s = perform_event_on_instance(inst, inst, event_type, subtype); !s) {
             return s;
         }
@@ -870,6 +947,7 @@ std::size_t Vm::collect_gc_cycles() {
     }
     roots.values.push_back(&current_exception_);
     for (const CallFrame& f : frames_) {
+        roots.values.push_back(&f.receiver_value);
         if (f.self != nullptr) roots.objects.push_back(f.self);
         if (f.other != nullptr) roots.objects.push_back(f.other);
         for (const RValue& a : f.args) {
@@ -880,6 +958,7 @@ std::size_t Vm::collect_gc_cycles() {
         }
     }
     for (const EnvFrame& e : env_stack_) {
+        roots.values.push_back(&e.target_value);
         if (e.saved_self != nullptr) roots.objects.push_back(e.saved_self);
         if (e.saved_other != nullptr) roots.objects.push_back(e.saved_other);
         for (YYObjectBase* t : e.targets) {
@@ -1468,7 +1547,7 @@ void Vm::write_to_target(
     CallFrame& frame) {
     auto write_slot = [&](RValue& slot) {
         if (!has_array_index) {
-            slot = std::move(value);
+            slot = value;
             return;
         }
         if (array_index < 0) {
@@ -1483,10 +1562,10 @@ void Vm::write_to_target(
                 arr->resize(row + 1u);
             }
             RefArray* inner = prepare_array_for_write(arr->elements[row]);
-            inner->set(col, std::move(value));
+            inner->set(col, value);
             return;
         }
-        arr->set(static_cast<std::size_t>(array_index), std::move(value));
+        arr->set(static_cast<std::size_t>(array_index), value);
     };
 
     if (inst_type == kScopeArg) {
@@ -1586,41 +1665,42 @@ RValue Vm::read_var_op(const VmInstruction& insn, CallFrame& frame) {
     bool has_array_idx = false;
     std::int32_t array_idx = 0;
     std::int32_t inst_type = static_cast<std::int32_t>(insn.inst_type);
+    RValue target;
     YYObjectBase* explicit_obj = nullptr;
 
     if (ref_type == kRefArray) {
         has_array_idx = true;
         array_idx = pop().as_int32();
-        const RValue target_id = pop();
-        if (target_id.kind == ValueKind::Object || target_id.kind == ValueKind::Method) {
-            explicit_obj = target_id.v.obj;
+        target = pop();
+        if (target.kind == ValueKind::Object || target.kind == ValueKind::Method) {
+            explicit_obj = target.v.obj;
         } else {
-            inst_type = target_id.as_int32();
+            inst_type = target.as_int32();
             if (inst_type == kScopeStackTop) {
-                const RValue obj_val = pop();
-                explicit_obj = resolve_object_target(obj_val, frame.self);
-                if (explicit_obj == nullptr && obj_val.is_string()) {
+                target = pop();
+                explicit_obj = resolve_object_target(target, frame.self);
+                if (explicit_obj == nullptr && target.is_string()) {
                     throw_runtime_error(log_format("Unable to use string \"%s\" as struct",
-                                                   std::string(obj_val.as_string_view()).c_str()));
+                                                   std::string(target.as_string_view()).c_str()));
                     return RValue::make_undefined();
                 }
             }
         }
     } else if (ref_type == kRefStackTop) {
-        const RValue target_id = pop();
-        if (target_id.kind == ValueKind::Object || target_id.kind == ValueKind::Method) {
-            explicit_obj = target_id.v.obj;
+        target = pop();
+        if (target.kind == ValueKind::Object || target.kind == ValueKind::Method) {
+            explicit_obj = target.v.obj;
         } else {
-            inst_type = target_id.as_int32();
+            inst_type = target.as_int32();
             if (inst_type == kScopeStackTop) {
-                const RValue obj_val = pop();
-                if (obj_val.is_string()) {
+                target = pop();
+                if (target.is_string()) {
                     throw_runtime_error(log_format("Unable to use string \"%s\" as struct",
-                                                   std::string(obj_val.as_string_view()).c_str()));
+                                                   std::string(target.as_string_view()).c_str()));
                     return RValue::make_undefined();
                 }
-                explicit_obj = resolve_object_target(obj_val, frame.self);
-                if (explicit_obj == nullptr && obj_val.is_undefined()) {
+                explicit_obj = resolve_object_target(target, frame.self);
+                if (explicit_obj == nullptr && target.is_undefined()) {
                     throw_runtime_error(log_format("Variable <undefined>.%.*s cannot be resolved",
                                                    static_cast<int>(var_name.size()), var_name.data()));
                     return RValue::make_undefined();
@@ -1630,13 +1710,13 @@ RValue Vm::read_var_op(const VmInstruction& insn, CallFrame& frame) {
     } else if (ref_type == kRefRoomInstance) {
         inst_type = static_cast<std::int32_t>(static_cast<std::uint16_t>(insn.inst_type)) + 100000;
     } else if (inst_type == kScopeStackTop) {
-        const RValue obj_val = pop();
-        if (obj_val.is_string()) {
+        target = pop();
+        if (target.is_string()) {
             throw_runtime_error(log_format("Unable to use string \"%s\" as struct",
-                                           std::string(obj_val.as_string_view()).c_str()));
+                                           std::string(target.as_string_view()).c_str()));
             return RValue::make_undefined();
         }
-        explicit_obj = resolve_object_target(obj_val, frame.self);
+        explicit_obj = resolve_object_target(target, frame.self);
     }
 
     return read_from_target(inst_type, explicit_obj, var_name, has_array_idx, array_idx, frame);
@@ -1652,37 +1732,38 @@ void Vm::write_var_op(const VmInstruction& insn, CallFrame& frame) {
     bool has_array_idx = false;
     std::int32_t array_idx = 0;
     std::int32_t inst_type = static_cast<std::int32_t>(insn.inst_type);
+    RValue target;
     YYObjectBase* explicit_obj = nullptr;
 
     if (ref_type == kRefArray) {
         has_array_idx = true;
         array_idx = pop().as_int32();
-        const RValue target_id = pop();
-        if (target_id.kind == ValueKind::Object || target_id.kind == ValueKind::Method) {
-            explicit_obj = target_id.v.obj;
+        target = pop();
+        if (target.kind == ValueKind::Object || target.kind == ValueKind::Method) {
+            explicit_obj = target.v.obj;
         } else {
-            inst_type = target_id.as_int32();
+            inst_type = target.as_int32();
             if (inst_type == kScopeStackTop) {
-                const RValue obj_val = pop();
-                explicit_obj = resolve_object_target(obj_val, frame.self);
+                target = pop();
+                explicit_obj = resolve_object_target(target, frame.self);
             }
         }
     } else if (ref_type == kRefStackTop) {
-        const RValue target_id = pop();
-        if (target_id.kind == ValueKind::Object || target_id.kind == ValueKind::Method) {
-            explicit_obj = target_id.v.obj;
+        target = pop();
+        if (target.kind == ValueKind::Object || target.kind == ValueKind::Method) {
+            explicit_obj = target.v.obj;
         } else {
-            inst_type = target_id.as_int32();
+            inst_type = target.as_int32();
             if (inst_type == kScopeStackTop) {
-                const RValue obj_val = pop();
-                explicit_obj = resolve_object_target(obj_val, frame.self);
+                target = pop();
+                explicit_obj = resolve_object_target(target, frame.self);
             }
         }
     } else if (ref_type == kRefRoomInstance) {
         inst_type = static_cast<std::int32_t>(static_cast<std::uint16_t>(insn.inst_type)) + 100000;
     } else if (inst_type == kScopeStackTop) {
-        const RValue obj_val = pop();
-        explicit_obj = resolve_object_target(obj_val, frame.self);
+        target = pop();
+        explicit_obj = resolve_object_target(target, frame.self);
     }
 
     RValue value = pop();
@@ -2189,7 +2270,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
             }
 
             case VmOp::PushEnv: {
-                const RValue target_val = pop();
+                RValue target_val = pop();
                 std::vector<YYObjectBase*> targets;
 
                 if (target_val.kind == ValueKind::Object || target_val.kind == ValueKind::Method) {
@@ -2241,6 +2322,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                     EnvFrame env{};
                     env.saved_self = frame.self;
                     env.saved_other = frame.other;
+                    env.target_value = std::move(target_val);
                     env.targets = std::move(targets);
                     env.cursor = 0u;
                     frame.other = frame.self;
@@ -2404,6 +2486,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                             next.ip = entry.entry_ip;
                             next.end_ip = entry.end_ip;
                             next.self = target_self;
+                            next.receiver_value = RValue::make_object(target_self);
                             next.other = frame.self;
                             next.stack_base = stack_.size();
                             next.env_base = env_stack_.size();

@@ -135,7 +135,58 @@ bool decode_audio_blob(AudioFormat fmt, std::span<const std::uint8_t> bytes, Dec
     return false;
 }
 
+struct AudioBank {
+    std::span<const AudioBlob> blobs;
+    std::span<const std::uint8_t> file;
+
+    std::span<const std::uint8_t> bytes(const AudioBlob& blob) const {
+        if (blob.data.offset > file.size() || blob.data.size > file.size() - blob.data.offset) {
+            return {};
+        }
+        return file.subspan(blob.data.offset, blob.data.size);
+    }
+};
+
+AudioBank audio_bank(const GameData& data, std::int32_t group_id) {
+    if (group_id == 0) {
+        return {data.audio_blobs, data.file_bytes};
+    }
+    if (group_id > 0 && static_cast<std::size_t>(group_id) < data.audio_groups.size()) {
+        const AudioGroup& group = data.audio_groups[static_cast<std::size_t>(group_id)];
+        return {group.external_blobs, group.external_file_bytes};
+    }
+    return {};
+}
+
 } // namespace
+
+Result<std::size_t> verify_embedded_audio(const GameData& data) {
+    for (const SoundAsset& sound : data.sounds) {
+        if (sound.audio_id >= 0 &&
+            static_cast<std::size_t>(sound.audio_id) >= audio_bank(data, sound.group_id).blobs.size()) {
+            return Error::make(ErrorCode::InvalidFormat, log_format(
+                "SOND '%s' references missing AUDO[%d] in group %d",
+                sound.name.c_str(), sound.audio_id, sound.group_id));
+        }
+    }
+
+    std::size_t count = 0;
+    const std::size_t groups = std::max<std::size_t>(1u, data.audio_groups.size());
+    for (std::size_t g = 0; g < groups; ++g) {
+        const AudioBank bank = audio_bank(data, static_cast<std::int32_t>(g));
+        for (std::size_t i = 0; i < bank.blobs.size(); ++i) {
+            const AudioBlob& blob = bank.blobs[i];
+            if (blob.format == AudioFormat::Empty) continue; // External sound placeholder.
+            DecodedSound sound;
+            if (!decode_audio_blob(blob.format, bank.bytes(blob), sound) || sound.pcm_stereo.empty()) {
+                return Error::make(ErrorCode::AudioError, log_format(
+                    "Group %zu AUDO[%zu] (%s) decode failed", g, i, audio_format_name(blob.format)));
+            }
+            ++count;
+        }
+    }
+    return count;
+}
 
 AudioEngine::~AudioEngine() {
     shutdown();
@@ -204,29 +255,9 @@ const DecodedSound* AudioEngine::ensure_decoded(std::int32_t sound_index) {
         return &slot;
     }
 
-    // Locate audio blob in main AUDO (group 0) or external AudioGroup
-    std::span<const std::uint8_t> blob_bytes;
-    AudioFormat fmt = AudioFormat::Unknown;
-
-    if (sa.group_id == 0) {
-        if (static_cast<std::size_t>(sa.audio_id) < data_->audio_blobs.size()) {
-            const AudioBlob& ab = data_->audio_blobs[static_cast<std::size_t>(sa.audio_id)];
-            blob_bytes = data_->slice(ab.data);
-            fmt = ab.format;
-        }
-    } else if (sa.group_id > 0 && static_cast<std::size_t>(sa.group_id) < data_->audio_groups.size()) {
-        const AudioGroup& grp = data_->audio_groups[static_cast<std::size_t>(sa.group_id)];
-        if (static_cast<std::size_t>(sa.audio_id) < grp.external_blobs.size()) {
-            const AudioBlob& ab = grp.external_blobs[static_cast<std::size_t>(sa.audio_id)];
-            if (ab.data.offset + ab.data.size <= grp.external_file_bytes.size()) {
-                blob_bytes = std::span<const std::uint8_t>(
-                    grp.external_file_bytes.data() + ab.data.offset, ab.data.size);
-                fmt = ab.format;
-            }
-        }
-    }
-
-    if (!decode_audio_blob(fmt, blob_bytes, slot)) {
+    const AudioBank bank = audio_bank(*data_, sa.group_id);
+    const auto id = static_cast<std::size_t>(sa.audio_id);
+    if (id >= bank.blobs.size() || !decode_audio_blob(bank.blobs[id].format, bank.bytes(bank.blobs[id]), slot)) {
         slot.duration_seconds = std::max(0.0, static_cast<double>(sa.audio_length));
         slot.loaded = true;
     }

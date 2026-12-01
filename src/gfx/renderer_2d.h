@@ -224,7 +224,8 @@ private:
     static std::uint32_t pack_bgr_alpha(std::uint32_t bgr, float alpha) noexcept;
     static std::vector<std::string> split_text_lines(
         const GameData& data,
-        std::int32_t font_idx,
+        const FontAsset& font,
+        bool builtin,
         std::string_view text,
         float max_w);
 
@@ -248,6 +249,7 @@ private:
     PresentRect last_present_rect_{};
 
     std::vector<GpuTexture> textures_;
+    GpuTexture builtin_font_tex_{};
     std::vector<std::unordered_map<std::uint16_t, std::size_t>> font_glyph_maps_;
 
     // Batch state

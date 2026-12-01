@@ -76,6 +76,7 @@ public:
 
     void set_window_bridge(HostWindowBridge bridge) { window_bridge_ = std::move(bridge); }
     Status start_game();
+    Status end_game() { return vm_.end_game(); }
     Status step_frame(double dt_seconds = 1.0 / 60.0);
     void render_frame(int window_width, int window_height);
 

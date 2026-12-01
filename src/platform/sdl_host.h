@@ -69,7 +69,8 @@ public:
 
     // Runs the steppable main loop (blocking loop on desktop; emscripten_set_main_loop_arg on WASM).
     // If max_frames > 0, stops automatically after max_frames ticks.
-    void run_loop(TickCallback on_tick, std::uint64_t max_frames = 0);
+    // Desktop fast-forward skips pacing and intermediate swaps during automated capture.
+    void run_loop(TickCallback on_tick, std::uint64_t max_frames = 0, bool fast_forward = false);
 
     void swap_buffers();
     void set_window_title(const std::string& title);
@@ -86,7 +87,7 @@ public:
 private:
     bool pump_events();
     void update_drawable_size();
-    bool step_once();
+    bool step_once(bool fast_forward = false);
 
     SDL_Window* window_ = nullptr;
     SDL_GLContextState* gl_context_ = nullptr;

@@ -114,6 +114,7 @@ struct SoundAsset {
     std::uint32_t effects = 0;
     float volume = 1.0f;
     float pitch = 1.0f;
+    bool preload = false;
     std::int32_t group_id = 0;
     std::int32_t audio_id = -1;
     float audio_length = 0.0f;
@@ -465,6 +466,7 @@ struct RoomAsset {
     std::vector<RoomBackground> backgrounds;
     std::vector<RoomView> views;
     std::vector<RoomInstance> instances;
+    std::vector<std::int32_t> instance_creation_order;
     std::vector<RoomTile> tiles;
     std::vector<RoomLayer> layers;
     std::vector<std::int32_t> sequence_ids;

@@ -17,6 +17,9 @@ struct DecodedSound {
     bool loaded = false;
 };
 
+// Decode every embedded audio resource and check the SOND references without opening a device.
+[[nodiscard]] Result<std::size_t> verify_embedded_audio(const GameData& data);
+
 struct ActiveVoice {
     std::int32_t instance_handle = 0;
     std::int32_t sound_index = -1;

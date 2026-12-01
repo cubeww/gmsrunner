@@ -1,3 +1,4 @@
+#include "apps/graphical_loop.h"
 #include "core/log.h"
 #include "gfx/gl_state.h"
 #include "gfx/renderer_2d.h"
@@ -6,7 +7,8 @@
 #include "runtime/game_runtime.h"
 #include "wad/wad_loader.h"
 
-#include <algorithm>
+#include <SDL3/SDL_events.h>
+
 #include <cmath>
 #include <filesystem>
 #include <memory>
@@ -27,6 +29,23 @@ struct WasmRuntimeState {
 };
 
 std::unique_ptr<WasmRuntimeState> g_state;
+
+// SDL delivers the browser's unload notification synchronously. There may
+// never be another tick in which to poll it.
+void finish_game(WasmRuntimeState& state) {
+    if (!state.game_loaded) return;
+    state.game_loaded = false;
+    if (const gms::Status s = state.runtime.end_game(); !s) {
+        gms::log_error("wasm", s.error().message);
+    }
+}
+
+bool SDLCALL watch_game_exit(void* userdata, SDL_Event* event) {
+    if (event->type == SDL_EVENT_TERMINATING || event->type == SDL_EVENT_QUIT) {
+        finish_game(*static_cast<WasmRuntimeState*>(userdata));
+    }
+    return true;
+}
 
 void forward_host_event(const gms::HostEvent& ev, gms::InputState& input) {
     switch (ev.type) {
@@ -142,7 +161,9 @@ int main(int argc, char** argv) {
     log_info("gfx", log_format("GLSL:        %s", info.glsl_version.c_str()));
 
     const char* path_arg = (argc >= 2) ? argv[1] : nullptr;
-    try_load_preloaded_game(*g_state, path_arg);
+    if (try_load_preloaded_game(*g_state, path_arg)) {
+        SDL_AddEventWatch(watch_game_exit, g_state.get());
+    }
 
     g_state->host.run_loop([](const FrameInfo& frame) -> bool {
         auto& st = *g_state;
@@ -154,29 +175,16 @@ int main(int argc, char** argv) {
             return true;
         }
 
-        st.runtime.update_room_mouse_coords(frame.drawable_width, frame.drawable_height);
-
-        const double step_dt = 1.0 / std::max(1.0, st.runtime.target_fps());
-        if (frame.frame_index == 0u) {
-            if (const Status s = st.runtime.step_frame(step_dt); !s) {
-                log_error("wasm", s.error().message);
-                return false;
-            }
-        } else {
-            st.step_accumulator += std::min(frame.dt_seconds, 0.1);
-            int steps = 0;
-            while (st.step_accumulator >= step_dt && steps < 4 && !st.runtime.is_game_ended()) {
-                if (const Status s = st.runtime.step_frame(step_dt); !s) {
-                    log_error("wasm", s.error().message);
-                    return false;
-                }
-                st.step_accumulator -= step_dt;
-                ++steps;
-            }
+        if (const Status s = run_graphical_tick(st.runtime, st.renderer, frame, st.step_accumulator, false); !s) {
+            log_error("wasm", s.error().message);
+            st.game_loaded = false;
+            return false;
         }
-
-        st.runtime.render_frame(frame.drawable_width, frame.drawable_height);
-        return !st.runtime.is_game_ended();
+        if (st.runtime.is_game_ended()) {
+            finish_game(st);
+            return false;
+        }
+        return true;
     });
 
     return 0;

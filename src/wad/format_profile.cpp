@@ -93,7 +93,7 @@ Result<FormatProfile> detect_format_profile(const IffContainer& iff) {
     }
 
     // Probe GEN8 offset 44 for (major, minor, release, build).
-    // Early WAD 8 omits the 16-byte version tuple (offset 44 is window width/height).
+    // Early WAD 8 omits the game name and version tuple (offset 44 is window height).
     if (gen8->size >= 60u) {
         (void)reader.seek(44u);
         const auto maj = reader.read_u32();
@@ -120,6 +120,8 @@ Result<FormatProfile> detect_format_profile(const IffContainer& iff) {
     }
 
     profile.is_gms2 = (profile.major_version >= 2u) || profile.has_embi || profile.has_tgin;
+    profile.has_2024_6_layout = profile.has_uilr || profile.major_version > 2024u ||
+        (profile.major_version == 2024u && profile.minor_version >= 6u);
 
     if (profile.early_wad8_gen8) {
         profile.asset_era = AssetEra::GMS1_Early;

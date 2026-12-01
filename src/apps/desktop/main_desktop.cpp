@@ -1,3 +1,4 @@
+#include "apps/graphical_loop.h"
 #include "core/log.h"
 #include "gfx/gl_state.h"
 #include "gfx/renderer_2d.h"
@@ -310,138 +311,56 @@ int main(int argc, char** argv) {
     }
 
     const bool deterministic_step_mode = replay.has_value() || effective_max_frames > 0u;
-    std::uint64_t target_screenshot_frame = 0u;
-    if (args.screenshot_frame.has_value()) {
-        target_screenshot_frame = args.screenshot_frame.value();
-    } else if (effective_max_frames > 0u) {
-        target_screenshot_frame = effective_max_frames - 1u;
+    std::optional<std::uint64_t> target_screenshot_frame = args.screenshot_frame;
+    if (!target_screenshot_frame && effective_max_frames > 0) {
+        target_screenshot_frame = effective_max_frames - 1;
     }
 
     bool screenshot_saved = false;
     bool runtime_failed = false;
     double step_accumulator = 0.0;
-    std::uint64_t total_steps = 0u;
-
-    // Fast-forward replay when running automated capture (--replay + --no-vsync + --screenshot)
-    // to avoid DWM 60Hz SwapBuffers throttling over multi-thousand-frame replays.
-    if (replay.has_value() && args.no_vsync && !args.screenshot_path.empty() &&
-        target_screenshot_frame > 0u) {
-        const double fixed_dt = 1.0 / std::max(1.0, runtime.target_fps());
-        for (std::uint64_t f = 0; f < target_screenshot_frame && !runtime.is_game_ended(); ++f) {
-            if (const auto it = replay->frames.find(f); it != replay->frames.end()) {
-                runtime.input().apply_replay_frame(it->second);
-            }
-            if (const Status s = runtime.step_frame(fixed_dt); !s) {
-                log_error("runtime", s.error().message);
-                runtime_failed = true;
-                break;
-            }
-            ++total_steps;
-        }
-        if (!runtime_failed && !runtime.is_game_ended()) {
-            if (const auto it = replay->frames.find(target_screenshot_frame); it != replay->frames.end()) {
-                runtime.input().apply_replay_frame(it->second);
-            }
-            if (const Status s = runtime.step_frame(fixed_dt); !s) {
-                log_error("runtime", s.error().message);
-                runtime_failed = true;
-            } else {
-                ++total_steps;
-            }
-        }
-        if (!runtime_failed) {
-            runtime.render_frame(host.drawable_width(), host.drawable_height());
-            host.swap_buffers();
-            if (const Status s = renderer.save_app_surface_png(path_from_utf8(args.screenshot_path)); !s) {
-                log_error("gfx", s.error().message);
-            } else {
-                log_info(
-                    "gfx",
-                    log_format(
-                        "Saved screenshot at frame %llu to %s (%dx%d)",
-                        static_cast<unsigned long long>(target_screenshot_frame),
-                        args.screenshot_path.c_str(),
-                        renderer.app_surface_width(),
-                        renderer.app_surface_height()));
-            }
+    std::uint64_t total_steps = 0;
+    const auto save_screenshot = [&]() -> Status {
+        const Status status = renderer.save_app_surface_png(path_from_utf8(args.screenshot_path));
+        if (status) {
             screenshot_saved = true;
+            log_info("gfx", log_format("Saved screenshot to %s", args.screenshot_path.c_str()));
         }
-        effective_max_frames = 0u;
-    } else {
+        return status;
+    };
+    const std::function<Status()> after_step = [&]() -> Status {
+        const std::uint64_t completed_frame = total_steps++;
+        if (!args.screenshot_path.empty() && target_screenshot_frame == completed_frame &&
+            renderer.app_surface_width() > 0) {
+            return save_screenshot();
+        }
+        return Status::ok_result();
+    };
+
+    // Automated captures can omit intermediate window swaps, but still run
+    // the same input, Step and Draw code on every frame of the replay.
+    const bool fast_forward = replay.has_value() && args.no_vsync && !args.screenshot_path.empty();
     host.run_loop(
         [&](const FrameInfo& frame) -> bool {
-            runtime.update_room_mouse_coords(frame.drawable_width, frame.drawable_height);
-
-            if (deterministic_step_mode) {
-                if (replay.has_value()) {
-                    const auto it = replay->frames.find(frame.frame_index);
-                    if (it != replay->frames.end()) {
-                        runtime.input().apply_replay_frame(it->second);
-                    }
-                }
-                const double fixed_dt = 1.0 / std::max(1.0, runtime.target_fps());
-                if (const Status s = runtime.step_frame(fixed_dt); !s) {
-                    log_error("runtime", s.error().message);
-                    runtime_failed = true;
-                    return false;
-                }
-                ++total_steps;
-            } else {
-                const double step_dt = 1.0 / std::max(1.0, runtime.target_fps());
-                if (frame.frame_index == 0u) {
-                    if (const Status s = runtime.step_frame(step_dt); !s) {
-                        log_error("runtime", s.error().message);
-                        runtime_failed = true;
-                        return false;
-                    }
-                    ++total_steps;
-                } else {
-                    const double clamped_dt = std::min(frame.dt_seconds, 0.1);
-                    step_accumulator += clamped_dt;
-                    int steps_this_tick = 0;
-                    while (step_accumulator >= step_dt && steps_this_tick < 4 && !runtime.is_game_ended()) {
-                        if (const Status s = runtime.step_frame(step_dt); !s) {
-                            log_error("runtime", s.error().message);
-                            runtime_failed = true;
-                            return false;
-                        }
-                        step_accumulator -= step_dt;
-                        ++steps_this_tick;
-                        ++total_steps;
-                    }
-                }
+            if (replay) {
+                const auto it = replay->frames.find(total_steps);
+                if (it != replay->frames.end()) runtime.input().apply_replay_frame(it->second);
             }
-
-            runtime.render_frame(frame.drawable_width, frame.drawable_height);
-
-            if (!args.screenshot_path.empty() && !screenshot_saved &&
-                frame.frame_index == target_screenshot_frame) {
-                if (const Status s = renderer.save_app_surface_png(path_from_utf8(args.screenshot_path)); !s) {
-                    log_error("gfx", s.error().message);
-                } else {
-                    log_info(
-                        "gfx",
-                        log_format(
-                            "Saved screenshot at frame %llu to %s (%dx%d)",
-                            static_cast<unsigned long long>(frame.frame_index),
-                            args.screenshot_path.c_str(),
-                            renderer.app_surface_width(),
-                            renderer.app_surface_height()));
-                }
-                screenshot_saved = true;
+            const Status s = run_graphical_tick(
+                runtime, renderer, frame, step_accumulator, deterministic_step_mode, after_step);
+            if (!s) {
+                log_error("app", s.error().message);
+                runtime_failed = true;
+                return false;
             }
-
             return !runtime.is_game_ended();
         },
-        effective_max_frames);
-    }
+        effective_max_frames, fast_forward);
 
-    // If game ended before target_screenshot_frame and screenshot was requested, capture final frame.
-    if (!args.screenshot_path.empty() && !screenshot_saved && renderer.app_surface_width() > 0) {
-        if (const Status s = renderer.save_app_surface_png(path_from_utf8(args.screenshot_path)); !s) {
+    if (!runtime_failed && !args.screenshot_path.empty() && !screenshot_saved) {
+        if (const Status s = save_screenshot(); !s) {
             log_error("gfx", s.error().message);
-        } else {
-            log_info("gfx", log_format("Saved final screenshot to %s", args.screenshot_path.c_str()));
+            runtime_failed = true;
         }
     }
 
@@ -461,6 +380,12 @@ int main(int argc, char** argv) {
                 runtime.is_game_ended() ? "true" : "false"));
     }
 
+    if (!runtime_failed) {
+        if (const Status s = runtime.end_game(); !s) {
+            log_error("runtime", s.error().message);
+            runtime_failed = true;
+        }
+    }
     runtime.shutdown();
     renderer.shutdown();
     host.shutdown();

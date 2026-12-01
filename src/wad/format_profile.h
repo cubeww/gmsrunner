@@ -82,6 +82,7 @@ struct FormatProfile {
     bool has_psem = false;
     bool has_psys = false;
     bool has_uilr = false;
+    bool has_2024_6_layout = false; // SOND duration and bbox-sized SPRT masks
 
     CompatFlags compat{};
 

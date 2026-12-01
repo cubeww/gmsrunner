@@ -3,6 +3,9 @@
 #include "core/binary_reader.h"
 #include "core/log.h"
 
+#include <algorithm>
+#include <limits>
+
 namespace gms {
 
 namespace {
@@ -63,10 +66,12 @@ Status read_bitmap_sprite_frames_and_masks(
     BinaryReader& reader,
     const GameData& data,
     SpriteAsset& spr,
-    std::size_t entry_end,
-    bool has_mask_dims) {
+    std::size_t entry_end) {
     const auto frame_count = reader.read_u32();
     if (!frame_count) return frame_count.error();
+    if (reader.tell() > entry_end || frame_count.value() > (entry_end - reader.tell()) / 4u) {
+        return Error::make(ErrorCode::InvalidFormat, "Truncated SPRT frame list");
+    }
 
     spr.frame_tpag_indices.reserve(frame_count.value());
     for (std::uint32_t i = 0; i < frame_count.value(); ++i) {
@@ -75,27 +80,55 @@ Status read_bitmap_sprite_frames_and_masks(
         spr.frame_tpag_indices.push_back(data.resolve_tpag(tpag_p.value()));
     }
 
-    if (reader.tell() + 4u <= entry_end) {
-        const auto mask_count = reader.read_u32();
-        if (!mask_count) return mask_count.error();
-        spr.mask_count = mask_count.value();
-        if (has_mask_dims && spr.mask_count > 0u && reader.tell() + 8u <= entry_end) {
-            // GM 2024.6+ may store explicit mask width/height if different; check bounds carefully.
-            spr.mask_width = spr.width;
-            spr.mask_height = spr.height;
-        } else {
-            spr.mask_width = spr.width;
-            spr.mask_height = spr.height;
-        }
-        const std::size_t row_bytes = (static_cast<std::size_t>(spr.mask_width) + 7u) / 8u;
-        const std::size_t total_mask_bytes =
-            static_cast<std::size_t>(spr.mask_count) * row_bytes * static_cast<std::size_t>(spr.mask_height);
-        if (total_mask_bytes > 0u && reader.tell() + total_mask_bytes <= entry_end) {
-            spr.mask_bytes = ByteSpanRef{reader.tell(), total_mask_bytes};
-            (void)reader.skip(total_mask_bytes);
-        }
+    if (entry_end - reader.tell() < 4u) {
+        return Error::make(ErrorCode::InvalidFormat, "Missing SPRT mask count");
     }
+    const auto mask_count = reader.read_u32();
+    if (!mask_count) return mask_count.error();
+    spr.mask_count = mask_count.value();
+    if (spr.mask_count != 0u) {
+        // Keep the available span (including alignment) until the package layout is known.
+        spr.mask_bytes = ByteSpanRef{reader.tell(), entry_end - reader.tell()};
+    }
+    return Status::ok_result();
+}
 
+std::uint64_t mask_frame_size(std::uint32_t width, std::uint32_t height) {
+    return ((static_cast<std::uint64_t>(width) + 7u) / 8u) * height;
+}
+
+Status finalize_sprite_masks(GameData& data) {
+    // With no distinguishing SOND records, the SPRT payload itself can reveal the layout.
+    bool cropped = data.profile.has_2024_6_layout;
+    if (!cropped && data.profile.asset_era >= AssetEra::GM2023_Plus) {
+        cropped = std::any_of(data.sprites.begin(), data.sprites.end(), [](const SpriteAsset& spr) {
+            return spr.mask_count != 0u &&
+                mask_frame_size(spr.width, spr.height) > spr.mask_bytes.size / spr.mask_count;
+        });
+    }
+    data.profile.has_2024_6_layout = cropped;
+
+    for (auto& spr : data.sprites) {
+        if (spr.sprite_type != 0u) continue;
+        spr.mask_width = spr.width;
+        spr.mask_height = spr.height;
+        if (cropped) {
+            const std::int64_t width = static_cast<std::int64_t>(spr.bbox_right) - spr.bbox_left + 1;
+            const std::int64_t height = static_cast<std::int64_t>(spr.bbox_bottom) - spr.bbox_top + 1;
+            if (width > std::numeric_limits<std::uint32_t>::max() ||
+                height > std::numeric_limits<std::uint32_t>::max()) {
+                return Error::make(ErrorCode::InvalidFormat, "Invalid SPRT mask bounds");
+            }
+            spr.mask_width = static_cast<std::uint32_t>(std::max<std::int64_t>(0, width));
+            spr.mask_height = static_cast<std::uint32_t>(std::max<std::int64_t>(0, height));
+        }
+        if (spr.mask_count == 0u) continue;
+        const auto frame_size = mask_frame_size(spr.mask_width, spr.mask_height);
+        if (frame_size > spr.mask_bytes.size / spr.mask_count) {
+            return Error::make(ErrorCode::InvalidFormat, "Truncated SPRT mask data");
+        }
+        spr.mask_bytes.size = static_cast<std::size_t>(frame_size) * spr.mask_count;
+    }
     return Status::ok_result();
 }
 
@@ -226,7 +259,7 @@ Status parse_chunk_sprt(const IffContainer& iff, GameData& out) {
                 const std::size_t bitmap_end =
                     (seq_ptr != 0u && seq_ptr < entry_end) ? seq_ptr :
                     ((nine_ptr != 0u && nine_ptr < entry_end) ? nine_ptr : entry_end);
-                if (const Status s = read_bitmap_sprite_frames_and_masks(reader, out, spr, bitmap_end, false); !s) {
+                if (const Status s = read_bitmap_sprite_frames_and_masks(reader, out, spr, bitmap_end); !s) {
                     return s;
                 }
             }
@@ -255,7 +288,7 @@ Status parse_chunk_sprt(const IffContainer& iff, GameData& out) {
         } else {
             // Standard GMS1 bitmap sprite (rewind over frame_count).
             if (const Status s = reader.seek(after_header); !s) return s;
-            if (const Status s = read_bitmap_sprite_frames_and_masks(reader, out, spr, entry_end, false); !s) {
+            if (const Status s = read_bitmap_sprite_frames_and_masks(reader, out, spr, entry_end); !s) {
                 return s;
             }
         }
@@ -263,7 +296,7 @@ Status parse_chunk_sprt(const IffContainer& iff, GameData& out) {
         out.sprites.push_back(std::move(spr));
     }
 
-    return Status::ok_result();
+    return finalize_sprite_masks(out);
 }
 
 Status parse_chunk_bgnd(const IffContainer& iff, GameData& out) {
@@ -764,11 +797,14 @@ Status parse_chunk_room(const IffContainer& iff, GameData& out) {
         // - hdr_span == 100 (GM 2024.13+, v4): 56B fixed + creation_order_ptr + 32B physics + layers_ptr + seq_ptr
         const std::size_t hdr_span = (bg_ptr.value() > ptr) ? (bg_ptr.value() - ptr) : 88u;
         const std::uint32_t room_version = (room.flags >> 16u) & 0xFFFFu;
+        std::uint32_t creation_order_ptr = 0u;
         std::uint32_t layers_ptr = 0u;
         std::uint32_t seq_ptr = 0u;
         const bool has_creation_order = (hdr_span >= 100u) || (room_version >= 4u);
         if (has_creation_order) {
-            (void)reader.read_u32(); // creation_order_ptr
+            const auto order = reader.read_u32();
+            if (!order) return order.error();
+            creation_order_ptr = order.value();
         }
 
         const auto phy_world = reader.read_u32();
@@ -796,6 +832,23 @@ Status parse_chunk_room(const IffContainer& iff, GameData& out) {
         }
         if (hdr_span >= 96u && reader.tell() + 4u <= bg_ptr.value()) {
             if (const auto sp = reader.read_u32(); sp) seq_ptr = sp.value();
+        }
+
+        if (creation_order_ptr != 0u) {
+            if (creation_order_ptr < ptr || creation_order_ptr >= room_end) {
+                return Error::make(ErrorCode::InvalidFormat, "ROOM creation order points outside room");
+            }
+            if (const Status s = reader.seek(creation_order_ptr); !s) return s;
+            const auto count = reader.read_u32();
+            if (!count || reader.tell() > room_end || count.value() > (room_end - reader.tell()) / 4u) {
+                return Error::make(ErrorCode::InvalidFormat, "Truncated ROOM creation order");
+            }
+            room.instance_creation_order.resize(count.value());
+            for (auto& instance_id : room.instance_creation_order) {
+                const auto id = reader.read_i32();
+                if (!id) return id.error();
+                instance_id = id.value();
+            }
         }
 
         // Backgrounds list

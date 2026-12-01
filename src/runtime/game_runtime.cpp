@@ -736,7 +736,7 @@ void GameRuntime::update_backgrounds() {
 
 Status GameRuntime::step_frame(double dt_seconds) {
     if (vm_.is_game_ended()) {
-        return Status::ok_result();
+        return end_game();
     }
 
     input_.begin_frame();
@@ -853,7 +853,12 @@ Status GameRuntime::step_frame(double dt_seconds) {
             const std::size_t num_frames = spr.frame_tpag_indices.size();
             if (num_frames == 0u) continue;
             const double prev = inst->image_index;
-            inst->image_index += inst->image_speed;
+            double step = inst->image_speed;
+            if (data_->profile.is_gms2 && spr.is_special) {
+                step *= spr.playback_speed;
+                if (spr.playback_speed_type == 0u) step /= target_fps();
+            }
+            inst->image_index += step;
             const double nf = static_cast<double>(num_frames);
             if (inst->image_index >= nf || (prev >= 0.0 && inst->image_index < 0.0)) {
                 inst->image_index = std::fmod(inst->image_index, nf);
@@ -873,9 +878,9 @@ Status GameRuntime::step_frame(double dt_seconds) {
         (void)vm_.collect_gc_cycles();
     }
 
+    if (vm_.is_game_ended()) return end_game();
     if (vm_.consume_game_restart()) {
         audio_.stop_all();
-        vm_.clear_all_instances();
         return start_game();
     }
 

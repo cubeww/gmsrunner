@@ -352,7 +352,18 @@ Status parse_chunk_sond(const IffContainer& iff, GameData& out) {
     out.sounds.clear();
     out.sounds.reserve(bounds.value().pointers.size());
 
+    // A pair of consecutive records reveals the exact stride, without chunk-end padding.
+    const auto& offsets = bounds.value().sorted_offsets;
+    if (out.profile.asset_era >= AssetEra::GM2023_Plus && offsets.size() >= 2u &&
+        offsets[1] - offsets[0] == 40u) {
+        out.profile.has_2024_6_layout = true;
+    }
+
     for (std::uint32_t ptr : bounds.value().pointers) {
+        if (ptr == 0u) {
+            out.sounds.emplace_back();
+            continue;
+        }
         if (const Status s = reader.seek(ptr); !s) return s;
         const std::size_t entry_end = bounds.value().entry_end(ptr);
 
@@ -364,9 +375,9 @@ Status parse_chunk_sond(const IffContainer& iff, GameData& out) {
         const auto effects = reader.read_u32();
         const auto volume = reader.read_f32();
         const auto pitch = reader.read_f32();
-        const auto group_id = reader.read_i32();
+        const auto group_or_preload = reader.read_i32();
         const auto audio_id = reader.read_i32();
-        if (!name_p || !flags || !type_p || !file_p || !effects || !volume || !pitch || !group_id || !audio_id) {
+        if (!name_p || !flags || !type_p || !file_p || !effects || !volume || !pitch || !group_or_preload || !audio_id) {
             return Error::make(ErrorCode::InvalidFormat, "Truncated SOND entry");
         }
 
@@ -377,13 +388,27 @@ Status parse_chunk_sond(const IffContainer& iff, GameData& out) {
         snd.effects = effects.value();
         snd.volume = volume.value();
         snd.pitch = pitch.value();
-        snd.group_id = group_id.value();
+        // Audio groups arrived in WAD 14. Legacy sound kinds still store Preload here.
+        if (out.profile.wad_version >= 14u && snd.flags >= 100u && snd.flags <= 103u) {
+            snd.group_id = group_or_preload.value();
+        } else {
+            snd.preload = group_or_preload.value() != 0;
+        }
         snd.audio_id = audio_id.value();
 
         // GM 2024.6+ appends a 4-byte float audio_length (40-byte entry stride).
-        if (entry_end - ptr >= 40u && reader.tell() + 4u <= entry_end) {
-            if (const auto len = reader.read_f32(); len) {
+        if (out.profile.has_2024_6_layout ||
+            (offsets.size() == 1u && out.profile.asset_era >= AssetEra::GM2023_Plus &&
+             reader.tell() <= entry_end && entry_end - reader.tell() >= 4u)) {
+            if (reader.tell() > entry_end || entry_end - reader.tell() < 4u) {
+                return Error::make(ErrorCode::InvalidFormat, "Truncated SOND audio length");
+            }
+            const auto len = reader.read_f32();
+            if (!len) return len.error();
+            // Pre-2024.6 singleton records can end in zero alignment padding.
+            if (out.profile.has_2024_6_layout || (std::isfinite(len.value()) && len.value() > 0.0f)) {
                 snd.audio_length = len.value();
+                out.profile.has_2024_6_layout = true;
             }
         }
 

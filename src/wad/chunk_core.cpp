@@ -58,11 +58,7 @@ Status parse_chunk_gen8(const IffContainer& iff, GameData& out) {
         return Error::make(ErrorCode::InvalidFormat, "Required GEN8 chunk is missing");
     }
 
-    const std::size_t chunk_end = chunk->payload_offset + chunk->size;
-    BinaryReader reader(iff.raw());
-    if (const Status s = reader.seek(chunk->payload_offset); !s) {
-        return s;
-    }
+    BinaryReader reader(iff.raw().subspan(chunk->payload_offset, chunk->size));
 
     // Header word: [0]=debug_flag, [1]=wad_version, [2..3]=padding
     if (const Status s = reader.skip(4u); !s) {
@@ -88,59 +84,52 @@ Status parse_chunk_gen8(const IffContainer& iff, GameData& out) {
         return s;
     }
 
-    if (const auto v = read_str_ptr(); v) out.gen8.game_name = v.value(); else return v.error();
-
     if (!out.profile.early_wad8_gen8) {
+        if (const auto v = read_str_ptr(); v) out.gen8.game_name = v.value(); else return v.error();
         if (const auto v = reader.read_u32(); v) out.gen8.major = v.value(); else return v.error();
         if (const auto v = reader.read_u32(); v) out.gen8.minor = v.value(); else return v.error();
         if (const auto v = reader.read_u32(); v) out.gen8.release = v.value(); else return v.error();
         if (const auto v = reader.read_u32(); v) out.gen8.build = v.value(); else return v.error();
     }
 
-    if (reader.tell() + 12u <= chunk_end) {
-        if (const auto v = reader.read_u32(); v) out.gen8.default_window_width = v.value(); else return v.error();
-        if (const auto v = reader.read_u32(); v) out.gen8.default_window_height = v.value(); else return v.error();
-        if (const auto v = reader.read_u32(); v) out.gen8.info_flags = v.value(); else return v.error();
-    }
+    if (const auto v = reader.read_u32(); v) out.gen8.default_window_width = v.value(); else return v.error();
+    if (const auto v = reader.read_u32(); v) out.gen8.default_window_height = v.value(); else return v.error();
+    if (const auto v = reader.read_u32(); v) out.gen8.info_flags = v.value(); else return v.error();
 
-    // License CRC32 (4B) + License MD5 (16B) + Timestamp (8B) + DisplayName ptr (4B)
-    if (reader.tell() + 32u <= chunk_end) {
-        if (const Status s = reader.skip(20u); !s) return s;
-        if (const auto v = reader.read_i64(); v) out.gen8.timestamp = v.value(); else return v.error();
+    // The license and timestamp precede the version-dependent fields and room order.
+    if (const Status s = reader.skip(20u); !s) return s;
+    if (const auto v = reader.read_i64(); v) out.gen8.timestamp = v.value(); else return v.error();
+    const std::uint8_t version = out.profile.wad_version;
+    if (version >= 10u) {
         if (const auto v = read_str_ptr(); v) out.gen8.display_name = v.value(); else return v.error();
     }
-
-    // ActiveTargets (8B) + FunctionClassifications (8B) + SteamAppID (4B)
-    if (reader.tell() + 20u <= chunk_end) {
+    if (version >= 11u) {
         if (const auto v = reader.read_u64(); v) out.gen8.active_targets = v.value(); else return v.error();
+    }
+    if (version >= 12u) {
         if (const auto v = reader.read_u64(); v) out.gen8.function_classifications = v.value(); else return v.error();
+    }
+    if (version >= 13u) {
         if (const auto v = reader.read_i32(); v) out.gen8.steam_app_id = v.value(); else return v.error();
     }
-
-    // DebuggerPort (4B) present from WAD 14+
-    if (out.profile.wad_version >= 14u && reader.tell() + 4u <= chunk_end) {
+    if (version >= 14u) {
         if (const auto v = reader.read_u32(); v) out.gen8.debugger_port = v.value(); else return v.error();
     }
 
-    // RoomOrder list (count + count * i32)
-    if (reader.tell() + 4u <= chunk_end) {
-        const auto room_count = reader.read_u32();
-        if (!room_count) {
-            return room_count.error();
-        }
-        const std::size_t needed = static_cast<std::size_t>(room_count.value()) * 4u;
-        if (reader.tell() + needed <= chunk_end) {
-            out.gen8.room_order.resize(room_count.value());
-            for (std::uint32_t i = 0; i < room_count.value(); ++i) {
-                const auto rid = reader.read_i32();
-                if (!rid) return rid.error();
-                out.gen8.room_order[i] = rid.value();
-            }
-        }
+    const auto room_count = reader.read_u32();
+    if (!room_count) return room_count.error();
+    if (room_count.value() > reader.remaining() / 4u) {
+        return Error::make(ErrorCode::InvalidFormat, "Truncated GEN8 room order");
+    }
+    out.gen8.room_order.resize(room_count.value());
+    for (auto& room_id : out.gen8.room_order) {
+        const auto id = reader.read_i32();
+        if (!id) return id.error();
+        room_id = id.value();
     }
 
     // GMS 2.0+ footer: 5 * i64 random/obfuscated license longs (40B) + game_speed (f32) + allow_stats (u32) + GUID (16B)
-    if (out.profile.major_version >= 2u && reader.tell() + 64u <= chunk_end) {
+    if (out.profile.major_version >= 2u && reader.remaining() >= 64u) {
         if (const Status s = reader.skip(40u); !s) return s;
         if (const auto fps = reader.read_f32(); fps) out.gen8.game_speed_fps = fps.value(); else return fps.error();
         if (const auto stats = reader.read_u32(); stats) out.gen8.allow_statistics = (stats.value() != 0u); else return stats.error();

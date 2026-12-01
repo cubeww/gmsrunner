@@ -284,7 +284,7 @@ void SdlHost::update_drawable_size() {
     }
 }
 
-bool SdlHost::step_once() {
+bool SdlHost::step_once(bool fast_forward) {
     if (!pump_events()) {
         return false;
     }
@@ -307,13 +307,11 @@ bool SdlHost::step_once() {
         keep_running = on_tick_(frame);
     }
 
-    swap_buffers();
     ++frame_index_;
-
-    if (max_frames_ > 0 && frame_index_ >= max_frames_) {
-        return false;
-    }
-    return keep_running && !quit_requested_;
+    const bool finished = !keep_running || quit_requested_ ||
+        (max_frames_ > 0 && frame_index_ >= max_frames_);
+    if (!fast_forward || finished) swap_buffers();
+    return !finished;
 }
 
 #if defined(__EMSCRIPTEN__)
@@ -325,7 +323,7 @@ void SdlHost::emscripten_frame_trampoline(void* user_data) {
 }
 #endif
 
-void SdlHost::run_loop(TickCallback on_tick, std::uint64_t max_frames) {
+void SdlHost::run_loop(TickCallback on_tick, std::uint64_t max_frames, bool fast_forward) {
     on_tick_ = std::move(on_tick);
     max_frames_ = max_frames;
     start_time_sec_ = clock_now_seconds();
@@ -335,8 +333,8 @@ void SdlHost::run_loop(TickCallback on_tick, std::uint64_t max_frames) {
     emscripten_set_main_loop_arg(&SdlHost::emscripten_frame_trampoline, this, 0, true);
 #else
     FramePacer pacer(config_.target_fps);
-    while (step_once()) {
-        if (!config_.vsync) {
+    while (step_once(fast_forward)) {
+        if (!config_.vsync && !fast_forward) {
             pacer.wait_next_frame();
         }
     }

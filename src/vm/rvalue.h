@@ -73,7 +73,7 @@ struct RefArray {
     void add_ref() noexcept { ++ref_count; }
     void release() noexcept;
 
-    std::size_t length() const noexcept { return elements.size(); }
+    std::size_t length() const noexcept;
     const RValue& get(std::size_t index) const noexcept;
     void set(std::size_t index, RValue value);
     void resize(std::size_t new_size);
@@ -157,6 +157,10 @@ private:
 };
 
 static_assert(sizeof(RValue) == 16, "RValue must remain exactly 16 bytes on all targets");
+
+inline std::size_t RefArray::length() const noexcept {
+    return elements.size();
+}
 
 // GameMaker comparison with configurable epsilon (default 1e-5).
 inline constexpr double kDefaultMathEpsilon = 1e-5;

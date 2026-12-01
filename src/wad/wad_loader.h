@@ -13,6 +13,7 @@ namespace gms {
 struct WadLoadOptions {
     bool load_external_audio_groups = true;
     bool load_options_ini = true;
+    bool require_valid_audio_group_files = false;
 };
 
 // Loads a GameMaker package from a mounted VirtualFileSystem (locating data.win / game.unx / game.ios / game.droid).

@@ -153,9 +153,15 @@ Result<GameData> load_game_data(const VirtualFileSystem& vfs, const WadLoadOptio
                     grp.external_file_bytes = std::move(dat_bytes.value());
                     grp.external_blobs = std::move(blobs.value());
                 } else {
+                    if (options.require_valid_audio_group_files) {
+                        return Error::make(blobs.error().code, log_format("Audio group '%s': %s",
+                            filename.c_str(), blobs.error().message.c_str()));
+                    }
                     log_warn("wad", log_format("Failed to parse audio group '%s': %s",
                                                filename.c_str(), blobs.error().message.c_str()));
                 }
+            } else if (options.require_valid_audio_group_files) {
+                return dat_bytes.error();
             }
         }
     }

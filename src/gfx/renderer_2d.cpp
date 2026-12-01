@@ -1,6 +1,7 @@
 #include "gfx/renderer_2d.h"
 
 #include "core/log.h"
+#include "gfx/builtin_font/metrics.h"
 #include "gfx/gl_headers.h"
 #include "platform/vfs.h"
 #include "wad/image_decoder.h"
@@ -9,6 +10,7 @@
 #pragma warning(push, 0)
 #endif
 #define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STBIW_WINDOWS_UTF8
 #include <stb_image_write.h>
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -91,12 +93,47 @@ Result<GLuint> compile_shader(GLenum stage, const char* src) {
     return sh;
 }
 
-const FontGlyph* find_glyph_linear(const FontAsset& font, std::uint16_t ch) noexcept {
+constexpr std::uint8_t kBuiltinFontPng[] = {
+#include "builtin_font_png.inc"
+};
+
+FontAsset make_builtin_font(bool legacy) {
+    FontAsset font{};
+    font.line_height = legacy ? 15 : 19;
+    const std::size_t count = legacy ? builtin_font::kLegacyAdvance.size()
+                                     : builtin_font::kAtlasGlyphs.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const bool box = i >= 95u;
+        const auto rect = builtin_font::kAtlasGlyphs[box ? 95u : i];
+        FontGlyph glyph{};
+        glyph.character = static_cast<std::uint16_t>(!legacy && box ? 0x25AFu : 32u + i);
+        glyph.x = rect.x;
+        glyph.y = rect.y;
+        glyph.w = rect.width;
+        glyph.h = 19;
+        glyph.offset = rect.offset;
+        glyph.shift = legacy ? builtin_font::kLegacyAdvance[i] : (box ? 8 : 9);
+        font.glyphs.push_back(std::move(glyph));
+    }
+    return font;
+}
+
+const FontAsset* resolve_font(const GameData& data, std::int32_t index) {
+    if (index == -1) {
+        static const FontAsset modern = make_builtin_font(false);
+        static const FontAsset legacy = make_builtin_font(true);
+        return data.profile.is_gms2 ? &modern : &legacy;
+    }
+    return index >= 0 && static_cast<std::size_t>(index) < data.fonts.size()
+        ? &data.fonts[static_cast<std::size_t>(index)] : nullptr;
+}
+
+const FontGlyph* find_glyph(const FontAsset& font, std::uint32_t ch) noexcept {
     const auto it = std::lower_bound(
         font.glyphs.begin(),
         font.glyphs.end(),
         ch,
-        [](const FontGlyph& g, std::uint16_t c) { return g.character < c; });
+        [](const FontGlyph& g, std::uint32_t c) { return g.character < c; });
     if (it != font.glyphs.end() && it->character == ch) {
         return &(*it);
     }
@@ -148,18 +185,18 @@ std::uint32_t next_utf8_codepoint(std::string_view sv, std::size_t& pos) noexcep
     return '?';
 }
 
-float measure_single_line_width(const GameData& data, std::int32_t font_idx, std::string_view line) {
-    if (font_idx < 0 || static_cast<std::size_t>(font_idx) >= data.fonts.size()) {
-        return static_cast<float>(line.size()) * 8.0f;
-    }
-    const FontAsset& font = data.fonts[static_cast<std::size_t>(font_idx)];
+const FontGlyph* missing_glyph(const FontAsset& font, bool builtin) {
+    return find_glyph(font, builtin ? 0x25AFu : static_cast<std::uint32_t>(' '));
+}
+
+float measure_single_line_width(const FontAsset& font, bool builtin, std::string_view line) {
     float width = 0.0f;
     std::size_t pos = 0;
     while (pos < line.size()) {
         const std::uint32_t cp = next_utf8_codepoint(line, pos);
-        const FontGlyph* g = find_glyph_linear(font, static_cast<std::uint16_t>(cp));
+        const FontGlyph* g = find_glyph(font, cp);
         if (g == nullptr) {
-            g = find_glyph_linear(font, static_cast<std::uint16_t>(' '));
+            g = missing_glyph(font, builtin);
         }
         if (g != nullptr) {
             width += static_cast<float>(g->shift) * font.scale_x;
@@ -218,6 +255,8 @@ Status Renderer2D::init(const GameData& data) {
     shutdown();
     data_ = &data;
 
+    const auto font_image = decode_texture_image(kBuiltinFontPng);
+    if (!font_image) return font_image.error();
     if (const Status s = create_shader_program(); !s) {
         return s;
     }
@@ -249,20 +288,7 @@ Status Renderer2D::init(const GameData& data) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white_px);
 
-    // Upload embedded TXTR sheets
-    const GLint filter = (data.options.flags & 0x02u) != 0u ? GL_LINEAR : GL_NEAREST;
-    textures_.resize(data.textures.size());
-    for (std::size_t i = 0; i < data.textures.size(); ++i) {
-        const TextureSheet& sheet = data.textures[i];
-        if (sheet.format == TextureFormat::External || sheet.blob.empty()) {
-            continue;
-        }
-        const auto decoded = decode_texture_image(data.slice(sheet.blob));
-        if (!decoded) {
-            log_warn("gfx", log_format("TXTR[%zu] decode failed: %s", i, decoded.error().message.c_str()));
-            continue;
-        }
-        const DecodedImage& img = decoded.value();
+    auto upload_texture = [&](const DecodedImage& img, GLint filter) {
         GLuint tex = 0;
         glGenTextures(1, &tex);
         gl_.bind_texture_2d(tex, 0);
@@ -281,7 +307,20 @@ Status Renderer2D::init(const GameData& data) {
             GL_RGBA,
             GL_UNSIGNED_BYTE,
             img.rgba.data());
-        textures_[i] = GpuTexture{tex, static_cast<int>(img.width), static_cast<int>(img.height)};
+        return GpuTexture{tex, img.width, img.height};
+    };
+    const GLint filter = (data.options.flags & 0x02u) != 0u ? GL_LINEAR : GL_NEAREST;
+    builtin_font_tex_ = upload_texture(font_image.value(), filter);
+    textures_.resize(data.textures.size());
+    for (std::size_t i = 0; i < data.textures.size(); ++i) {
+        const TextureSheet& sheet = data.textures[i];
+        if (sheet.format == TextureFormat::External || sheet.blob.empty()) continue;
+        const auto decoded = decode_texture_image(data.slice(sheet.blob));
+        if (!decoded) {
+            log_warn("gfx", log_format("TXTR[%zu] decode failed: %s", i, decoded.error().message.c_str()));
+            continue;
+        }
+        textures_[i] = upload_texture(decoded.value(), filter);
     }
 
     // Build fast glyph lookup maps for each FONT
@@ -324,6 +363,8 @@ void Renderer2D::shutdown() {
         }
     }
     textures_.clear();
+    glDeleteTextures(1, &builtin_font_tex_.handle);
+    builtin_font_tex_ = {};
     font_glyph_maps_.clear();
     if (white_tex_ != 0) {
         glDeleteTextures(1, &white_tex_);
@@ -387,6 +428,7 @@ void Renderer2D::begin_frame(int app_width, int app_height) {
     frame_draw_calls_ = 0;
     ensure_app_surface(app_width, app_height);
     gl_.bind_framebuffer(app_fbo_);
+    glDisable(GL_SCISSOR_TEST);
     gl_.set_viewport(0, 0, app_w_, app_h_);
     gl_.set_blend_enabled(true);
     gl_.set_blend_mode(blend_mode_);
@@ -410,12 +452,16 @@ void Renderer2D::begin_view(
     const int gl_y = app_h_ - (port_y + port_h);
     gl_.bind_framebuffer(app_fbo_);
     gl_.set_viewport(port_x, gl_y, std::max(1, port_w), std::max(1, port_h));
+    // glClear ignores the viewport. The scissor confines room and GML clears to this port.
+    glScissor(port_x, gl_y, std::max(0, port_w), std::max(0, port_h));
+    glEnable(GL_SCISSOR_TEST);
     set_ortho(view_x, view_x + view_w, view_y + view_h, view_y);
 }
 
 void Renderer2D::begin_gui(float gui_w, float gui_h) {
     if (!initialized_) return;
     flush();
+    glDisable(GL_SCISSOR_TEST);
     gl_.bind_framebuffer(app_fbo_);
     gl_.set_viewport(0, 0, app_w_, app_h_);
     set_ortho(0.0f, gui_w, gui_h, 0.0f);
@@ -464,6 +510,7 @@ void Renderer2D::flush() {
 void Renderer2D::end_frame_and_present(int window_width, int window_height, bool keep_aspect) {
     if (!initialized_) return;
     flush();
+    glDisable(GL_SCISSOR_TEST);
 
     const int ww = std::max(1, window_width);
     const int wh = std::max(1, window_height);
@@ -510,9 +557,12 @@ Status Renderer2D::save_app_surface_png(const std::filesystem::path& path) const
     }
 
     std::vector<std::uint8_t> pixels(static_cast<std::size_t>(app_w_) * static_cast<std::size_t>(app_h_) * 4u);
-    glBindFramebuffer(GL_FRAMEBUFFER, app_fbo_);
+    GLint saved_read_fbo = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &saved_read_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, app_fbo_);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, app_w_, app_h_, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(saved_read_fbo));
 
     // Flip vertically from OpenGL bottom-up to PNG top-down
     const std::size_t row_bytes = static_cast<std::size_t>(app_w_) * 4u;
@@ -895,7 +945,8 @@ void Renderer2D::draw_room_tile(const RoomTile& tile) {
 
 std::vector<std::string> Renderer2D::split_text_lines(
     const GameData& data,
-    std::int32_t font_idx,
+    const FontAsset& font,
+    bool builtin,
     std::string_view text,
     float max_w) {
     const bool hash_newline = !data.profile.is_gms2;
@@ -933,7 +984,7 @@ std::vector<std::string> Renderer2D::split_text_lines(
     // Word wrap when max_w > 0
     std::vector<std::string> wrapped;
     for (const std::string& rline : raw_lines) {
-        if (rline.empty() || measure_single_line_width(data, font_idx, rline) <= max_w) {
+        if (rline.empty() || measure_single_line_width(font, builtin, rline) <= max_w) {
             wrapped.push_back(rline);
             continue;
         }
@@ -944,7 +995,7 @@ std::vector<std::string> Renderer2D::split_text_lines(
             if (next_sp == std::string::npos) next_sp = rline.size();
             const std::string word = rline.substr(pos, next_sp - pos);
             const std::string candidate = line_acc.empty() ? word : (line_acc + " " + word);
-            if (!line_acc.empty() && measure_single_line_width(data, font_idx, candidate) > max_w) {
+            if (!line_acc.empty() && measure_single_line_width(font, builtin, candidate) > max_w) {
                 wrapped.push_back(std::move(line_acc));
                 line_acc = word;
             } else {
@@ -965,16 +1016,19 @@ void Renderer2D::measure_text_cpu(
     float& out_h,
     float sep,
     float max_w) {
-    const std::vector<std::string> lines = split_text_lines(data, font_idx, text, max_w);
-    float lh = 16.0f;
-    if (font_idx >= 0 && static_cast<std::size_t>(font_idx) < data.fonts.size()) {
-        lh = compute_font_line_height(data.fonts[static_cast<std::size_t>(font_idx)]);
+    const FontAsset* font = resolve_font(data, font_idx);
+    if (font == nullptr) {
+        out_w = out_h = 0.0f;
+        return;
     }
+    const bool builtin = font_idx == -1;
+    const std::vector<std::string> lines = split_text_lines(data, *font, builtin, text, max_w);
+    const float lh = compute_font_line_height(*font);
     const float line_step = (sep >= 0.0f) ? sep : lh;
 
     float max_line_w = 0.0f;
     for (const std::string& l : lines) {
-        max_line_w = std::max(max_line_w, measure_single_line_width(data, font_idx, l));
+        max_line_w = std::max(max_line_w, measure_single_line_width(*font, builtin, l));
     }
     out_w = max_line_w;
     out_h = lines.empty() ? 0.0f : (static_cast<float>(lines.size() - 1u) * line_step + lh);
@@ -999,28 +1053,25 @@ void Renderer2D::draw_text(
     const float effective_alpha = (alpha < 0.0f) ? draw_alpha_ : alpha;
     const std::uint32_t col = pack_bgr_alpha(effective_bgr, effective_alpha);
 
-    // Fallback to font 0 if no font selected and at least one font exists
-    std::int32_t fi = draw_font_;
-    if (fi < 0 && !data_->fonts.empty()) {
-        fi = 0;
+    const bool builtin = draw_font_ == -1;
+    const FontAsset* selected = resolve_font(*data_, draw_font_);
+    if (selected == nullptr) return;
+    const FontAsset& font = *selected;
+    GpuTexture tex = builtin_font_tex_;
+    std::uint16_t atlas_x = 0, atlas_y = 0;
+    if (!builtin) {
+        if (font.tpag_index < 0 || static_cast<std::size_t>(font.tpag_index) >= data_->tpag_items.size()) return;
+        const TexturePageItem& tp = data_->tpag_items[static_cast<std::size_t>(font.tpag_index)];
+        if (tp.sheet_id >= textures_.size()) return;
+        tex = textures_[tp.sheet_id];
+        atlas_x = tp.src_x;
+        atlas_y = tp.src_y;
     }
-    if (fi < 0 || static_cast<std::size_t>(fi) >= data_->fonts.size()) {
-        return;
-    }
-
-    const FontAsset& font = data_->fonts[static_cast<std::size_t>(fi)];
-    if (font.tpag_index < 0 || static_cast<std::size_t>(font.tpag_index) >= data_->tpag_items.size()) {
-        return;
-    }
-    const TexturePageItem& tp = data_->tpag_items[static_cast<std::size_t>(font.tpag_index)];
-    if (tp.sheet_id >= textures_.size() || textures_[tp.sheet_id].handle == 0) {
-        return;
-    }
-    const GpuTexture& tex = textures_[tp.sheet_id];
+    if (tex.handle == 0) return;
     const float inv_w = 1.0f / static_cast<float>(tex.width);
     const float inv_h = 1.0f / static_cast<float>(tex.height);
 
-    const std::vector<std::string> lines = split_text_lines(*data_, fi, text, max_w);
+    const std::vector<std::string> lines = split_text_lines(*data_, font, builtin, text, max_w);
     const float base_lh = compute_font_line_height(font);
     const float line_step = (sep >= 0.0f) ? sep : base_lh;
     const float total_h = lines.empty() ? 0.0f : (static_cast<float>(lines.size() - 1u) * line_step + base_lh);
@@ -1048,11 +1099,9 @@ void Renderer2D::draw_text(
         return rotated ? (y - sx * sn + sy * cs) : (y + sy);
     };
 
-    const auto& gmap = font_glyph_maps_[static_cast<std::size_t>(fi)];
-
     for (std::size_t li = 0; li < lines.size(); ++li) {
         const std::string& line = lines[li];
-        const float lw = measure_single_line_width(*data_, fi, line);
+        const float lw = measure_single_line_width(font, builtin, line);
         float pen_x = 0.0f;
         if (draw_halign_ == 1) {
             pen_x = -lw * 0.5f;
@@ -1064,26 +1113,34 @@ void Renderer2D::draw_text(
         std::size_t pos = 0;
         while (pos < line.size()) {
             const std::uint32_t cp = next_utf8_codepoint(line, pos);
-            const auto git = gmap.find(static_cast<std::uint16_t>(cp));
-            const FontGlyph* g = (git != gmap.end()) ? &font.glyphs[git->second] : nullptr;
+            const FontGlyph* g = nullptr;
+            if (builtin) {
+                g = find_glyph(font, cp);
+            } else if (cp <= 0xFFFFu) {
+                const auto& gmap = font_glyph_maps_[static_cast<std::size_t>(draw_font_)];
+                const auto git = gmap.find(static_cast<std::uint16_t>(cp));
+                if (git != gmap.end()) g = &font.glyphs[git->second];
+            }
             if (g == nullptr) {
-                const auto sit = gmap.find(static_cast<std::uint16_t>(' '));
-                if (sit != gmap.end()) {
-                    pen_x += static_cast<float>(font.glyphs[sit->second].shift) * font.scale_x;
-                }
-                continue;
+                g = missing_glyph(font, builtin);
+                if (g == nullptr) continue;
             }
 
             if (g->w > 0 && g->h > 0) {
-                const float gx0 = pen_x + static_cast<float>(g->offset) * font.scale_x;
+                // Fit the shared atlas to the proportional cell widths of the older runner.
+                const float glyph_scale_x = builtin && !data_->profile.is_gms2
+                    ? static_cast<float>(g->shift) / (g->character < 127u ? 9.0f : 8.0f)
+                    : font.scale_x;
+                const float gx0 = pen_x + static_cast<float>(g->offset) * glyph_scale_x;
                 const float gy0 = pen_y;
-                const float gx1 = gx0 + static_cast<float>(g->w) * font.scale_x;
-                const float gy1 = gy0 + static_cast<float>(g->h) * font.scale_y;
+                const float gx1 = gx0 + static_cast<float>(g->w) * glyph_scale_x;
+                const float gy1 = gy0 + (builtin ? static_cast<float>(font.line_height)
+                                                 : static_cast<float>(g->h) * font.scale_y);
 
-                const float u0 = static_cast<float>(tp.src_x + g->x) * inv_w;
-                const float v0 = static_cast<float>(tp.src_y + g->y) * inv_h;
-                const float u1 = static_cast<float>(tp.src_x + g->x + g->w) * inv_w;
-                const float v1 = static_cast<float>(tp.src_y + g->y + g->h) * inv_h;
+                const float u0 = static_cast<float>(atlas_x + g->x) * inv_w;
+                const float v0 = static_cast<float>(atlas_y + g->y) * inv_h;
+                const float u1 = static_cast<float>(atlas_x + g->x + g->w) * inv_w;
+                const float v1 = static_cast<float>(atlas_y + g->y + g->h) * inv_h;
 
                 push_quad(
                     tex.handle,

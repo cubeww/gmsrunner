@@ -115,6 +115,13 @@ gms_apply_compiler_options(gms_vm)
 # ---------------------------------------------------------------------------
 # gms_gfx: OpenGL 3.3 Core / WebGL 2.0 2D batch renderer & state cache
 # ---------------------------------------------------------------------------
+set(GMS_FONT_ATLAS "${GMS_SRC_DIR}/gfx/builtin_font/FONT_builtin.png")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GMS_FONT_ATLAS}")
+file(READ "${GMS_FONT_ATLAS}" GMS_FONT_PNG_HEX HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," GMS_FONT_PNG_BYTES "${GMS_FONT_PNG_HEX}")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/builtin_font_png.inc"
+    CONTENT "${GMS_FONT_PNG_BYTES}\n")
+
 add_library(gms_gfx STATIC
     "${GMS_SRC_DIR}/gfx/gl_headers.h"
     "${GMS_SRC_DIR}/gfx/gl_state.cpp"
@@ -122,6 +129,7 @@ add_library(gms_gfx STATIC
     "${GMS_SRC_DIR}/gfx/renderer_2d.cpp"
     "${GMS_SRC_DIR}/gfx/renderer_2d.h"
 )
+target_include_directories(gms_gfx PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(gms_gfx PUBLIC
     gms_wad
     gms_stb
@@ -199,4 +207,9 @@ else()
         gms_yyjson
     )
     gms_apply_compiler_options(gmsrunner-cli)
+
+    if(WIN32)
+        target_sources(gmsrunner PRIVATE "${GMS_SRC_DIR}/apps/windows.manifest")
+        target_sources(gmsrunner-cli PRIVATE "${GMS_SRC_DIR}/apps/windows.manifest")
+    endif()
 endif()

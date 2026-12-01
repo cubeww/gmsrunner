@@ -265,6 +265,13 @@ StructObject* GcHeap::alloc_struct() {
     return obj;
 }
 
+InstanceObject* GcHeap::alloc_instance() {
+    auto* obj = new InstanceObject(this);
+    track_object(obj);
+    obj->set_pinned(false);
+    return obj;
+}
+
 MethodObject* GcHeap::alloc_method() {
     auto* obj = new MethodObject(this);
     track_object(obj);
@@ -302,6 +309,10 @@ std::size_t GcHeap::collect_cycles(const GcRoots& roots) {
     }
     for (RefArray* arr : arrays_) {
         arr->gc_marked = false;
+    }
+    // The global scope and other caller-owned roots can live outside the heap.
+    for (YYObjectBase* root : roots.objects) {
+        if (root != nullptr) root->gc_marked = false;
     }
 
     std::vector<YYObjectBase*> obj_worklist;

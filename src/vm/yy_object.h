@@ -146,6 +146,7 @@ public:
     bool solid = false;
     bool persistent = false;
     bool active = true;
+    bool destroying = false;
     bool destroyed = false;
     bool mouse_hovering = false;
 
@@ -164,6 +165,7 @@ public:
     GcHeap& operator=(const GcHeap&) = delete;
 
     StructObject* alloc_struct();
+    InstanceObject* alloc_instance();
     MethodObject* alloc_method();
     StaticObject* alloc_static();
     RefArray* alloc_array(std::size_t initial_size = 0, std::int64_t owner_id = 0);
