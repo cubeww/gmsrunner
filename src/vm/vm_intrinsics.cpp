@@ -296,7 +296,7 @@ RValue bi_struct_remove(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue*
 RValue bi_struct_names_count(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
     if (argc < 1u) return RValue::make_real(0.0);
     YYObjectBase* obj = vm.resolve_object_target(args[0], self);
-    return RValue::make_real(obj != nullptr ? static_cast<double>(obj->var_names().size()) : 0.0);
+    return RValue::make_real(obj != nullptr ? static_cast<double>(obj->var_count()) : 0.0);
 }
 
 RValue bi_variable_global_exists(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
@@ -589,13 +589,17 @@ RValue bi_instance_create(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* ar
 
 RValue bi_instance_create_depth(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
     if (argc < 4u) return RValue::make_real(-4.0);
-    InstanceObject* inst = vm.create_instance(args[0].as_real(), args[1].as_real(), args[3].as_int32(), -1, false);
+    InstanceObject* inst = vm.create_instance(
+        args[0].as_real(),
+        args[1].as_real(),
+        args[3].as_int32(),
+        -1,
+        true,
+        -1,
+        -1,
+        true,
+        args[2].as_real());
     if (inst != nullptr) {
-        inst->depth = args[2].as_real();
-        (void)vm.perform_event_on_instance(inst, inst, 14, 0);
-        if (!inst->destroyed) {
-            (void)vm.perform_event_on_instance(inst, inst, 0, 0);
-        }
         return RValue::make_real(static_cast<double>(inst->instance_id));
     }
     return RValue::make_real(-4.0);
@@ -634,15 +638,7 @@ RValue bi_instance_exists(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* ar
 
 RValue bi_instance_number(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
     if (argc < 1u) return RValue::make_real(0.0);
-    const std::int32_t id = args[0].as_int32();
-    if (id == -3) {
-        std::size_t cnt = 0;
-        for (const auto& inst : vm.instances()) {
-            if (inst && inst->active && !inst->destroyed) ++cnt;
-        }
-        return RValue::make_real(static_cast<double>(cnt));
-    }
-    return RValue::make_real(static_cast<double>(vm.find_all_instances_of(id).size()));
+    return RValue::make_real(static_cast<double>(vm.count_instances_of(args[0].as_int32())));
 }
 
 RValue bi_event_inherited(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
@@ -682,6 +678,52 @@ RValue bi_script_execute(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue
         argc - 1u,
         false);
     return res ? res.value() : RValue::make_undefined();
+}
+
+RValue bi_gc_collect(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
+    vm.heap().request_full_collect();
+    return RValue::make_undefined();
+}
+
+RValue bi_gc_enable(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    if (argc >= 1u) {
+        vm.heap().set_enabled(args[0].as_bool());
+    }
+    return RValue::make_undefined();
+}
+
+RValue bi_gc_is_enabled(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
+    return RValue::make_bool(vm.heap().is_enabled());
+}
+
+RValue bi_gc_target_frame_time(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    if (argc >= 1u) {
+        vm.heap().set_target_frame_time_us(args[0].as_int64());
+    }
+    return RValue::make_undefined();
+}
+
+RValue bi_gc_get_target_frame_time(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
+    return RValue::make_int64(vm.heap().target_frame_time_us());
+}
+
+RValue bi_gc_get_stats(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
+    const GcHeap::GcStats st = vm.heap().stats();
+    StructObject* out = vm.heap().alloc_struct();
+    out->set_var("objects_touched", RValue::make_real(st.did_gc ? static_cast<double>(st.objects_touched) : 0.0));
+    out->set_var("objects_collected", RValue::make_real(st.did_gc ? static_cast<double>(st.objects_collected) : 0.0));
+    out->set_var("traversal_time", RValue::make_real(st.did_gc ? static_cast<double>(st.traversal_time_us) : 0.0));
+    out->set_var("collection_time", RValue::make_real(static_cast<double>(st.collection_time_us)));
+    out->set_var("gc_frame", RValue::make_real(static_cast<double>(st.gc_frame)));
+    out->set_var("generation_collected", RValue::make_real(static_cast<double>(st.generation_collected)));
+    out->set_var("num_generations", RValue::make_real(static_cast<double>(GcHeap::kNumGenerations)));
+
+    RefArray* gens = vm.heap().alloc_array(GcHeap::kNumGenerations, vm.current_array_owner());
+    for (std::size_t i = 0; i < GcHeap::kNumGenerations; ++i) {
+        gens->elements[i] = RValue::make_real(static_cast<double>(st.num_objects_in_generation[i]));
+    }
+    out->set_var("num_objects_in_generation", RValue::make_array(gens));
+    return RValue::make_object(out);
 }
 
 } // namespace
@@ -787,6 +829,14 @@ void register_core_builtins(Vm& vm) {
     vm.register_builtin("room_restart", bi_room_restart);
     vm.register_builtin("game_end", bi_game_end);
     vm.register_builtin("script_execute", bi_script_execute);
+
+    // Garbage collector controls & stats (WAD 17)
+    vm.register_builtin("gc_collect", bi_gc_collect);
+    vm.register_builtin("gc_enable", bi_gc_enable);
+    vm.register_builtin("gc_is_enabled", bi_gc_is_enabled);
+    vm.register_builtin("gc_target_frame_time", bi_gc_target_frame_time);
+    vm.register_builtin("gc_get_target_frame_time", bi_gc_get_target_frame_time);
+    vm.register_builtin("gc_get_stats", bi_gc_get_stats);
 }
 
 } // namespace gms

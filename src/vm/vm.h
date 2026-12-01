@@ -6,9 +6,12 @@
 #include "vm/yy_object.h"
 #include "wad/game_data.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -32,6 +35,24 @@ using BuiltinFn = RValue (*)(
     YYObjectBase* other,
     const RValue* args,
     std::size_t argc);
+
+using BuiltinVarGetFn = bool (*)(
+    Vm& vm,
+    YYObjectBase* target,
+    std::int32_t array_idx,
+    RValue& out);
+using BuiltinVarSetFn = bool (*)(
+    Vm& vm,
+    YYObjectBase* target,
+    std::int32_t array_idx,
+    const RValue& val);
+
+struct BuiltinVarEntry {
+    std::string name;
+    BuiltinVarGetFn get_fn = nullptr;
+    BuiltinVarSetFn set_fn = nullptr;
+    bool is_instance_var = false;
+};
 
 using DebugMessageCallback = std::function<void(std::string_view)>;
 using ExtraBuiltinReadFn = bool (*)(
@@ -77,13 +98,34 @@ struct CallFrame {
     RValue receiver_value;
     std::size_t stack_base = 0;
     std::size_t env_base = 0;
-    std::vector<RValue> args;
-    std::unordered_map<std::string, RValue> locals;
+    std::size_t arg_base = 0;
+    std::size_t arg_count = 0;
+    std::size_t local_base = 0;
+    std::uint16_t local_count = 0;
+    std::unordered_map<std::uint32_t, RValue> extra_locals;
     std::vector<TryHandler> try_stack;
     bool is_constructor = false;
     std::int32_t event_owner_obj = -1;
     std::int32_t event_type = -1;
     std::int32_t event_subtype = -1;
+};
+
+struct EffectiveEventHandler {
+    std::int32_t owner_obj = -1;
+    std::vector<std::int32_t> code_ids;
+};
+
+struct ObjectRuntimeInfo {
+    std::int32_t parent_id = -1;
+    std::vector<std::int32_t> ancestors; // [self_obj, parent, grandparent, ...]
+    std::list<InstanceObject*> direct_instances;
+    std::list<InstanceObject*> recursive_instances;
+    std::vector<std::int32_t> collision_targets; // sorted ascending, includes inherited
+    std::unordered_map<std::uint64_t, EffectiveEventHandler> effective_events;
+    const EffectiveEventHandler* draw_normal_handler = nullptr;
+    bool has_per_instance_mouse_events = false;
+    bool has_outside_room_event = false;
+    bool has_intersect_boundary_event = false;
 };
 
 class Vm {
@@ -99,6 +141,27 @@ public:
 
     // Register a custom or built-in function by name (can be called before or after init).
     void register_builtin(std::string_view name, BuiltinFn fn);
+
+    // Register a built-in variable accessor by name (bound to numeric ID on LinkedVarSymbol).
+    std::int32_t register_builtin_var(
+        std::string_view name,
+        BuiltinVarGetFn get_fn,
+        BuiltinVarSetFn set_fn,
+        bool is_instance_var = false);
+
+    // Frame argument helpers (backed by flat frame_args_stack_).
+    std::size_t current_arg_count() const noexcept {
+        const CallFrame* cf = current_frame();
+        return (cf != nullptr) ? cf->arg_count : 0u;
+    }
+    const RValue* current_arg_ptr(std::size_t index) const noexcept {
+        const CallFrame* cf = current_frame();
+        if (cf != nullptr && index < cf->arg_count) {
+            return &frame_args_stack_[cf->arg_base + index];
+        }
+        return nullptr;
+    }
+    RValue& ensure_current_arg_slot(std::size_t index);
 
     void set_debug_callback(DebugMessageCallback cb) { debug_cb_ = std::move(cb); }
     void emit_debug_message(std::string_view msg);
@@ -142,15 +205,84 @@ public:
         std::int32_t forced_id = -1,
         bool run_create_events = true,
         std::int32_t creation_code_id = -1,
-        std::int32_t pre_create_code_id = -1);
+        std::int32_t pre_create_code_id = -1,
+        bool override_depth = false,
+        double initial_depth = 0.0);
     Status destroy_instance(InstanceObject* inst, bool run_destroy_event = true);
+    void set_instance_depth(InstanceObject* inst, double new_depth);
+    void set_instance_active(InstanceObject* inst, bool active);
+    void update_active_lists();
+    [[nodiscard]] std::uint64_t advance_create_counter() noexcept { return current_create_counter_++; }
+    [[nodiscard]] std::size_t active_instance_count() const noexcept { return active_instance_count_; }
+    [[nodiscard]] const std::list<InstanceObject*>& depth_ordered_instances() const noexcept { return depth_ordered_active_; }
+    [[nodiscard]] const std::list<InstanceObject*>& collidable_instances() const noexcept { return collidable_instances_; }
+    [[nodiscard]] const ObjectRuntimeInfo* object_info(std::int32_t object_index) const noexcept;
+    [[nodiscard]] bool has_pending_active_changes() const noexcept { return !pending_active_changes_.empty(); }
+    [[nodiscard]] bool has_any_per_instance_mouse_events() const noexcept { return has_any_per_instance_mouse_events_; }
+    [[nodiscard]] bool has_any_outside_or_boundary_events() const noexcept { return has_any_outside_or_boundary_events_; }
+
     InstanceObject* find_instance_by_id(std::int32_t instance_id) const;
     InstanceObject* find_first_instance_of(std::int32_t object_index) const;
     std::vector<InstanceObject*> find_all_instances_of(std::int32_t object_index) const;
+    std::size_t count_instances_of(std::int32_t object_index) const;
     bool is_object_or_ancestor(std::int32_t child_obj, std::int32_t target_obj) const noexcept;
+
+    // Cached bounding box (leaves cached_bbox intact when querying hypothetical positions).
+    InstanceBBox compute_instance_bbox(const InstanceObject& inst, double at_x, double at_y) const;
+    const InstanceBBox& get_instance_bbox(const InstanceObject& inst) const;
+
+    // Visits active, non-destroyed instances matching `target` (-3 all, >=100000 instance_id,
+    // >=0 object_index + descendants) in creation order. Stops early if fn(inst) returns false.
+    template <typename Fn>
+    void for_each_matching_instance(std::int32_t target, Fn&& fn) const {
+        if (target == -4) {
+            return;
+        }
+        if (target >= 100000) {
+            if (InstanceObject* inst = find_instance_by_id(target); inst != nullptr && inst->active && !inst->destroyed) {
+                (void)fn(inst);
+            }
+            return;
+        }
+        if (target == -3) {
+            for (const auto& inst : instances_) {
+                if (inst && inst->active && !inst->destroyed) {
+                    if (!fn(inst.get())) return;
+                }
+            }
+            return;
+        }
+        if (target >= 0 && static_cast<std::size_t>(target) < object_info_.size()) {
+            if (pending_active_changes_.empty()) {
+                for (InstanceObject* inst : object_info_[static_cast<std::size_t>(target)].recursive_instances) {
+                    if (inst != nullptr && inst->active && !inst->destroyed) {
+                        if (!fn(inst)) return;
+                    }
+                }
+            } else {
+                // Rare same-event activation/deactivation: walk creation-ordered master list.
+                for (const auto& inst : instances_) {
+                    if (inst && inst->active && !inst->destroyed &&
+                        is_object_or_ancestor(inst->object_index, target)) {
+                        if (!fn(inst.get())) return;
+                    }
+                }
+            }
+        }
+    }
 
     // Event dispatch
     bool has_event(std::int32_t object_index, std::int32_t event_type, std::int32_t subtype) const;
+    const EffectiveEventHandler* find_event_handler(
+        std::int32_t object_index,
+        std::int32_t event_type,
+        std::int32_t subtype) const noexcept;
+    Status execute_event_handler(
+        InstanceObject* inst,
+        InstanceObject* other,
+        std::int32_t event_type,
+        std::int32_t subtype,
+        const EffectiveEventHandler& handler);
     Status perform_event_on_instance(
         InstanceObject* inst,
         InstanceObject* other,
@@ -223,6 +355,8 @@ public:
 
     // Trigger cycle collection safely using all active VM roots
     std::size_t collect_gc_cycles();
+    // Advance generational frame-budgeted cyclic GC slice
+    std::size_t step_gc();
 
     // Invoke a callable value (MethodObject, Function Ref, or code/script index) synchronously
     Result<RValue> call_value(
@@ -234,9 +368,15 @@ public:
         bool is_constructor = false);
 
 private:
+    friend struct CoreBuiltinVars;
+
+    void clear_program_state();
+    void gather_gc_roots(GcHeap::GcRoots& roots) const;
     Status leave_room(bool ending_game);
     Status run_loop(std::size_t target_frame_depth);
+    void register_core_builtin_vars();
     void rebind_func_builtins();
+    void rebind_var_symbols();
 
     std::int32_t resolve_byte_offset_to_ip(std::uint32_t blob_index, std::int32_t byte_off) const noexcept;
 
@@ -245,7 +385,22 @@ private:
     RValue pop();
     const RValue& peek(std::size_t from_top = 0) const;
 
-    // Variable & built-in property dispatch
+    // Reusable per-call-depth argument buffer for built-in / dynamic calls (zero heap allocs after warmup).
+    struct ScopedArgBuffer {
+        Vm& vm;
+        std::vector<RValue>* buf = nullptr;
+        ScopedArgBuffer(Vm& v, std::size_t argc);
+        ~ScopedArgBuffer();
+        ScopedArgBuffer(const ScopedArgBuffer&) = delete;
+        ScopedArgBuffer& operator=(const ScopedArgBuffer&) = delete;
+        const RValue* data() const noexcept { return (buf != nullptr && !buf->empty()) ? buf->data() : nullptr; }
+        std::size_t size() const noexcept { return (buf != nullptr) ? buf->size() : 0u; }
+    };
+    void pop_args_into_vector(std::size_t argc, std::vector<RValue>& dst);
+
+    // Variable & built-in property dispatch (numeric ID fast path + string fallback)
+    bool read_builtin_var_by_id(std::int32_t builtin_id, YYObjectBase* target, std::int32_t array_idx, RValue& out);
+    bool write_builtin_var_by_id(std::int32_t builtin_id, YYObjectBase* target, std::int32_t array_idx, const RValue& val);
     bool read_builtin_var(std::string_view name, YYObjectBase* target, std::int32_t array_idx, RValue& out);
     bool write_builtin_var(std::string_view name, YYObjectBase* target, std::int32_t array_idx, const RValue& val);
 
@@ -255,14 +410,16 @@ private:
     RValue read_from_target(
         std::int32_t inst_type,
         YYObjectBase* explicit_obj,
-        std::string_view var_name,
+        const LinkedVarSymbol* sym,
+        std::uint16_t local_slot,
         bool has_array_index,
         std::int32_t array_index,
         CallFrame& frame);
     void write_to_target(
         std::int32_t inst_type,
         YYObjectBase* explicit_obj,
-        std::string_view var_name,
+        const LinkedVarSymbol* sym,
+        std::uint16_t local_slot,
         bool has_array_index,
         std::int32_t array_index,
         RValue value,
@@ -278,27 +435,40 @@ private:
     void dispatch_collisions();
     bool instances_collide_bbox(const InstanceObject& a, const InstanceObject& b) const;
 
-    // Find event actions on object hierarchy (returns owning object index & code IDs)
-    bool find_event_handlers(
-        std::int32_t start_object_index,
-        std::int32_t event_type,
-        std::int32_t subtype,
-        std::int32_t& out_owner_obj,
-        std::vector<std::int32_t>& out_code_ids) const;
+    // Object-indexed & depth-ordered active list helpers
+    void build_object_runtime_tables();
+    void link_instance_to_object_lists(InstanceObject* inst);
+    void unlink_instance_from_object_lists(InstanceObject* inst);
+    void link_instance_to_depth_list(InstanceObject* inst);
+    void unlink_instance_from_depth_list(InstanceObject* inst);
+    void unlink_instance_from_all_lists(InstanceObject* inst);
 
     const GameData* data_ = nullptr;
     LinkedProgram program_{};
-    GlobalScope global_{};
+    // Heap nodes may hold a bound reference to global_ until heap teardown.
+    GlobalScope global_{&heap_};
     GcHeap heap_{};
 
     std::vector<RefString*> interned_strings_;
     std::vector<StaticObject*> static_scopes_;
     std::vector<std::int32_t> object_parent_;
+    std::vector<ObjectRuntimeInfo> object_info_;
+    std::unordered_map<std::uint64_t, std::vector<std::int32_t>> event_objects_;
+    std::array<std::vector<std::int32_t>, 3> step_event_objects_{};
+    bool has_any_per_instance_mouse_events_ = false;
+    bool has_any_outside_or_boundary_events_ = false;
 
     std::unordered_map<std::string, BuiltinFn> builtin_registry_;
     std::vector<BuiltinFn> func_builtins_;
+    std::vector<BuiltinVarEntry> builtin_vars_;
+    std::unordered_map<std::string, std::int32_t> builtin_var_name_to_id_;
 
     std::vector<RValue> stack_;
+    std::vector<RValue> locals_stack_;
+    std::vector<RValue> frame_args_stack_;
+    // Nested callbacks may append more slots while outer calls still hold theirs.
+    std::deque<std::vector<RValue>> builtin_arg_pool_;
+    std::size_t builtin_arg_depth_ = 0;
     std::vector<CallFrame> frames_;
     std::vector<EnvFrame> env_stack_;
 
@@ -317,6 +487,12 @@ private:
     // World state
     std::vector<InstanceHandle> instances_;
     std::unordered_map<std::int32_t, InstanceObject*> id_to_instance_;
+    std::list<InstanceObject*> depth_ordered_active_;
+    std::list<InstanceObject*> collidable_instances_;
+    std::vector<InstanceObject*> pending_depth_changes_;
+    std::vector<InstanceObject*> pending_active_changes_;
+    std::uint64_t current_create_counter_ = 0;
+    std::size_t active_instance_count_ = 0;
     std::int64_t next_instance_id_ = 100001;
 
     std::int32_t current_room_index_ = -1;

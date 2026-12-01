@@ -131,6 +131,9 @@ struct LinkedBlob {
     std::vector<VmInstruction> instructions;
 };
 
+constexpr std::uint16_t kInvalidLocalSlot = 0xFFFFu;
+constexpr std::uint32_t kInvalidVarNameId = 0xFFFFFFFFu;
+
 struct LinkedCodeEntry {
     std::string name;
     std::uint32_t blob_index = 0;
@@ -139,7 +142,9 @@ struct LinkedCodeEntry {
     std::uint16_t locals_count = 0;
     std::uint16_t args_count = 0;
     std::uint8_t flags = 0;
-    std::vector<std::string> local_names;
+    std::vector<std::string> local_names;      // From LOCL chunk (reflection/disassembly)
+    std::uint16_t local_slot_count = 0;        // Compact per-code-entry numeric local slots
+    std::vector<std::string> local_slot_names; // Slot index -> variable name (diagnostics/reflection)
 };
 
 struct LinkedVarSymbol {
@@ -147,6 +152,9 @@ struct LinkedVarSymbol {
     std::int32_t instance_type = 0;
     std::int32_t var_id = -1;
     std::uint32_t occurrences = 0;
+    std::int32_t builtin_var_id = -1;            // Bound by VM/Runtime to builtin_vars_ table
+    std::uint32_t name_id = kInvalidVarNameId;   // Interned numeric ID in GcHeap::var_names()
+    std::int8_t arg_index = -1;                  // 0..15 for argument0..15, -2 for argument, -3 for argument_count
 };
 
 enum class FuncTargetKind : std::uint8_t {
@@ -162,6 +170,7 @@ struct LinkedFuncSymbol {
     FuncTargetKind kind = FuncTargetKind::Unresolved;
     std::int32_t code_id = -1;      // Valid when kind == CodeEntry
     std::int32_t builtin_id = -1;   // Bound by VM/Runtime when kind == Builtin/Intrinsic
+    std::uint32_t name_id = kInvalidVarNameId; // Interned numeric ID for dynamic GMS 2.3 lookup
 };
 
 struct LinkedProgram {

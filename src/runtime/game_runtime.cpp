@@ -48,20 +48,20 @@ GameRuntime::~GameRuntime() {
 }
 
 Status GameRuntime::init(const GameData& data, Renderer2D* renderer, const RuntimeConfig& config) {
+    if (const Status s = vm_.init(data); !s) {
+        return s;
+    }
     shutdown();
     data_ = &data;
     renderer_ = renderer;
     config_ = config;
     input_.clear_all();
 
-    if (const Status s = vm_.init(data); !s) {
-        return s;
-    }
-
     vm_.set_user_data(this);
-    vm_.set_extra_builtin_hooks(&GameRuntime::extra_builtin_read, &GameRuntime::extra_builtin_write);
+    vm_.set_extra_builtin_hooks(nullptr, nullptr);
     vm_.set_room_loaded_callback([this](std::int32_t room_idx) { on_room_loaded(room_idx); });
 
+    register_runtime_builtin_vars();
     register_2d_builtins(*this);
 
     if (const Status s = audio_.init(data, !config.headless && config.enable_audio_device); !s) {
@@ -78,6 +78,7 @@ Status GameRuntime::init(const GameData& data, Renderer2D* renderer, const Runti
 }
 
 void GameRuntime::shutdown() {
+    static_draw_items_.clear();
     audio_.shutdown();
     if (renderer_ != nullptr) {
         renderer_->shutdown();
@@ -160,6 +161,22 @@ void GameRuntime::on_room_loaded(std::int32_t room_index) {
     } else if (room_caption_.empty() && !data_->gen8.display_name.empty()) {
         set_room_caption(data_->gen8.display_name);
     }
+
+    // Pre-sort static room draw items (GMS2 layers + GMS1 tiles) once on room load.
+    static_draw_items_.clear();
+    std::size_t order = 0;
+    for (const RoomLayer& layer : room.layers) {
+        if (layer.visible && layer.type != RoomLayerType::Instance && layer.type != RoomLayerType::Path) {
+            static_draw_items_.push_back(StaticDrawItem{static_cast<double>(layer.depth), order++, 0u, &layer});
+        }
+    }
+    for (const RoomTile& tile : room.tiles) {
+        static_draw_items_.push_back(StaticDrawItem{static_cast<double>(tile.depth), order++, 1u, &tile});
+    }
+    std::stable_sort(static_draw_items_.begin(), static_draw_items_.end(), [](const StaticDrawItem& a, const StaticDrawItem& b) {
+        if (a.depth != b.depth) return a.depth > b.depth;
+        return a.order < b.order;
+    });
 }
 
 void GameRuntime::set_room_caption(std::string cap) {
@@ -304,47 +321,11 @@ void GameRuntime::set_draw_valign(std::int32_t v) {
 // ---------------------------------------------------------------------------
 
 GameRuntime::BBox GameRuntime::compute_bbox(const InstanceObject& inst, double at_x, double at_y) const {
-    BBox box{};
-    const std::int32_t spr_id = (inst.mask_index >= 0) ? inst.mask_index : inst.sprite_index;
-    if (data_ == nullptr || spr_id < 0 || static_cast<std::size_t>(spr_id) >= data_->sprites.size()) {
-        return box;
-    }
-    const SpriteAsset& spr = data_->sprites[static_cast<std::size_t>(spr_id)];
+    return vm_.compute_instance_bbox(inst, at_x, at_y);
+}
 
-    const double lx0 = static_cast<double>(spr.bbox_left - spr.origin_x) * inst.image_xscale;
-    const double lx1 = static_cast<double>(spr.bbox_right + 1 - spr.origin_x) * inst.image_xscale;
-    const double ly0 = static_cast<double>(spr.bbox_top - spr.origin_y) * inst.image_yscale;
-    const double ly1 = static_cast<double>(spr.bbox_bottom + 1 - spr.origin_y) * inst.image_yscale;
-
-    if (std::fabs(inst.image_angle) < 1e-4) {
-        box.left = at_x + std::min(lx0, lx1);
-        box.right = at_x + std::max(lx0, lx1);
-        box.top = at_y + std::min(ly0, ly1);
-        box.bottom = at_y + std::max(ly0, ly1);
-        box.valid = true;
-        return box;
-    }
-
-    const double rad = inst.image_angle * (kPi / 180.0);
-    const double c = std::cos(rad);
-    const double s = std::sin(rad);
-    const double xs[4] = {lx0, lx1, lx1, lx0};
-    const double ys[4] = {ly0, ly0, ly1, ly1};
-    double min_x = 1e30, max_x = -1e30, min_y = 1e30, max_y = -1e30;
-    for (int i = 0; i < 4; ++i) {
-        const double rx = at_x + xs[i] * c + ys[i] * s;
-        const double ry = at_y - xs[i] * s + ys[i] * c;
-        min_x = std::min(min_x, rx);
-        max_x = std::max(max_x, rx);
-        min_y = std::min(min_y, ry);
-        max_y = std::max(max_y, ry);
-    }
-    box.left = min_x;
-    box.right = max_x;
-    box.top = min_y;
-    box.bottom = max_y;
-    box.valid = true;
-    return box;
+const GameRuntime::BBox& GameRuntime::get_bbox(const InstanceObject& inst) const {
+    return vm_.get_instance_bbox(inst);
 }
 
 bool GameRuntime::bboxes_overlap(const BBox& a, const BBox& b) const noexcept {
@@ -410,18 +391,23 @@ InstanceObject* GameRuntime::instance_place_at(
     double y,
     std::int32_t target,
     bool solid_only) const {
-    const BBox self_box = compute_bbox(self, x, y);
+    // Querying a hypothetical position (e.g. place_meeting(x + 1, y, obj)) must leave
+    // self.cached_bbox at its actual position intact.
+    const bool at_self_pos = (x == self.x && y == self.y);
+    const BBox self_box = at_self_pos ? get_bbox(self) : compute_bbox(self, x, y);
     if (!self_box.valid) return nullptr;
 
-    for (const auto& inst : vm_.instances()) {
-        if (!inst || inst.get() == &self || !inst->active || inst->destroyed) continue;
-        if (solid_only && !inst->solid) continue;
-        if (!matches_object_filter(*inst, target)) continue;
-        if (bboxes_overlap(self_box, compute_bbox(*inst, inst->x, inst->y))) {
-            return inst.get();
+    InstanceObject* hit = nullptr;
+    vm_.for_each_matching_instance(target, [&](InstanceObject* inst) {
+        if (inst == &self) return true;
+        if (solid_only && !inst->solid) return true;
+        if (bboxes_overlap(self_box, get_bbox(*inst))) {
+            hit = inst;
+            return false;
         }
-    }
-    return nullptr;
+        return true;
+    });
+    return hit;
 }
 
 InstanceObject* GameRuntime::instance_at_point(
@@ -429,14 +415,16 @@ InstanceObject* GameRuntime::instance_at_point(
     double y,
     std::int32_t target,
     const InstanceObject* ignore) const {
-    for (const auto& inst : vm_.instances()) {
-        if (!inst || inst.get() == ignore || !inst->active || inst->destroyed) continue;
-        if (!matches_object_filter(*inst, target)) continue;
-        if (point_in_bbox(x, y, compute_bbox(*inst, inst->x, inst->y))) {
-            return inst.get();
+    InstanceObject* hit = nullptr;
+    vm_.for_each_matching_instance(target, [&](InstanceObject* inst) {
+        if (inst == ignore) return true;
+        if (point_in_bbox(x, y, get_bbox(*inst))) {
+            hit = inst;
+            return false;
         }
-    }
-    return nullptr;
+        return true;
+    });
+    return hit;
 }
 
 InstanceObject* GameRuntime::collision_rect(
@@ -447,14 +435,16 @@ InstanceObject* GameRuntime::collision_rect(
     std::int32_t target,
     const InstanceObject* ignore) const {
     BBox rbox{std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2), true};
-    for (const auto& inst : vm_.instances()) {
-        if (!inst || inst.get() == ignore || !inst->active || inst->destroyed) continue;
-        if (!matches_object_filter(*inst, target)) continue;
-        if (bboxes_overlap(rbox, compute_bbox(*inst, inst->x, inst->y))) {
-            return inst.get();
+    InstanceObject* hit = nullptr;
+    vm_.for_each_matching_instance(target, [&](InstanceObject* inst) {
+        if (inst == ignore) return true;
+        if (bboxes_overlap(rbox, get_bbox(*inst))) {
+            hit = inst;
+            return false;
         }
-    }
-    return nullptr;
+        return true;
+    });
+    return hit;
 }
 
 InstanceObject* GameRuntime::collision_circle(
@@ -463,14 +453,16 @@ InstanceObject* GameRuntime::collision_circle(
     double rad,
     std::int32_t target,
     const InstanceObject* ignore) const {
-    for (const auto& inst : vm_.instances()) {
-        if (!inst || inst.get() == ignore || !inst->active || inst->destroyed) continue;
-        if (!matches_object_filter(*inst, target)) continue;
-        if (circle_overlaps_bbox(cx, cy, rad, compute_bbox(*inst, inst->x, inst->y))) {
-            return inst.get();
+    InstanceObject* hit = nullptr;
+    vm_.for_each_matching_instance(target, [&](InstanceObject* inst) {
+        if (inst == ignore) return true;
+        if (circle_overlaps_bbox(cx, cy, rad, get_bbox(*inst))) {
+            hit = inst;
+            return false;
         }
-    }
-    return nullptr;
+        return true;
+    });
+    return hit;
 }
 
 InstanceObject* GameRuntime::collision_line(
@@ -480,14 +472,16 @@ InstanceObject* GameRuntime::collision_line(
     double y2,
     std::int32_t target,
     const InstanceObject* ignore) const {
-    for (const auto& inst : vm_.instances()) {
-        if (!inst || inst.get() == ignore || !inst->active || inst->destroyed) continue;
-        if (!matches_object_filter(*inst, target)) continue;
-        if (line_overlaps_bbox(x1, y1, x2, y2, compute_bbox(*inst, inst->x, inst->y))) {
-            return inst.get();
+    InstanceObject* hit = nullptr;
+    vm_.for_each_matching_instance(target, [&](InstanceObject* inst) {
+        if (inst == ignore) return true;
+        if (line_overlaps_bbox(x1, y1, x2, y2, get_bbox(*inst))) {
+            hit = inst;
+            return false;
         }
-    }
-    return nullptr;
+        return true;
+    });
+    return hit;
 }
 
 void GameRuntime::move_contact(InstanceObject& inst, double dir_deg, double max_dist, bool solid_only) {
@@ -512,8 +506,11 @@ void GameRuntime::move_contact(InstanceObject& inst, double dir_deg, double max_
         cur_x = nx;
         cur_y = ny;
     }
-    inst.x = cur_x;
-    inst.y = cur_y;
+    if (inst.x != cur_x || inst.y != cur_y) {
+        inst.x = cur_x;
+        inst.y = cur_y;
+        inst.mark_bbox_dirty();
+    }
 }
 
 void GameRuntime::move_outside(InstanceObject& inst, double dir_deg, double max_dist, bool solid_only) {
@@ -531,6 +528,7 @@ void GameRuntime::move_outside(InstanceObject& inst, double dir_deg, double max_
         if (instance_place_at(inst, nx, ny, -3, solid_only) == nullptr) {
             inst.x = nx;
             inst.y = ny;
+            inst.mark_bbox_dirty();
             return;
         }
     }
@@ -593,17 +591,22 @@ Status GameRuntime::dispatch_mouse_events() {
     if (input_.mouse_wheel_down()) { if (const Status s = vm_.perform_event_all(kEvMouse, 61); !s) return s; }
 
     // Per-instance mouse events (0..2 down, 4..6 pressed, 7..9 released, 10 enter, 11 leave)
-    std::vector<InstanceObject*> snapshot;
-    snapshot.reserve(vm_.instances().size());
-    for (const auto& inst : vm_.instances()) {
-        if (inst && inst->active && !inst->destroyed) {
-            snapshot.push_back(inst.get());
-        }
+    if (!vm_.has_any_per_instance_mouse_events()) {
+        return Status::ok_result();
     }
 
-    for (InstanceObject* inst : snapshot) {
-        if (inst->destroyed) continue;
-        const bool over = point_in_bbox(mx, my, compute_bbox(*inst, inst->x, inst->y));
+    const std::uint64_t cutoff = vm_.advance_create_counter();
+    const std::size_t count = vm_.instances().size();
+    for (std::size_t i = 0; i < count && i < vm_.instances().size(); ++i) {
+        InstanceObject* inst = vm_.instances()[i].get();
+        if (inst == nullptr || !inst->active || inst->destroyed || inst->create_counter > cutoff) {
+            continue;
+        }
+        const ObjectRuntimeInfo* oinfo = vm_.object_info(inst->object_index);
+        if (oinfo == nullptr || !oinfo->has_per_instance_mouse_events) {
+            continue;
+        }
+        const bool over = point_in_bbox(mx, my, get_bbox(*inst));
         if (over && !inst->mouse_hovering) {
             inst->mouse_hovering = true;
             if (const Status s = vm_.perform_event_on_instance(inst, inst, kEvMouse, 10); !s) return s;
@@ -628,52 +631,47 @@ Status GameRuntime::dispatch_mouse_events() {
 }
 
 Status GameRuntime::dispatch_step_collisions() {
-    if (data_ == nullptr) return Status::ok_result();
+    if (data_ == nullptr || vm_.collidable_instances().empty()) return Status::ok_result();
 
-    std::vector<InstanceObject*> snapshot;
-    snapshot.reserve(vm_.instances().size());
-    for (const auto& inst : vm_.instances()) {
-        if (inst && inst->active && !inst->destroyed) {
-            snapshot.push_back(inst.get());
+    const std::uint64_t cutoff = vm_.advance_create_counter();
+    const auto& collidables = vm_.collidable_instances();
+    for (auto it = collidables.begin(); it != collidables.end();) {
+        InstanceObject* inst = *it;
+        ++it;
+        if (inst == nullptr || inst->destroyed || !inst->active || inst->create_counter > cutoff) {
+            continue;
         }
-    }
-
-    for (InstanceObject* inst : snapshot) {
-        if (inst->destroyed || inst->object_index < 0 ||
-            static_cast<std::size_t>(inst->object_index) >= data_->objects.size()) {
+        const ObjectRuntimeInfo* oinfo = vm_.object_info(inst->object_index);
+        if (oinfo == nullptr || oinfo->collision_targets.empty()) {
             continue;
         }
 
-        std::vector<std::int32_t> target_objs;
-        std::int32_t cur = inst->object_index;
-        int depth = 0;
-        while (cur >= 0 && static_cast<std::size_t>(cur) < data_->objects.size() && depth < 64) {
-            const ObjectAsset& oa = data_->objects[static_cast<std::size_t>(cur)];
-            if (static_cast<std::size_t>(kEvCollision) < oa.events.size()) {
-                for (const EventEntry& ev : oa.events[static_cast<std::size_t>(kEvCollision)]) {
-                    const std::int32_t st = static_cast<std::int32_t>(ev.subtype);
-                    if (std::find(target_objs.begin(), target_objs.end(), st) == target_objs.end()) {
-                        target_objs.push_back(st);
-                    }
-                }
+        for (std::int32_t target_obj : oinfo->collision_targets) {
+            if (inst->destroyed) break;
+            const ObjectRuntimeInfo* tinfo = vm_.object_info(target_obj);
+            if (tinfo == nullptr || tinfo->recursive_instances.empty()) {
+                continue;
             }
-            cur = oa.parent_id;
-            ++depth;
-        }
-        if (target_objs.empty()) continue;
-        std::sort(target_objs.begin(), target_objs.end());
+            const EffectiveEventHandler* handler = vm_.find_event_handler(inst->object_index, kEvCollision, target_obj);
+            if (handler == nullptr) continue;
 
-        for (std::int32_t target_obj : target_objs) {
-            for (InstanceObject* other : snapshot) {
+            for (auto oit = tinfo->recursive_instances.begin(); oit != tinfo->recursive_instances.end();) {
+                InstanceObject* other = *oit;
+                ++oit;
                 if (inst->destroyed) break;
-                if (other == inst || other->destroyed) continue;
-                if (!vm_.is_object_or_ancestor(other->object_index, target_obj)) continue;
-                if (bboxes_overlap(compute_bbox(*inst, inst->x, inst->y), compute_bbox(*other, other->x, other->y))) {
+                if (other == nullptr || other == inst || other->destroyed || !other->active ||
+                    other->create_counter > cutoff) {
+                    continue;
+                }
+                if (bboxes_overlap(get_bbox(*inst), get_bbox(*other))) {
                     if (other->solid) {
-                        inst->x = inst->xprevious;
-                        inst->y = inst->yprevious;
+                        if (inst->x != inst->xprevious || inst->y != inst->yprevious) {
+                            inst->x = inst->xprevious;
+                            inst->y = inst->yprevious;
+                            inst->mark_bbox_dirty();
+                        }
                     }
-                    if (const Status s = vm_.perform_event_on_instance(inst, other, kEvCollision, target_obj); !s) {
+                    if (const Status s = vm_.execute_event_handler(inst, other, kEvCollision, target_obj, *handler); !s) {
                         return s;
                     }
                 }
@@ -751,16 +749,17 @@ Status GameRuntime::step_frame(double dt_seconds) {
 
     // 1. Begin Step
     if (const Status s = vm_.perform_event_all(kEvStep, kEvStepBegin); !s) return s;
+    vm_.update_active_lists();
 
     // 2. Alarms
     {
-        std::vector<InstanceObject*> snapshot;
-        snapshot.reserve(vm_.instances().size());
-        for (const auto& inst : vm_.instances()) {
-            if (inst && inst->active && !inst->destroyed) snapshot.push_back(inst.get());
-        }
-        for (InstanceObject* inst : snapshot) {
-            if (inst->destroyed) continue;
+        const std::uint64_t cutoff = vm_.advance_create_counter();
+        const std::size_t count = vm_.instances().size();
+        for (std::size_t i = 0; i < count && i < vm_.instances().size(); ++i) {
+            InstanceObject* inst = vm_.instances()[i].get();
+            if (inst == nullptr || !inst->active || inst->destroyed || inst->create_counter > cutoff) {
+                continue;
+            }
             for (std::size_t a = 0; a < inst->alarm.size(); ++a) {
                 if (inst->alarm[a] >= 0.0) {
                     inst->alarm[a] -= 1.0;
@@ -771,18 +770,23 @@ Status GameRuntime::step_frame(double dt_seconds) {
                             !s) {
                             return s;
                         }
+                        if (inst->destroyed) break;
                     }
                 }
             }
         }
     }
+    vm_.update_active_lists();
 
     // 3. Keyboard & Mouse events
     if (const Status s = dispatch_keyboard_events(); !s) return s;
+    vm_.update_active_lists();
     if (const Status s = dispatch_mouse_events(); !s) return s;
+    vm_.update_active_lists();
 
     // 4. Normal Step
     if (const Status s = vm_.perform_event_all(kEvStep, kEvStepNormal); !s) return s;
+    vm_.update_active_lists();
 
     // 5. Built-in instance motion integration
     for (const auto& inst : vm_.instances()) {
@@ -807,45 +811,58 @@ Status GameRuntime::step_frame(double dt_seconds) {
                 inst->direction = deg;
             }
         }
-        inst->x += inst->hspeed;
-        inst->y += inst->vspeed;
+        if (inst->hspeed != 0.0 || inst->vspeed != 0.0) {
+            inst->x += inst->hspeed;
+            inst->y += inst->vspeed;
+            inst->mark_bbox_dirty();
+        }
     }
 
     // 6. Collisions & Outside Room / Intersect Boundary
     if (const Status s = dispatch_step_collisions(); !s) return s;
-    {
+    vm_.update_active_lists();
+    if (vm_.has_any_outside_or_boundary_events()) {
         const double rw = vm_.room_width();
         const double rh = vm_.room_height();
-        std::vector<InstanceObject*> snapshot;
-        snapshot.reserve(vm_.instances().size());
-        for (const auto& inst : vm_.instances()) {
-            if (inst && inst->active && !inst->destroyed) snapshot.push_back(inst.get());
-        }
-        for (InstanceObject* inst : snapshot) {
-            if (inst->destroyed) continue;
-            const BBox box = compute_bbox(*inst, inst->x, inst->y);
+        const std::uint64_t cutoff = vm_.advance_create_counter();
+        const std::size_t count = vm_.instances().size();
+        for (std::size_t i = 0; i < count && i < vm_.instances().size(); ++i) {
+            InstanceObject* inst = vm_.instances()[i].get();
+            if (inst == nullptr || !inst->active || inst->destroyed || inst->create_counter > cutoff) {
+                continue;
+            }
+            const ObjectRuntimeInfo* oinfo = vm_.object_info(inst->object_index);
+            if (oinfo == nullptr || (!oinfo->has_outside_room_event && !oinfo->has_intersect_boundary_event)) {
+                continue;
+            }
+            const BBox& box = get_bbox(*inst);
             if (box.valid) {
                 if (box.right < 0.0 || box.left > rw || box.bottom < 0.0 || box.top > rh) {
-                    if (const Status s = vm_.perform_event_on_instance(inst, inst, kEvOther, kEvOtherOutsideRoom); !s) return s;
+                    if (oinfo->has_outside_room_event) {
+                        if (const Status s = vm_.perform_event_on_instance(inst, inst, kEvOther, kEvOtherOutsideRoom); !s) return s;
+                    }
                 } else if (box.left < 0.0 || box.right > rw || box.top < 0.0 || box.bottom > rh) {
-                    if (const Status s = vm_.perform_event_on_instance(inst, inst, kEvOther, kEvOtherIntersectBoundary); !s) return s;
+                    if (oinfo->has_intersect_boundary_event) {
+                        if (const Status s = vm_.perform_event_on_instance(inst, inst, kEvOther, kEvOtherIntersectBoundary); !s) return s;
+                    }
                 }
             }
         }
+        vm_.update_active_lists();
     }
 
     // 7. End Step
     if (const Status s = vm_.perform_event_all(kEvStep, kEvStepEnd); !s) return s;
+    vm_.update_active_lists();
 
     // 8. Sprite animation advancement + Animation End event
     {
-        std::vector<InstanceObject*> snapshot;
-        snapshot.reserve(vm_.instances().size());
-        for (const auto& inst : vm_.instances()) {
-            if (inst && inst->active && !inst->destroyed) snapshot.push_back(inst.get());
-        }
-        for (InstanceObject* inst : snapshot) {
-            if (inst->destroyed || inst->image_speed == 0.0 || inst->sprite_index < 0 ||
+        const std::uint64_t cutoff = vm_.advance_create_counter();
+        const std::size_t count = vm_.instances().size();
+        for (std::size_t i = 0; i < count && i < vm_.instances().size(); ++i) {
+            InstanceObject* inst = vm_.instances()[i].get();
+            if (inst == nullptr || !inst->active || inst->destroyed || inst->create_counter > cutoff ||
+                inst->image_speed == 0.0 || inst->sprite_index < 0 ||
                 static_cast<std::size_t>(inst->sprite_index) >= data_->sprites.size()) {
                 continue;
             }
@@ -867,6 +884,7 @@ Status GameRuntime::step_frame(double dt_seconds) {
             }
         }
     }
+    vm_.update_active_lists();
 
     // 9. Views, Backgrounds, Audio, GC, Room Transitions
     update_views();
@@ -874,9 +892,7 @@ Status GameRuntime::step_frame(double dt_seconds) {
     audio_.update(dt_seconds);
     vm_.flush_destroyed_instances();
 
-    if (vm_.heap().should_collect()) {
-        (void)vm_.collect_gc_cycles();
-    }
+    (void)vm_.step_gc();
 
     if (vm_.is_game_ended()) return end_game();
     if (vm_.consume_game_restart()) {
@@ -960,10 +976,47 @@ void GameRuntime::render_gms2_layer(const RoomLayer& layer, float vx, float vy, 
                 break;
             }
             const BackgroundAsset& bg = data_->backgrounds[static_cast<std::size_t>(layer.tile_background_id)];
-            if (bg.tile_width == 0u || bg.tile_height == 0u || bg.tile_columns == 0u) break;
-            for (std::uint32_t ty = 0; ty < layer.tile_map_height; ++ty) {
-                for (std::uint32_t tx = 0; tx < layer.tile_map_width; ++tx) {
-                    const std::size_t idx = static_cast<std::size_t>(ty) * layer.tile_map_width + tx;
+            if (bg.tile_width == 0u || bg.tile_height == 0u || bg.tile_columns == 0u ||
+                layer.tile_map_width == 0u || layer.tile_map_height == 0u || vw <= 0.0f || vh <= 0.0f) {
+                break;
+            }
+
+            // Convert view bounds to visible tile cell range, accounting for layer offset
+            // and clamping to map dimensions (matching official HTML5 yyRoom.js / WAD 15 DrawLayerTilemapElement).
+            const double tw = static_cast<double>(bg.tile_width);
+            const double th = static_cast<double>(bg.tile_height);
+            const double left = static_cast<double>(vx) - static_cast<double>(layer.x_offset);
+            const double right = static_cast<double>(vx + vw) - static_cast<double>(layer.x_offset);
+            const double top = static_cast<double>(vy) - static_cast<double>(layer.y_offset);
+            const double bottom = static_cast<double>(vy + vh) - static_cast<double>(layer.y_offset);
+
+            const std::int64_t map_w = static_cast<std::int64_t>(layer.tile_map_width);
+            const std::int64_t map_h = static_cast<std::int64_t>(layer.tile_map_height);
+            const std::int64_t min_tx_i = std::clamp<std::int64_t>(
+                static_cast<std::int64_t>(std::floor(left / tw)), 0, map_w);
+            const std::int64_t max_tx_i = std::clamp<std::int64_t>(
+                static_cast<std::int64_t>(std::floor((right + tw) / tw)), 0, map_w);
+            const std::int64_t min_ty_i = std::clamp<std::int64_t>(
+                static_cast<std::int64_t>(std::floor(top / th)), 0, map_h);
+            const std::int64_t max_ty_i = std::clamp<std::int64_t>(
+                static_cast<std::int64_t>(std::floor((bottom + th) / th)), 0, map_h);
+
+            if (min_tx_i >= max_tx_i || min_ty_i >= max_ty_i) {
+                break;
+            }
+
+            const std::uint32_t min_tx = static_cast<std::uint32_t>(min_tx_i);
+            const std::uint32_t max_tx = static_cast<std::uint32_t>(max_tx_i);
+            const std::uint32_t min_ty = static_cast<std::uint32_t>(min_ty_i);
+            const std::uint32_t max_ty = static_cast<std::uint32_t>(max_ty_i);
+            const std::int32_t x_off_i = static_cast<std::int32_t>(layer.x_offset);
+            const std::int32_t y_off_i = static_cast<std::int32_t>(layer.y_offset);
+
+            for (std::uint32_t ty = min_ty; ty < max_ty; ++ty) {
+                const std::size_t row_base = static_cast<std::size_t>(ty) * layer.tile_map_width;
+                if (row_base >= layer.tile_data.size()) break;
+                for (std::uint32_t tx = min_tx; tx < max_tx; ++tx) {
+                    const std::size_t idx = row_base + tx;
                     if (idx >= layer.tile_data.size()) break;
                     const std::uint32_t raw = layer.tile_data[idx];
                     const std::uint32_t tile_id = raw & 0x0007FFFFu;
@@ -972,8 +1025,8 @@ void GameRuntime::render_gms2_layer(const RoomLayer& layer, float vx, float vy, 
                     const std::uint32_t row = tile_id / bg.tile_columns;
                     RoomTile rt{};
                     rt.asset_id = layer.tile_background_id;
-                    rt.x = static_cast<std::int32_t>(tx * bg.tile_width) + static_cast<std::int32_t>(layer.x_offset);
-                    rt.y = static_cast<std::int32_t>(ty * bg.tile_height) + static_cast<std::int32_t>(layer.y_offset);
+                    rt.x = static_cast<std::int32_t>(tx * bg.tile_width) + x_off_i;
+                    rt.y = static_cast<std::int32_t>(ty * bg.tile_height) + y_off_i;
                     rt.src_x = static_cast<std::int32_t>(bg.border_x + col * (bg.tile_width + 2u * bg.border_x));
                     rt.src_y = static_cast<std::int32_t>(bg.border_y + row * (bg.tile_height + 2u * bg.border_y));
                     rt.width = static_cast<std::int32_t>(bg.tile_width);
@@ -993,9 +1046,6 @@ void GameRuntime::render_gms2_layer(const RoomLayer& layer, float vx, float vy, 
 
 void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
     if (renderer_ == nullptr || data_ == nullptr) return;
-    const std::int32_t ridx = vm_.current_room();
-    const RoomAsset* room = (ridx >= 0 && static_cast<std::size_t>(ridx) < data_->rooms.size())
-        ? &data_->rooms[static_cast<std::size_t>(ridx)] : nullptr;
 
     // 1. Background color clear
     if (bg_show_color_) {
@@ -1018,62 +1068,57 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
         }
     }
 
-    // 3. Build depth-sorted draw list combining GMS2 layers, GMS1 tiles, and active visible instances.
-    struct DrawItem {
-        double depth = 0.0;
-        std::size_t order = 0;
-        std::uint8_t kind = 0; // 0=layer, 1=tile, 2=instance
-        const void* ptr = nullptr;
-    };
-    std::vector<DrawItem> items;
-    std::size_t order = 0;
-
-    if (room != nullptr) {
-        for (const RoomLayer& layer : room->layers) {
-            if (layer.visible && layer.type != RoomLayerType::Instance && layer.type != RoomLayerType::Path) {
-                items.push_back(DrawItem{static_cast<double>(layer.depth), order++, 0u, &layer});
-            }
-        }
-        for (const RoomTile& tile : room->tiles) {
-            items.push_back(DrawItem{static_cast<double>(tile.depth), order++, 1u, &tile});
-        }
-    }
-
-    for (const auto& inst : vm_.instances()) {
-        if (inst && inst->active && !inst->destroyed && inst->visible) {
-            items.push_back(DrawItem{inst->depth, order++, 2u, inst.get()});
-        }
-    }
-
-    // Higher depth renders first (further behind); equal depth preserves creation order.
-    std::stable_sort(items.begin(), items.end(), [](const DrawItem& a, const DrawItem& b) {
-        if (a.depth != b.depth) return a.depth > b.depth;
-        return a.order < b.order;
-    });
-
-    // Draw Begin
+    // 3. Draw Begin (iterates maintained depth order without re-sorting).
     (void)vm_.perform_event_all(kEvDraw, kEvDrawBegin);
 
-    for (const DrawItem& it : items) {
-        if (it.kind == 0u) {
-            render_gms2_layer(*static_cast<const RoomLayer*>(it.ptr), vx, vy, vw, vh);
-        } else if (it.kind == 1u) {
-            renderer_->draw_room_tile(*static_cast<const RoomTile*>(it.ptr));
-        } else {
-            auto* inst = const_cast<InstanceObject*>(static_cast<const InstanceObject*>(it.ptr));
-            if (inst->destroyed || !inst->visible) continue;
-            if (vm_.has_event(inst->object_index, kEvDraw, kEvDrawNormal)) {
-                (void)vm_.perform_event_on_instance(inst, inst, kEvDraw, kEvDrawNormal);
-            } else {
-                draw_instance_self(*inst);
+    // 4. Linear O(N + M) merge of pre-sorted static room layers/tiles and maintained depth-ordered instances.
+    // Both sequences are ordered descending by depth; static items precede instances at equal depth.
+    const std::uint64_t draw_cutoff = vm_.advance_create_counter();
+    const auto& depth_insts = vm_.depth_ordered_instances();
+    std::size_t si = 0;
+    auto ii = depth_insts.begin();
+
+    auto advance_instance = [&]() {
+        while (ii != depth_insts.end()) {
+            InstanceObject* inst = *ii;
+            if (inst != nullptr && inst->active && !inst->destroyed && inst->visible &&
+                inst->create_counter <= draw_cutoff) {
+                break;
             }
+            ++ii;
+        }
+    };
+
+    advance_instance();
+    while (si < static_draw_items_.size() || ii != depth_insts.end()) {
+        const bool draw_static = (ii == depth_insts.end()) ||
+            (si < static_draw_items_.size() && static_draw_items_[si].depth >= (*ii)->current_depth);
+        if (draw_static) {
+            const StaticDrawItem& it = static_draw_items_[si++];
+            if (it.kind == 0u) {
+                render_gms2_layer(*static_cast<const RoomLayer*>(it.ptr), vx, vy, vw, vh);
+            } else {
+                renderer_->draw_room_tile(*static_cast<const RoomTile*>(it.ptr));
+            }
+        } else {
+            InstanceObject* inst = *ii;
+            ++ii;
+            if (inst != nullptr && inst->active && !inst->destroyed && inst->visible) {
+                const EffectiveEventHandler* draw_h = vm_.find_event_handler(inst->object_index, kEvDraw, kEvDrawNormal);
+                if (draw_h != nullptr) {
+                    (void)vm_.execute_event_handler(inst, inst, kEvDraw, kEvDrawNormal, *draw_h);
+                } else {
+                    draw_instance_self(*inst);
+                }
+            }
+            advance_instance();
         }
     }
 
-    // Draw End
+    // 5. Draw End
     (void)vm_.perform_event_all(kEvDraw, kEvDrawEnd);
 
-    // 4. Foreground GMS1 room backgrounds
+    // 6. Foreground GMS1 room backgrounds
     for (const ActiveBackground& bg : backgrounds_) {
         if (bg.visible && bg.foreground && bg.index >= 0) {
             renderer_->draw_background(
@@ -1094,6 +1139,8 @@ void GameRuntime::render_frame(int window_width, int window_height) {
     if (renderer_ == nullptr || !renderer_->is_initialized()) {
         return;
     }
+
+    vm_.update_active_lists();
 
     int app_w = 640, app_h = 480;
     compute_app_surface_size(app_w, app_h);
@@ -1142,13 +1189,424 @@ void GameRuntime::render_frame(int window_width, int window_height) {
     (void)vm_.perform_event_all(kEvDraw, kEvDrawGui);
     (void)vm_.perform_event_all(kEvDraw, kEvDrawGuiEnd);
 
+    // Apply any depth or activation changes queued during Draw events (WAD 15 StepRoom post-Draw UpdateActiveLists).
+    vm_.update_active_lists();
+
     renderer_->end_frame_and_present(window_width, window_height, true);
     update_room_mouse_coords(window_width, window_height);
 }
 
 // ---------------------------------------------------------------------------
-// Extra Runtime Built-in Variables (Views, Backgrounds, Input)
+// Extra Runtime Built-in Variables (Views, Backgrounds, Input — ID-bound)
 // ---------------------------------------------------------------------------
+
+void GameRuntime::register_runtime_builtin_vars() {
+    vm_.register_builtin_var("view_enabled",
+        [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_bool(rt->view_enabled_);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->view_enabled_ = val.as_bool();
+            return true;
+        });
+    vm_.register_builtin_var("view_current",
+        [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(static_cast<double>(rt->view_current_));
+            return true;
+        }, nullptr);
+    vm_.register_builtin_var("view_visible",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_bool(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].visible);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].visible = val.as_bool();
+            return true;
+        });
+    vm_.register_builtin_var("view_xview",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].view_x);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].view_x = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_yview",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].view_y);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].view_y = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_wview",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].view_w);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].view_w = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_hview",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].view_h);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].view_h = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_xport",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].port_x);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].port_x = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_yport",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].port_y);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].port_y = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_wport",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].port_w);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].port_w = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_hport",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].port_h);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].port_h = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_hborder",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].hborder);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].hborder = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_vborder",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].vborder);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].vborder = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_hspeed",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].hspeed);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].hspeed = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_vspeed",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].vspeed);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].vspeed = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("view_object",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(static_cast<double>(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].follow_object));
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].follow_object = val.as_int32();
+            return true;
+        });
+
+    auto get_bg_col = [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+        auto* rt = static_cast<GameRuntime*>(vm.user_data());
+        if (rt == nullptr) return false;
+        out = RValue::make_real(static_cast<double>(rt->bg_color_));
+        return true;
+    };
+    auto set_bg_col = [](Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) {
+        auto* rt = static_cast<GameRuntime*>(vm.user_data());
+        if (rt == nullptr) return false;
+        rt->bg_color_ = static_cast<std::uint32_t>(val.as_int32()) & 0x00FFFFFFu;
+        return true;
+    };
+    vm_.register_builtin_var("background_color", get_bg_col, set_bg_col);
+    vm_.register_builtin_var("background_colour", get_bg_col, set_bg_col);
+
+    auto get_bg_show = [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+        auto* rt = static_cast<GameRuntime*>(vm.user_data());
+        if (rt == nullptr) return false;
+        out = RValue::make_bool(rt->bg_show_color_);
+        return true;
+    };
+    auto set_bg_show = [](Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) {
+        auto* rt = static_cast<GameRuntime*>(vm.user_data());
+        if (rt == nullptr) return false;
+        rt->bg_show_color_ = val.as_bool();
+        return true;
+    };
+    vm_.register_builtin_var("background_showcolor", get_bg_show, set_bg_show);
+    vm_.register_builtin_var("background_showcolour", get_bg_show, set_bg_show);
+
+    vm_.register_builtin_var("background_visible",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_bool(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].visible);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].visible = val.as_bool();
+            return true;
+        });
+    vm_.register_builtin_var("background_foreground",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_bool(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].foreground);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].foreground = val.as_bool();
+            return true;
+        });
+    vm_.register_builtin_var("background_index",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(static_cast<double>(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].index));
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].index = val.as_int32();
+            return true;
+        });
+    vm_.register_builtin_var("background_x",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].x);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].x = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("background_y",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].y);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].y = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("background_htiled",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_bool(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].tile_x);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].tile_x = val.as_bool();
+            return true;
+        });
+    vm_.register_builtin_var("background_vtiled",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_bool(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].tile_y);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].tile_y = val.as_bool();
+            return true;
+        });
+    vm_.register_builtin_var("background_hspeed",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].hspeed);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].hspeed = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("background_vspeed",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].vspeed);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].vspeed = val.as_real();
+            return true;
+        });
+    vm_.register_builtin_var("background_alpha",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].alpha);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->backgrounds_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].alpha = val.as_real();
+            return true;
+        });
+
+    vm_.register_builtin_var("mouse_x",
+        [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->input_.room_mouse_x());
+            return true;
+        }, nullptr);
+    vm_.register_builtin_var("mouse_y",
+        [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(rt->input_.room_mouse_y());
+            return true;
+        }, nullptr);
+    vm_.register_builtin_var("keyboard_key",
+        [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(static_cast<double>(rt->input_.keyboard_key()));
+            return true;
+        }, nullptr);
+    vm_.register_builtin_var("keyboard_lastkey",
+        [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_real(static_cast<double>(rt->input_.keyboard_lastkey()));
+            return true;
+        }, nullptr);
+    vm_.register_builtin_var("room_caption",
+        [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            out = RValue::make_string(rt->room_caption_);
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (rt == nullptr) return false;
+            rt->set_room_caption(val.to_gml_string());
+            return true;
+        });
+}
 
 bool GameRuntime::extra_builtin_read(
     void* ud,

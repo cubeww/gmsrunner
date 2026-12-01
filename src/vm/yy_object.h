@@ -5,9 +5,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace gms {
@@ -39,7 +41,18 @@ public:
     YYObjectBase* prototype() const noexcept { return prototype_; }
     void set_prototype(YYObjectBase* proto) noexcept;
 
-    // Own dynamic variable table (preserves insertion order for struct_get_names).
+    // Own dynamic variable table (keyed by interned numeric ID; preserves insertion order for struct_get_names).
+    static constexpr std::uint32_t kInvalidVarId = 0xFFFFFFFFu;
+
+    bool has_own_var_id(std::uint32_t var_id) const noexcept;
+    bool has_var_id(std::uint32_t var_id) const noexcept;
+    const RValue* find_own_var_id(std::uint32_t var_id) const noexcept;
+    const RValue* find_var_id(std::uint32_t var_id) const noexcept;
+    RValue* find_own_var_mut_id(std::uint32_t var_id) noexcept;
+    RValue& get_or_create_var_id(std::uint32_t var_id);
+    void set_var_id(std::uint32_t var_id, RValue value);
+    bool remove_var_id(std::uint32_t var_id);
+
     bool has_own_var(std::string_view name) const;
     bool has_var(std::string_view name) const;
     const RValue* find_own_var(std::string_view name) const;
@@ -49,15 +62,20 @@ public:
     void set_var(std::string_view name, RValue value);
     bool remove_var(std::string_view name);
 
-    const std::vector<std::string>& var_names() const noexcept { return var_order_; }
+    const std::vector<std::uint32_t>& var_order_ids() const noexcept { return var_order_; }
+    std::size_t var_count() const noexcept { return var_order_.size(); }
+    std::vector<std::string> var_names() const;
 
-    virtual void trace_references(std::vector<YYObjectBase*>& obj_worklist, std::vector<RefArray*>& arr_worklist) const;
+    virtual void trace_references(GcHeap& heap) const;
     virtual void clear_references() noexcept;
 
     // GC bookkeeping
+    static constexpr std::size_t kNotInWorklist = static_cast<std::size_t>(-1);
     GcHeap* gc_heap() const noexcept { return heap_; }
     std::size_t gc_index = 0;
-    bool gc_marked = false;
+    std::size_t gc_worklist_idx = kNotInWorklist;
+    std::uint32_t gc_mark_epoch = 0;
+    std::uint8_t gc_gen = 0;
     bool gc_releasing = false;
 
 protected:
@@ -67,8 +85,8 @@ protected:
     bool pinned_ = false;
     YYObjectBase* prototype_ = nullptr;
 
-    std::unordered_map<std::string, RValue> vars_;
-    std::vector<std::string> var_order_;
+    std::unordered_map<std::uint32_t, RValue> vars_;
+    std::vector<std::uint32_t> var_order_;
 };
 
 class StructObject final : public YYObjectBase {
@@ -100,11 +118,19 @@ public:
     YYObjectBase* bound_self() const noexcept { return bound_self_; }
     void set_bound_self(YYObjectBase* self_obj) noexcept;
 
-    void trace_references(std::vector<YYObjectBase*>& obj_worklist, std::vector<RefArray*>& arr_worklist) const override;
+    void trace_references(GcHeap& heap) const override;
     void clear_references() noexcept override;
 
 private:
     YYObjectBase* bound_self_ = nullptr;
+};
+
+struct InstanceBBox {
+    double left = 0.0;
+    double top = 0.0;
+    double right = 0.0;
+    double bottom = 0.0;
+    bool valid = false;
 };
 
 class InstanceObject final : public YYObjectBase {
@@ -131,6 +157,7 @@ public:
     double gravity_direction = 270.0;
     double friction = 0.0;
     double depth = 0.0;
+    double current_depth = 0.0;
 
     std::int32_t sprite_index = -1;
     std::int32_t mask_index = -1;
@@ -151,13 +178,32 @@ public:
     bool mouse_hovering = false;
 
     std::array<double, 12> alarm{};
+
+    // Event creation cutoff & intrusive active/object/depth list bookkeeping (WAD 15 runner model).
+    std::uint64_t create_counter = 0;
+    bool depth_change_queued = false;
+    bool active_change_queued = false;
+    bool in_depth_list = false;
+    std::list<InstanceObject*>::iterator depth_list_it{};
+    bool in_object_lists = false;
+    std::list<InstanceObject*>::iterator direct_list_it{};
+    std::vector<std::pair<std::int32_t, std::list<InstanceObject*>::iterator>> recursive_list_iters;
+    bool in_collidable_list = false;
+    std::list<InstanceObject*>::iterator collidable_list_it{};
+
+    // Cached collision bounding box (invalidated on x/y/sprite/mask/scale/angle change).
+    mutable InstanceBBox cached_bbox{};
+    mutable bool bbox_dirty = true;
+    void mark_bbox_dirty() const noexcept { bbox_dirty = true; }
 };
 
-// Hybrid Reference-Counting + Mark-and-Sweep Cycle Collector.
+// Hybrid Reference-Counting + Generational Frame-Budgeted Incremental Cycle Collector.
 // Acyclic objects/arrays are freed deterministically on ref_count == 0;
-// cyclic graphs are reclaimed by collect_cycles().
+// cyclic graphs are reclaimed incrementally across frames within a configurable time budget.
 class GcHeap {
 public:
+    static constexpr std::size_t kNumGenerations = 5u;
+
     GcHeap() = default;
     ~GcHeap();
 
@@ -179,24 +225,116 @@ public:
         std::vector<const RValue*> values;
     };
 
-    // Marks reachable objects/arrays from roots and breaks & frees unreachable cycles.
-    // Returns number of cyclic nodes reclaimed.
+    struct GcStats {
+        bool did_gc = false;
+        std::size_t objects_touched = 0;
+        std::size_t objects_collected = 0;
+        std::uint64_t traversal_time_us = 0;
+        std::uint64_t collection_time_us = 0;
+        std::uint64_t gc_frame = 0;
+        std::int32_t generation_collected = 0;
+        std::array<std::size_t, kNumGenerations> num_objects_in_generation{};
+    };
+
+    // Marks reachable objects/arrays from roots and reclaims unreachable cycles synchronously.
     std::size_t collect_cycles(const GcRoots& roots);
-    bool should_collect() const noexcept { return allocs_since_gc_ >= gc_threshold_; }
+    // Advances incremental generational cyclic GC within target_frame_time_us_ budget.
+    std::size_t step_collect(const GcRoots& roots);
+
+    [[nodiscard]] bool should_step_gc() const noexcept {
+        return gc_phase_ != GcPhase::Idle || force_full_gc_ || (gc_enabled_ && allocs_since_gc_ >= gc_threshold_);
+    }
+    [[nodiscard]] bool should_collect() const noexcept { return should_step_gc(); }
     void set_gc_threshold(std::size_t threshold) noexcept { gc_threshold_ = threshold; }
+
+    // WAD 17 GC configuration & telemetry API (gc_collect / gc_enable / gc_target_frame_time / gc_get_stats)
+    void request_full_collect() noexcept { force_full_gc_ = true; next_gen_to_collect_ = kNumGenerations - 1u; }
+    void set_enabled(bool enabled) noexcept { gc_enabled_ = enabled; }
+    [[nodiscard]] bool is_enabled() const noexcept { return gc_enabled_; }
+    void set_target_frame_time_us(std::int64_t us) noexcept { target_frame_time_us_ = us; }
+    [[nodiscard]] std::int64_t target_frame_time_us() const noexcept { return target_frame_time_us_; }
+    [[nodiscard]] GcStats stats() const noexcept;
+
+    // Incremental marking & tri-color write barriers (called from RValue / YYObjectBase mutators).
+    [[nodiscard]] bool is_marking() const noexcept { return gc_phase_ == GcPhase::Marking; }
+    void mark_object(YYObjectBase* obj) noexcept;
+    void mark_array(RefArray* arr) noexcept;
+    void mark_value(const RValue* rv) noexcept;
+    void write_barrier_object(YYObjectBase* obj) noexcept {
+        if (gc_phase_ == GcPhase::Marking) {
+            mark_object(obj);
+        }
+    }
+    void write_barrier_array(RefArray* arr) noexcept {
+        if (gc_phase_ == GcPhase::Marking) {
+            mark_array(arr);
+        }
+    }
 
     std::size_t live_objects() const noexcept { return objects_.size(); }
     std::size_t live_arrays() const noexcept { return arrays_.size(); }
 
+    // Interned variable name table (numeric ID <-> string for reflection & diagnostics).
+    std::uint32_t intern_var_name(std::string_view name);
+    std::uint32_t find_var_name(std::string_view name) const noexcept;
+    const std::string& var_name_by_id(std::uint32_t id) const noexcept;
+
 private:
+    enum class GcPhase : std::uint8_t {
+        Idle = 0,
+        Marking = 1,
+        BreakingCycles = 2,
+        Deleting = 3,
+    };
+
+    struct TransparentStringHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+        std::size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+
     void track_object(YYObjectBase* obj);
     void track_array(RefArray* arr);
+    void begin_cycle(const GcRoots& roots, bool force_full);
+    void mark_roots(const GcRoots& roots, bool include_older_generations) noexcept;
+    void finish_marking_and_partition();
+    void complete_cycle();
 
     std::vector<YYObjectBase*> objects_;
     std::vector<RefArray*> arrays_;
+    std::array<std::size_t, kNumGenerations> gen_counts_{};
+    std::vector<std::string> var_names_;
+    std::unordered_map<std::string, std::uint32_t, TransparentStringHash, std::equal_to<>> var_name_to_id_;
+
     std::size_t allocs_since_gc_ = 0;
     std::size_t gc_threshold_ = 2048u;
+    bool gc_enabled_ = true;
+    bool force_full_gc_ = false;
+    bool synchronous_cycle_ = false;
+    std::int64_t target_frame_time_us_ = 100; // WAD 17 default 100us incremental frame budget
     bool shutting_down_ = false;
+
+    // Incremental state across frames
+    GcPhase gc_phase_ = GcPhase::Idle;
+    std::uint32_t mark_epoch_ = 0;
+    std::size_t active_target_gen_ = 0;
+    std::size_t next_gen_to_collect_ = 0;
+    std::uint64_t gc_frame_ = 0;
+
+    std::vector<YYObjectBase*> obj_worklist_;
+    std::vector<RefArray*> arr_worklist_;
+    std::vector<YYObjectBase*> pending_free_objs_;
+    std::vector<RefArray*> pending_free_arrs_;
+    std::size_t break_obj_idx_ = 0;
+    std::size_t break_arr_idx_ = 0;
+    std::size_t del_obj_idx_ = 0;
+    std::size_t del_arr_idx_ = 0;
+
+    std::size_t cycle_touched_ = 0;
+    std::size_t cycle_collected_ = 0;
+    std::uint64_t cycle_traversal_us_ = 0;
+    std::uint64_t cycle_collection_us_ = 0;
+    GcStats last_stats_{};
 };
 
 } // namespace gms

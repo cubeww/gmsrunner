@@ -20,9 +20,11 @@ constexpr std::int32_t kEvAlarm = 2;
 constexpr std::int32_t kEvStep = 3;
 constexpr std::int32_t kEvCollision = 4;
 constexpr std::int32_t kEvKeyboard = 5;
+constexpr std::int32_t kEvMouse = 6;
 constexpr std::int32_t kEvOther = 7;
 constexpr std::int32_t kEvDraw = 8;
 constexpr std::int32_t kEvKeyPress = 9;
+constexpr std::int32_t kEvKeyRelease = 10;
 constexpr std::int32_t kEvCleanUp = 12;
 constexpr std::int32_t kEvPreCreate = 14;
 
@@ -30,12 +32,21 @@ constexpr std::int32_t kEvStepNormal = 0;
 constexpr std::int32_t kEvStepBegin = 1;
 constexpr std::int32_t kEvStepEnd = 2;
 
+constexpr std::int32_t kEvOtherOutsideRoom = 0;
+constexpr std::int32_t kEvOtherIntersectBoundary = 1;
 constexpr std::int32_t kEvOtherGameStart = 2;
 constexpr std::int32_t kEvOtherGameEnd = 3;
 constexpr std::int32_t kEvOtherRoomStart = 4;
 constexpr std::int32_t kEvOtherRoomEnd = 5;
 constexpr std::int32_t kEvOtherNoMoreLives = 6;
 constexpr std::int32_t kEvOtherNoMoreHealth = 9;
+
+constexpr double kPi = 3.14159265358979323846;
+
+constexpr std::uint64_t make_event_key(std::int32_t event_type, std::int32_t subtype) noexcept {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(event_type)) << 32u) |
+           static_cast<std::uint64_t>(static_cast<std::uint32_t>(subtype));
+}
 
 constexpr std::int32_t kVkAnyKey = 1;
 
@@ -54,46 +65,139 @@ constexpr std::uint8_t kRefArray = 0x00u;
 constexpr std::uint8_t kRefStackTop = 0x80u;
 constexpr std::uint8_t kRefRoomInstance = 0xE0u;
 
-int parse_argument_index(std::string_view name) noexcept {
-    if (!name.starts_with("argument") || name.size() <= 8u) {
-        return -1;
-    }
-    const std::string_view suffix = name.substr(8u);
-    if (suffix == "_count") {
-        return -2;
-    }
-    int val = 0;
-    for (char c : suffix) {
-        if (c < '0' || c > '9') {
-            return -1;
-        }
-        val = val * 10 + (c - '0');
-    }
-    return (val >= 0 && val <= 15) ? val : -1;
-}
-
 } // namespace
 
 Vm::Vm() {
     global_.set_pinned(true);
+    stack_.reserve(512u);
+    locals_stack_.reserve(1024u);
+    frame_args_stack_.reserve(256u);
     debug_cb_ = [](std::string_view msg) {
         std::printf("%.*s\n", static_cast<int>(msg.size()), msg.data());
     };
 }
 
 Vm::~Vm() {
+    clear_program_state();
+}
+
+void Vm::clear_program_state() {
     frames_.clear();
     env_stack_.clear();
     stack_.clear();
+    locals_stack_.clear();
+    frame_args_stack_.clear();
+    builtin_arg_pool_.clear();
+    builtin_arg_depth_ = 0u;
     current_exception_ = RValue::make_undefined();
     clear_all_instances();
     global_.clear_references();
+    for (StaticObject* scope : static_scopes_) {
+        if (scope != nullptr) {
+            scope->set_pinned(false);
+            scope->release();
+        }
+    }
+    static_scopes_.clear();
     for (RefString* s : interned_strings_) {
         if (s != nullptr) {
             s->release();
         }
     }
     interned_strings_.clear();
+}
+
+std::int32_t Vm::register_builtin_var(
+    std::string_view name,
+    BuiltinVarGetFn get_fn,
+    BuiltinVarSetFn set_fn,
+    bool is_instance_var) {
+    const std::string key(name);
+    std::int32_t id = -1;
+    if (const auto it = builtin_var_name_to_id_.find(key); it != builtin_var_name_to_id_.end()) {
+        id = it->second;
+        BuiltinVarEntry& e = builtin_vars_[static_cast<std::size_t>(id)];
+        e.get_fn = get_fn;
+        e.set_fn = set_fn;
+        e.is_instance_var = is_instance_var;
+    } else {
+        id = static_cast<std::int32_t>(builtin_vars_.size());
+        builtin_vars_.push_back(BuiltinVarEntry{key, get_fn, set_fn, is_instance_var});
+        builtin_var_name_to_id_.emplace(key, id);
+    }
+
+    for (LinkedVarSymbol& sym : program_.var_symbols) {
+        if (sym.name == name) {
+            sym.builtin_var_id = id;
+        }
+    }
+    return id;
+}
+
+void Vm::rebind_var_symbols() {
+    for (LinkedVarSymbol& sym : program_.var_symbols) {
+        sym.name_id = heap_.intern_var_name(sym.name);
+        if (const auto it = builtin_var_name_to_id_.find(sym.name); it != builtin_var_name_to_id_.end()) {
+            sym.builtin_var_id = it->second;
+        } else {
+            sym.builtin_var_id = -1;
+        }
+    }
+    for (LinkedFuncSymbol& fsym : program_.func_symbols) {
+        fsym.name_id = heap_.intern_var_name(fsym.name);
+    }
+}
+
+RValue& Vm::ensure_current_arg_slot(std::size_t index) {
+    CallFrame& cf = frames_.back();
+    if (index >= cf.arg_count) {
+        const std::size_t new_count = index + 1u;
+        const std::size_t add = new_count - cf.arg_count;
+        // Current frame is always at the top of frames_, so frame_args_stack_ ends at cf.arg_base + cf.arg_count.
+        frame_args_stack_.resize(cf.arg_base + new_count, RValue::make_undefined());
+        cf.arg_count += add;
+    }
+    return frame_args_stack_[cf.arg_base + index];
+}
+
+Vm::ScopedArgBuffer::ScopedArgBuffer(Vm& v, std::size_t argc) : vm(v) {
+    if (argc == 0u) {
+        return;
+    }
+    const std::size_t depth = vm.builtin_arg_depth_++;
+    if (depth >= vm.builtin_arg_pool_.size()) {
+        vm.builtin_arg_pool_.resize(depth + 1u);
+    }
+    buf = &vm.builtin_arg_pool_[depth];
+    buf->clear();
+    if (buf->capacity() < argc) {
+        buf->reserve(argc);
+    }
+    vm.pop_args_into_vector(argc, *buf);
+}
+
+Vm::ScopedArgBuffer::~ScopedArgBuffer() {
+    if (buf != nullptr) {
+        buf->clear();
+        if (vm.builtin_arg_depth_ > 0u) {
+            --vm.builtin_arg_depth_;
+        }
+    }
+}
+
+void Vm::pop_args_into_vector(std::size_t argc, std::vector<RValue>& dst) {
+    if (argc == 0u) {
+        return;
+    }
+    const std::size_t n = stack_.size();
+    const std::size_t take = std::min(argc, n);
+    for (std::size_t i = 0; i < take; ++i) {
+        dst.push_back(std::move(stack_[n - 1u - i]));
+    }
+    stack_.resize(n - take);
+    for (std::size_t i = take; i < argc; ++i) {
+        dst.push_back(RValue::make_undefined());
+    }
 }
 
 void Vm::register_builtin(std::string_view name, BuiltinFn fn) {
@@ -132,21 +236,30 @@ void Vm::emit_debug_message(std::string_view msg) {
 }
 
 Status Vm::init(const GameData& data) {
-    data_ = &data;
-
     auto linked = link_bytecode(data);
     if (!linked) {
         return linked.error();
     }
+    if (data_ != nullptr) {
+        // Detach the previous world's instances before replacing their object lists.
+        clear_program_state();
+        current_create_counter_ = 0u;
+        current_array_owner_ = 0;
+        saved_array_container_ = nullptr;
+        current_array_container_ = nullptr;
+        unwinding_exception_ = false;
+        exception_pending_dispatch_ = false;
+        unhandled_exception_ = false;
+        unhandled_error_message_.clear();
+        held_keys_.clear();
+        queued_key_presses_.clear();
+        room_persistent_ = false;
+        math_epsilon_ = kDefaultMathEpsilon;
+    }
+    data_ = &data;
     program_ = std::move(linked.value());
 
     // Intern all STRG entries for zero-allocation PushImmString.
-    for (RefString* s : interned_strings_) {
-        if (s != nullptr) {
-            s->release();
-        }
-    }
-    interned_strings_.clear();
     interned_strings_.reserve(data.strings.size());
     for (const std::string& str : data.strings) {
         RefString* rs = RefString::create(str);
@@ -160,9 +273,12 @@ Status Vm::init(const GameData& data) {
     for (std::size_t i = 0; i < data.objects.size(); ++i) {
         object_parent_[i] = data.objects[i].parent_id;
     }
+    build_object_runtime_tables();
 
+    register_core_builtin_vars();
     register_core_builtins(*this);
     rebind_func_builtins();
+    rebind_var_symbols();
 
     room_speed_ = (data.gen8.game_speed_fps > 0.0f) ? static_cast<double>(data.gen8.game_speed_fps) : 60.0;
     room_width_ = static_cast<double>(data.gen8.default_window_width);
@@ -245,9 +361,13 @@ Status Vm::leave_room(bool ending_game) {
         }
     }
     for (std::size_t i = departing_count; i < instances_.size(); ++i) {
+        if (instances_[i]->active && !instances_[i]->destroyed && active_instance_count_ > 0u) {
+            --active_instance_count_;
+        }
         instances_[i]->active = false;
         instances_[i]->destroyed = true;
     }
+    update_active_lists();
     flush_destroyed_instances();
     return Status::ok_result();
 }
@@ -301,6 +421,7 @@ Status Vm::load_room(std::int32_t room_index) {
             inst->image_xscale = static_cast<double>(ri.scale_x);
             inst->image_yscale = static_cast<double>(ri.scale_y);
             inst->image_angle = static_cast<double>(ri.rotation);
+            inst->mark_bbox_dirty();
             inst->image_blend = ri.color & 0x00FFFFFFu;
             inst->image_alpha = static_cast<double>((ri.color >> 24u) & 0xFFu) / 255.0;
             if (ri.image_index >= 0) {
@@ -353,11 +474,13 @@ Status Vm::load_room(std::int32_t room_index) {
     }
 
     // Fire Game Start once on the first room.
+    update_active_lists();
     if (!first_room_loaded_) {
         first_room_loaded_ = true;
         if (const Status s = perform_event_all(kEvOther, kEvOtherGameStart); !s) {
             return s;
         }
+        update_active_lists();
     }
 
     // Room creation code
@@ -365,6 +488,7 @@ Status Vm::load_room(std::int32_t room_index) {
         static_cast<std::size_t>(room.creation_code_id) < program_.code_entries.size()) {
         const auto r = execute_code(static_cast<std::uint32_t>(room.creation_code_id), &global_, &global_);
         if (!r) return r.error();
+        update_active_lists();
     }
 
     // Room Start
@@ -372,6 +496,7 @@ Status Vm::load_room(std::int32_t room_index) {
         return s;
     }
 
+    update_active_lists();
     flush_destroyed_instances();
     return game_ended_ ? end_game() : Status::ok_result();
 }
@@ -391,18 +516,17 @@ Status Vm::step_frame() {
 
     // Begin Step
     if (const Status s = perform_event_all(kEvStep, kEvStepBegin); !s) return s;
+    update_active_lists();
 
     // Alarms
     {
-        std::vector<InstanceObject*> snapshot;
-        snapshot.reserve(instances_.size());
-        for (auto& inst : instances_) {
-            if (inst && inst->active && !inst->destroyed) {
-                snapshot.push_back(inst.get());
+        const std::uint64_t cutoff = current_create_counter_++;
+        const std::size_t count = instances_.size();
+        for (std::size_t i = 0; i < count && i < instances_.size(); ++i) {
+            InstanceObject* inst = instances_[i].get();
+            if (inst == nullptr || !inst->active || inst->destroyed || inst->create_counter > cutoff) {
+                continue;
             }
-        }
-        for (InstanceObject* inst : snapshot) {
-            if (inst->destroyed) continue;
             for (std::size_t a = 0; a < inst->alarm.size(); ++a) {
                 if (inst->alarm[a] >= 0.0) {
                     inst->alarm[a] -= 1.0;
@@ -413,11 +537,13 @@ Status Vm::step_frame() {
                             !s) {
                             return s;
                         }
+                        if (inst->destroyed) break;
                     }
                 }
             }
         }
     }
+    update_active_lists();
 
     // Injected key presses (KeyPress event + vk_anykey)
     if (!queued_key_presses_.empty()) {
@@ -429,6 +555,7 @@ Status Vm::step_frame() {
                 if (const Status s = perform_event_all(kEvKeyPress, kVkAnyKey); !s) return s;
             }
         }
+        update_active_lists();
     }
 
     // Held keys (Keyboard event)
@@ -437,10 +564,12 @@ Status Vm::step_frame() {
             if (const Status s = perform_event_all(kEvKeyboard, vk); !s) return s;
         }
         if (const Status s = perform_event_all(kEvKeyboard, kVkAnyKey); !s) return s;
+        update_active_lists();
     }
 
     // Normal Step
     if (const Status s = perform_event_all(kEvStep, kEvStepNormal); !s) return s;
+    update_active_lists();
 
     // Basic motion integration
     for (auto& inst : instances_) {
@@ -450,32 +579,35 @@ Status Vm::step_frame() {
                     ? 0.0
                     : (inst->speed - std::copysign(inst->friction, inst->speed));
                 inst->speed = ns;
-                const double rad = inst->direction * 3.14159265358979323846 / 180.0;
+                const double rad = inst->direction * kPi / 180.0;
                 inst->hspeed = inst->speed * std::cos(rad);
                 inst->vspeed = -inst->speed * std::sin(rad);
             }
             if (inst->gravity != 0.0) {
-                const double rad = inst->gravity_direction * 3.14159265358979323846 / 180.0;
+                const double rad = inst->gravity_direction * kPi / 180.0;
                 inst->hspeed += inst->gravity * std::cos(rad);
                 inst->vspeed -= inst->gravity * std::sin(rad);
                 inst->speed = std::hypot(inst->hspeed, inst->vspeed);
             }
-            inst->x += inst->hspeed;
-            inst->y += inst->vspeed;
+            if (inst->hspeed != 0.0 || inst->vspeed != 0.0) {
+                inst->x += inst->hspeed;
+                inst->y += inst->vspeed;
+                inst->mark_bbox_dirty();
+            }
         }
     }
 
     // Bbox collision events
     dispatch_collisions();
+    update_active_lists();
 
     // End Step
     if (const Status s = perform_event_all(kEvStep, kEvStepEnd); !s) return s;
+    update_active_lists();
 
     flush_destroyed_instances();
 
-    if (heap_.should_collect()) {
-        collect_gc_cycles();
-    }
+    (void)step_gc();
 
     if (game_ended_) return end_game();
     if (pending_room_goto_ >= 0) {
@@ -504,8 +636,249 @@ bool Vm::is_key_down(std::int32_t vk) const {
 }
 
 // ---------------------------------------------------------------------------
-// Instance & Event Helpers
+// Object Runtime Tables, Intrusive Lists, & Event Dispatch
 // ---------------------------------------------------------------------------
+
+void Vm::build_object_runtime_tables() {
+    object_info_.clear();
+    event_objects_.clear();
+    for (auto& list : step_event_objects_) {
+        list.clear();
+    }
+    has_any_per_instance_mouse_events_ = false;
+    has_any_outside_or_boundary_events_ = false;
+
+    if (data_ == nullptr) {
+        return;
+    }
+
+    const std::size_t n = data_->objects.size();
+    object_info_.resize(n);
+
+    for (std::size_t i = 0; i < n; ++i) {
+        ObjectRuntimeInfo& info = object_info_[i];
+        info.parent_id = data_->objects[i].parent_id;
+
+        // Build ancestor chain [self, parent, grandparent, ...], cycle-safe.
+        std::int32_t cur = static_cast<std::int32_t>(i);
+        int depth = 0;
+        while (cur >= 0 && static_cast<std::size_t>(cur) < n && depth < 64) {
+            if (std::find(info.ancestors.begin(), info.ancestors.end(), cur) != info.ancestors.end()) {
+                break;
+            }
+            info.ancestors.push_back(cur);
+            cur = data_->objects[static_cast<std::size_t>(cur)].parent_id;
+            ++depth;
+        }
+
+        // Precompute effective event handlers along the inheritance chain.
+        // First object in ancestor order defining (etype, subtype) wins (even if empty, matching GM).
+        std::unordered_set<std::uint64_t> seen_events;
+        for (std::int32_t anc : info.ancestors) {
+            const ObjectAsset& oa = data_->objects[static_cast<std::size_t>(anc)];
+            for (std::size_t et = 0; et < oa.events.size(); ++et) {
+                for (const EventEntry& ev : oa.events[et]) {
+                    const std::int32_t etype = static_cast<std::int32_t>(et);
+                    const std::int32_t subtype = static_cast<std::int32_t>(ev.subtype);
+                    const std::uint64_t key = make_event_key(etype, subtype);
+                    if (!seen_events.insert(key).second) {
+                        continue;
+                    }
+                    EffectiveEventHandler handler{};
+                    handler.owner_obj = anc;
+                    for (const EventAction& act : ev.actions) {
+                        if (act.code_id >= 0) {
+                            handler.code_ids.push_back(act.code_id);
+                        }
+                    }
+                    if (!handler.code_ids.empty()) {
+                        info.effective_events.emplace(key, std::move(handler));
+                    }
+                }
+            }
+        }
+
+        // Populate fast lookup tables from effective events.
+        for (const auto& [key, handler] : info.effective_events) {
+            const std::int32_t etype = static_cast<std::int32_t>(static_cast<std::uint32_t>(key >> 32u));
+            const std::int32_t subtype = static_cast<std::int32_t>(static_cast<std::uint32_t>(key & 0xFFFFFFFFu));
+            const std::int32_t obj_idx = static_cast<std::int32_t>(i);
+            event_objects_[key].push_back(obj_idx);
+
+            if (etype == kEvStep && subtype >= 0 && subtype < 3) {
+                step_event_objects_[static_cast<std::size_t>(subtype)].push_back(obj_idx);
+            } else if (etype == kEvCollision) {
+                info.collision_targets.push_back(subtype);
+            } else if (etype == kEvDraw && subtype == 0) {
+                info.draw_normal_handler = &handler;
+            } else if (etype == kEvMouse && subtype >= 0 && subtype <= 11) {
+                info.has_per_instance_mouse_events = true;
+                has_any_per_instance_mouse_events_ = true;
+            } else if (etype == kEvOther && subtype == kEvOtherOutsideRoom) {
+                info.has_outside_room_event = true;
+                has_any_outside_or_boundary_events_ = true;
+            } else if (etype == kEvOther && subtype == kEvOtherIntersectBoundary) {
+                info.has_intersect_boundary_event = true;
+                has_any_outside_or_boundary_events_ = true;
+            }
+        }
+
+        std::sort(info.collision_targets.begin(), info.collision_targets.end());
+    }
+}
+
+const ObjectRuntimeInfo* Vm::object_info(std::int32_t object_index) const noexcept {
+    if (object_index < 0 || static_cast<std::size_t>(object_index) >= object_info_.size()) {
+        return nullptr;
+    }
+    return &object_info_[static_cast<std::size_t>(object_index)];
+}
+
+void Vm::link_instance_to_object_lists(InstanceObject* inst) {
+    if (inst == nullptr || inst->in_object_lists) {
+        return;
+    }
+    if (inst->object_index < 0 || static_cast<std::size_t>(inst->object_index) >= object_info_.size()) {
+        return;
+    }
+    ObjectRuntimeInfo& info = object_info_[static_cast<std::size_t>(inst->object_index)];
+    info.direct_instances.push_back(inst);
+    inst->direct_list_it = std::prev(info.direct_instances.end());
+
+    inst->recursive_list_iters.clear();
+    inst->recursive_list_iters.reserve(info.ancestors.size());
+    for (std::int32_t anc : info.ancestors) {
+        auto& rlist = object_info_[static_cast<std::size_t>(anc)].recursive_instances;
+        rlist.push_back(inst);
+        inst->recursive_list_iters.emplace_back(anc, std::prev(rlist.end()));
+    }
+    inst->in_object_lists = true;
+
+    if (!info.collision_targets.empty() && !inst->in_collidable_list) {
+        collidable_instances_.push_back(inst);
+        inst->collidable_list_it = std::prev(collidable_instances_.end());
+        inst->in_collidable_list = true;
+    }
+}
+
+void Vm::unlink_instance_from_object_lists(InstanceObject* inst) {
+    if (inst == nullptr) {
+        return;
+    }
+    if (inst->in_object_lists) {
+        if (inst->object_index >= 0 && static_cast<std::size_t>(inst->object_index) < object_info_.size()) {
+            object_info_[static_cast<std::size_t>(inst->object_index)].direct_instances.erase(inst->direct_list_it);
+        }
+        for (const auto& [anc, it] : inst->recursive_list_iters) {
+            if (anc >= 0 && static_cast<std::size_t>(anc) < object_info_.size()) {
+                object_info_[static_cast<std::size_t>(anc)].recursive_instances.erase(it);
+            }
+        }
+        inst->recursive_list_iters.clear();
+        inst->in_object_lists = false;
+    }
+    if (inst->in_collidable_list) {
+        collidable_instances_.erase(inst->collidable_list_it);
+        inst->in_collidable_list = false;
+    }
+}
+
+void Vm::link_instance_to_depth_list(InstanceObject* inst) {
+    if (inst == nullptr || inst->in_depth_list) {
+        return;
+    }
+    const double d = inst->depth;
+    // Maintain descending depth order (higher depth first), preserving creation order for ties.
+    auto it = depth_ordered_active_.end();
+    while (it != depth_ordered_active_.begin()) {
+        auto prev = std::prev(it);
+        if ((*prev)->current_depth >= d) {
+            break;
+        }
+        it = prev;
+    }
+    inst->current_depth = d;
+    inst->depth_list_it = depth_ordered_active_.insert(it, inst);
+    inst->in_depth_list = true;
+}
+
+void Vm::unlink_instance_from_depth_list(InstanceObject* inst) {
+    if (inst == nullptr || !inst->in_depth_list) {
+        return;
+    }
+    depth_ordered_active_.erase(inst->depth_list_it);
+    inst->in_depth_list = false;
+}
+
+void Vm::unlink_instance_from_all_lists(InstanceObject* inst) {
+    unlink_instance_from_object_lists(inst);
+    unlink_instance_from_depth_list(inst);
+}
+
+void Vm::set_instance_depth(InstanceObject* inst, double new_depth) {
+    if (inst == nullptr) {
+        return;
+    }
+    inst->depth = new_depth;
+    if (!inst->destroyed && inst->in_depth_list && inst->depth != inst->current_depth && !inst->depth_change_queued) {
+        inst->depth_change_queued = true;
+        pending_depth_changes_.push_back(inst);
+    }
+}
+
+void Vm::set_instance_active(InstanceObject* inst, bool active) {
+    if (inst == nullptr || inst->destroyed) {
+        return;
+    }
+    if (inst->active == active) {
+        return;
+    }
+    inst->active = active;
+    if (active) {
+        ++active_instance_count_;
+    } else if (active_instance_count_ > 0u) {
+        --active_instance_count_;
+    }
+    if (!inst->active_change_queued) {
+        inst->active_change_queued = true;
+        pending_active_changes_.push_back(inst);
+    }
+}
+
+void Vm::update_active_lists() {
+    // 1. Apply deferred depth changes (WAD 15 ChangeInstanceDepths).
+    if (!pending_depth_changes_.empty()) {
+        for (InstanceObject* inst : pending_depth_changes_) {
+            if (inst != nullptr) {
+                inst->depth_change_queued = false;
+                if (inst->in_depth_list) {
+                    unlink_instance_from_depth_list(inst);
+                }
+            }
+        }
+        for (InstanceObject* inst : pending_depth_changes_) {
+            if (inst != nullptr && !inst->destroyed && inst->active) {
+                link_instance_to_depth_list(inst);
+            }
+        }
+        pending_depth_changes_.clear();
+    }
+
+    // 2. Apply deferred activate/deactivate list moves (WAD 15 CRoom::UpdateActive).
+    if (!pending_active_changes_.empty()) {
+        for (InstanceObject* inst : pending_active_changes_) {
+            if (inst == nullptr) continue;
+            inst->active_change_queued = false;
+            if (!inst->destroyed && inst->active) {
+                link_instance_to_object_lists(inst);
+                link_instance_to_depth_list(inst);
+            } else {
+                unlink_instance_from_all_lists(inst);
+            }
+        }
+        pending_active_changes_.clear();
+    }
+}
 
 InstanceObject* Vm::create_instance(
     double x,
@@ -514,7 +887,9 @@ InstanceObject* Vm::create_instance(
     std::int32_t forced_id,
     bool run_create_events,
     std::int32_t creation_code_id,
-    std::int32_t pre_create_code_id) {
+    std::int32_t pre_create_code_id,
+    bool override_depth,
+    double initial_depth) {
     if (object_index < 0 || data_ == nullptr ||
         static_cast<std::size_t>(object_index) >= data_->objects.size()) {
         return nullptr;
@@ -543,11 +918,17 @@ InstanceObject* Vm::create_instance(
     inst->visible = oa.visible;
     inst->solid = oa.solid;
     inst->persistent = oa.persistent;
-    inst->depth = static_cast<double>(oa.depth);
+    inst->depth = override_depth ? initial_depth : static_cast<double>(oa.depth);
+    inst->current_depth = inst->depth;
+    inst->create_counter = current_create_counter_;
+    inst->bbox_dirty = true;
 
     InstanceObject* raw = inst.get();
     id_to_instance_[raw->instance_id] = raw;
     instances_.push_back(std::move(inst));
+    ++active_instance_count_;
+    link_instance_to_object_lists(raw);
+    link_instance_to_depth_list(raw);
 
     if (run_create_events) {
         (void)perform_event_on_instance(raw, raw, kEvPreCreate, 0);
@@ -577,15 +958,20 @@ Status Vm::destroy_instance(InstanceObject* inst, bool run_destroy_event) {
     if (result) {
         result = perform_event_on_instance(inst, inst, kEvCleanUp, 0);
     }
+    if (inst->active && active_instance_count_ > 0u) {
+        --active_instance_count_;
+    }
     inst->destroyed = true;
     inst->active = false;
     return result;
 }
 
 void Vm::flush_destroyed_instances() {
+    update_active_lists();
     std::erase_if(instances_, [this](const InstanceHandle& inst) {
         if (!inst) return true;
         if (!inst->destroyed) return false;
+        unlink_instance_from_all_lists(inst.get());
         const auto it = id_to_instance_.find(inst->instance_id);
         if (it != id_to_instance_.end() && it->second == inst.get()) {
             id_to_instance_.erase(it);
@@ -595,18 +981,48 @@ void Vm::flush_destroyed_instances() {
 }
 
 void Vm::clear_all_instances() {
-    for (const auto& inst : instances_) {
-        inst->active = false;
-        inst->destroyed = true;
+    pending_depth_changes_.clear();
+    pending_active_changes_.clear();
+    depth_ordered_active_.clear();
+    collidable_instances_.clear();
+    for (ObjectRuntimeInfo& info : object_info_) {
+        info.direct_instances.clear();
+        info.recursive_instances.clear();
     }
+    for (const auto& inst : instances_) {
+        if (inst) {
+            inst->active = false;
+            inst->destroyed = true;
+            inst->in_depth_list = false;
+            inst->in_object_lists = false;
+            inst->in_collidable_list = false;
+            inst->depth_change_queued = false;
+            inst->active_change_queued = false;
+            inst->recursive_list_iters.clear();
+        }
+    }
+    active_instance_count_ = 0u;
     id_to_instance_.clear();
     instances_.clear();
 }
 
+const EffectiveEventHandler* Vm::find_event_handler(
+    std::int32_t object_index,
+    std::int32_t event_type,
+    std::int32_t subtype) const noexcept {
+    if (object_index < 0 || static_cast<std::size_t>(object_index) >= object_info_.size()) {
+        return nullptr;
+    }
+    const ObjectRuntimeInfo& info = object_info_[static_cast<std::size_t>(object_index)];
+    if (event_type == kEvDraw && subtype == 0) {
+        return info.draw_normal_handler;
+    }
+    const auto it = info.effective_events.find(make_event_key(event_type, subtype));
+    return (it != info.effective_events.end()) ? &it->second : nullptr;
+}
+
 bool Vm::has_event(std::int32_t object_index, std::int32_t event_type, std::int32_t subtype) const {
-    std::int32_t owner_obj = -1;
-    std::vector<std::int32_t> code_ids;
-    return find_event_handlers(object_index, event_type, subtype, owner_obj, code_ids);
+    return find_event_handler(object_index, event_type, subtype) != nullptr;
 }
 
 InstanceObject* Vm::find_instance_by_id(std::int32_t instance_id) const {
@@ -621,6 +1037,13 @@ bool Vm::is_object_or_ancestor(std::int32_t child_obj, std::int32_t target_obj) 
     if (child_obj < 0 || target_obj < 0) {
         return false;
     }
+    if (child_obj == target_obj) {
+        return true;
+    }
+    if (static_cast<std::size_t>(child_obj) < object_info_.size()) {
+        const auto& anc = object_info_[static_cast<std::size_t>(child_obj)].ancestors;
+        return std::find(anc.begin(), anc.end(), target_obj) != anc.end();
+    }
     std::int32_t cur = child_obj;
     int depth = 0;
     while (cur >= 0 && static_cast<std::size_t>(cur) < object_parent_.size() && depth < 64) {
@@ -634,74 +1057,45 @@ bool Vm::is_object_or_ancestor(std::int32_t child_obj, std::int32_t target_obj) 
 }
 
 InstanceObject* Vm::find_first_instance_of(std::int32_t object_index) const {
-    for (const auto& inst : instances_) {
-        if (inst && inst->active && !inst->destroyed &&
-            is_object_or_ancestor(inst->object_index, object_index)) {
-            return inst.get();
-        }
-    }
-    return nullptr;
+    InstanceObject* found = nullptr;
+    for_each_matching_instance(object_index, [&](InstanceObject* inst) {
+        found = inst;
+        return false;
+    });
+    return found;
 }
 
 std::vector<InstanceObject*> Vm::find_all_instances_of(std::int32_t object_index) const {
     std::vector<InstanceObject*> result;
-    for (const auto& inst : instances_) {
-        if (inst && inst->active && !inst->destroyed &&
-            is_object_or_ancestor(inst->object_index, object_index)) {
-            result.push_back(inst.get());
-        }
-    }
+    for_each_matching_instance(object_index, [&](InstanceObject* inst) {
+        result.push_back(inst);
+        return true;
+    });
     return result;
 }
 
-bool Vm::find_event_handlers(
-    std::int32_t start_object_index,
-    std::int32_t event_type,
-    std::int32_t subtype,
-    std::int32_t& out_owner_obj,
-    std::vector<std::int32_t>& out_code_ids) const {
-    out_code_ids.clear();
-    if (data_ == nullptr || start_object_index < 0) {
-        return false;
+std::size_t Vm::count_instances_of(std::int32_t object_index) const {
+    if (object_index == kScopeAll) {
+        return active_instance_count_;
     }
-
-    std::int32_t cur = start_object_index;
-    int depth = 0;
-    while (cur >= 0 && static_cast<std::size_t>(cur) < data_->objects.size() && depth < 64) {
-        const ObjectAsset& oa = data_->objects[static_cast<std::size_t>(cur)];
-        if (event_type >= 0 && static_cast<std::size_t>(event_type) < oa.events.size()) {
-            for (const EventEntry& ev : oa.events[static_cast<std::size_t>(event_type)]) {
-                if (static_cast<std::int32_t>(ev.subtype) == subtype) {
-                    out_owner_obj = cur;
-                    for (const EventAction& act : ev.actions) {
-                        if (act.code_id >= 0) {
-                            out_code_ids.push_back(act.code_id);
-                        }
-                    }
-                    return !out_code_ids.empty();
-                }
-            }
-        }
-        cur = oa.parent_id;
-        ++depth;
-    }
-    return false;
+    std::size_t count = 0;
+    for_each_matching_instance(object_index, [&](InstanceObject*) {
+        ++count;
+        return true;
+    });
+    return count;
 }
 
-Status Vm::perform_event_on_instance(
+Status Vm::execute_event_handler(
     InstanceObject* inst,
     InstanceObject* other,
     std::int32_t event_type,
-    std::int32_t subtype) {
+    std::int32_t subtype,
+    const EffectiveEventHandler& handler) {
     if (inst == nullptr || inst->destroyed) {
         return Status::ok_result();
     }
-    std::int32_t owner_obj = -1;
-    std::vector<std::int32_t> code_ids;
-    if (!find_event_handlers(inst->object_index, event_type, subtype, owner_obj, code_ids)) {
-        return Status::ok_result();
-    }
-    for (std::int32_t cid : code_ids) {
+    for (std::int32_t cid : handler.code_ids) {
         if (inst->destroyed) break;
         if (cid >= 0 && static_cast<std::size_t>(cid) < program_.code_entries.size()) {
             const auto res = execute_code(
@@ -711,7 +1105,7 @@ Status Vm::perform_event_on_instance(
                 nullptr,
                 0,
                 false,
-                owner_obj,
+                handler.owner_obj,
                 event_type,
                 subtype);
             if (!res) {
@@ -722,25 +1116,108 @@ Status Vm::perform_event_on_instance(
     return Status::ok_result();
 }
 
+Status Vm::perform_event_on_instance(
+    InstanceObject* inst,
+    InstanceObject* other,
+    std::int32_t event_type,
+    std::int32_t subtype) {
+    if (inst == nullptr || inst->destroyed) {
+        return Status::ok_result();
+    }
+    const EffectiveEventHandler* handler = find_event_handler(inst->object_index, event_type, subtype);
+    if (handler == nullptr) {
+        return Status::ok_result();
+    }
+    return execute_event_handler(inst, other, event_type, subtype, *handler);
+}
+
 Status Vm::perform_event_all(std::int32_t event_type, std::int32_t subtype) {
-    // Snapshot active instances before dispatching (newly created instances during
-    // the event do NOT receive the in-flight event).
-    std::vector<InstanceObject*> snapshot;
-    snapshot.reserve(instances_.size());
-    for (const auto& inst : instances_) {
-        if (inst && inst->active && !inst->destroyed && (event_type != kEvDraw || inst->visible)) {
-            snapshot.push_back(inst.get());
+    const std::uint64_t key = make_event_key(event_type, subtype);
+
+    // Draw events (Draw Begin/End, Draw GUI Begin/Normal/End) iterate in maintained depth order
+    // (higher depth first, equal depth in creation order), matching WAD 15 ExecuteDrawEvent.
+    if (event_type == kEvDraw) {
+        const auto eit = event_objects_.find(key);
+        if (eit == event_objects_.end() || eit->second.empty()) {
+            return Status::ok_result();
+        }
+        const std::uint64_t cutoff = current_create_counter_++;
+        for (auto it = depth_ordered_active_.begin(); it != depth_ordered_active_.end();) {
+            InstanceObject* inst = *it;
+            ++it;
+            if (inst == nullptr || inst->destroyed || !inst->active || !inst->visible ||
+                inst->create_counter > cutoff) {
+                continue;
+            }
+            const EffectiveEventHandler* handler = find_event_handler(inst->object_index, event_type, subtype);
+            if (handler != nullptr) {
+                if (const Status s = execute_event_handler(inst, inst, event_type, subtype, *handler); !s) {
+                    return s;
+                }
+            }
+        }
+        return Status::ok_result();
+    }
+
+    const std::vector<std::int32_t>* eligible_objs = nullptr;
+    if (event_type == kEvStep && subtype >= 0 && subtype < 3) {
+        eligible_objs = &step_event_objects_[static_cast<std::size_t>(subtype)];
+    } else {
+        const auto eit = event_objects_.find(key);
+        if (eit != event_objects_.end()) {
+            eligible_objs = &eit->second;
         }
     }
-    if (event_type == kEvDraw) {
-        std::stable_sort(snapshot.begin(), snapshot.end(), [](const InstanceObject* a, const InstanceObject* b) {
-            return a->depth > b->depth;
-        });
+    if (eligible_objs == nullptr || eligible_objs->empty()) {
+        return Status::ok_result();
     }
-    for (InstanceObject* inst : snapshot) {
-        if (inst->destroyed || (event_type == kEvDraw && !inst->visible)) continue;
-        if (const Status s = perform_event_on_instance(inst, inst, event_type, subtype); !s) {
-            return s;
+
+    const std::uint64_t cutoff = current_create_counter_++;
+    // HandleStep, HandleKey/Press/Release and HandleMouseGlobal use per-object lists.
+    // Perform_Event_All broadcasts (including Room Start/End) traverse the room's
+    // active list from lowest depth to highest, retaining insertion order at equal depth.
+    if (event_type != kEvStep && event_type != kEvKeyboard && event_type != kEvKeyPress &&
+        event_type != kEvKeyRelease && event_type != kEvMouse) {
+        std::vector<std::int32_t> recipients;
+        const auto begin = depth_ordered_active_.begin();
+        for (auto group_end = depth_ordered_active_.end(); group_end != begin;) {
+            auto first = std::prev(group_end);
+            const double depth = (*first)->current_depth;
+            while (first != begin && (*std::prev(first))->current_depth == depth) --first;
+            for (auto it = first; it != group_end; ++it) {
+                InstanceObject* inst = *it;
+                if (inst->active && !inst->destroyed && has_event(inst->object_index, event_type, subtype)) {
+                    recipients.push_back(inst->instance_id);
+                }
+            }
+            group_end = first;
+        }
+        for (std::int32_t id : recipients) {
+            InstanceObject* inst = find_instance_by_id(id);
+            if (!inst || !inst->active || inst->create_counter > cutoff) continue;
+            if (const Status s = perform_event_on_instance(inst, inst, event_type, subtype); !s) return s;
+        }
+        return Status::ok_result();
+    }
+
+    for (std::int32_t obj_idx : *eligible_objs) {
+        const ObjectRuntimeInfo& oinfo = object_info_[static_cast<std::size_t>(obj_idx)];
+        if (oinfo.direct_instances.empty()) {
+            continue;
+        }
+        const EffectiveEventHandler* handler = find_event_handler(obj_idx, event_type, subtype);
+        if (handler == nullptr) {
+            continue;
+        }
+        for (auto it = oinfo.direct_instances.begin(); it != oinfo.direct_instances.end();) {
+            InstanceObject* inst = *it;
+            ++it;
+            if (inst == nullptr || inst->destroyed || !inst->active || inst->create_counter > cutoff) {
+                continue;
+            }
+            if (const Status s = execute_event_handler(inst, inst, event_type, subtype, *handler); !s) {
+                return s;
+            }
         }
     }
     return Status::ok_result();
@@ -759,12 +1236,11 @@ Status Vm::perform_inherited_event() {
         return Status::ok_result();
     }
 
-    std::int32_t owner_obj = -1;
-    std::vector<std::int32_t> code_ids;
-    if (!find_event_handlers(parent_obj, f->event_type, f->event_subtype, owner_obj, code_ids)) {
+    const EffectiveEventHandler* handler = find_event_handler(parent_obj, f->event_type, f->event_subtype);
+    if (handler == nullptr) {
         return Status::ok_result();
     }
-    for (std::int32_t cid : code_ids) {
+    for (std::int32_t cid : handler->code_ids) {
         if (cid >= 0 && static_cast<std::size_t>(cid) < program_.code_entries.size()) {
             const auto res = execute_code(
                 static_cast<std::uint32_t>(cid),
@@ -773,7 +1249,7 @@ Status Vm::perform_inherited_event() {
                 nullptr,
                 0,
                 false,
-                owner_obj,
+                handler->owner_obj,
                 f->event_type,
                 f->event_subtype);
             if (!res) {
@@ -784,80 +1260,102 @@ Status Vm::perform_inherited_event() {
     return Status::ok_result();
 }
 
-bool Vm::instances_collide_bbox(const InstanceObject& a, const InstanceObject& b) const {
-    auto get_box = [&](const InstanceObject& inst, double& l, double& t, double& r, double& bt) -> bool {
-        const std::int32_t spr_id = (inst.mask_index >= 0) ? inst.mask_index : inst.sprite_index;
-        if (data_ == nullptr || spr_id < 0 || static_cast<std::size_t>(spr_id) >= data_->sprites.size()) {
-            return false;
-        }
-        const SpriteAsset& spr = data_->sprites[static_cast<std::size_t>(spr_id)];
-        const double x0 = inst.x + (static_cast<double>(spr.bbox_left - spr.origin_x) * inst.image_xscale);
-        const double x1 = inst.x + (static_cast<double>(spr.bbox_right + 1 - spr.origin_x) * inst.image_xscale);
-        const double y0 = inst.y + (static_cast<double>(spr.bbox_top - spr.origin_y) * inst.image_yscale);
-        const double y1 = inst.y + (static_cast<double>(spr.bbox_bottom + 1 - spr.origin_y) * inst.image_yscale);
-        l = std::min(x0, x1);
-        r = std::max(x0, x1);
-        t = std::min(y0, y1);
-        bt = std::max(y0, y1);
-        return true;
-    };
+InstanceBBox Vm::compute_instance_bbox(const InstanceObject& inst, double at_x, double at_y) const {
+    InstanceBBox box{};
+    const std::int32_t spr_id = (inst.mask_index >= 0) ? inst.mask_index : inst.sprite_index;
+    if (data_ == nullptr || spr_id < 0 || static_cast<std::size_t>(spr_id) >= data_->sprites.size()) {
+        return box;
+    }
+    const SpriteAsset& spr = data_->sprites[static_cast<std::size_t>(spr_id)];
 
-    double al = 0, at = 0, ar = 0, ab = 0;
-    double bl = 0, bt = 0, br = 0, bb = 0;
-    if (!get_box(a, al, at, ar, ab) || !get_box(b, bl, bt, br, bb)) {
+    const double lx0 = static_cast<double>(spr.bbox_left - spr.origin_x) * inst.image_xscale;
+    const double lx1 = static_cast<double>(spr.bbox_right + 1 - spr.origin_x) * inst.image_xscale;
+    const double ly0 = static_cast<double>(spr.bbox_top - spr.origin_y) * inst.image_yscale;
+    const double ly1 = static_cast<double>(spr.bbox_bottom + 1 - spr.origin_y) * inst.image_yscale;
+
+    if (std::fabs(inst.image_angle) < 1e-4) {
+        box.left = at_x + std::min(lx0, lx1);
+        box.right = at_x + std::max(lx0, lx1);
+        box.top = at_y + std::min(ly0, ly1);
+        box.bottom = at_y + std::max(ly0, ly1);
+        box.valid = true;
+        return box;
+    }
+
+    const double rad = inst.image_angle * (kPi / 180.0);
+    const double c = std::cos(rad);
+    const double s = std::sin(rad);
+    const double xs[4] = {lx0, lx1, lx1, lx0};
+    const double ys[4] = {ly0, ly0, ly1, ly1};
+    double min_x = 1e30, max_x = -1e30, min_y = 1e30, max_y = -1e30;
+    for (int i = 0; i < 4; ++i) {
+        const double rx = at_x + xs[i] * c + ys[i] * s;
+        const double ry = at_y - xs[i] * s + ys[i] * c;
+        min_x = std::min(min_x, rx);
+        max_x = std::max(max_x, rx);
+        min_y = std::min(min_y, ry);
+        max_y = std::max(max_y, ry);
+    }
+    box.left = min_x;
+    box.right = max_x;
+    box.top = min_y;
+    box.bottom = max_y;
+    box.valid = true;
+    return box;
+}
+
+const InstanceBBox& Vm::get_instance_bbox(const InstanceObject& inst) const {
+    if (inst.bbox_dirty) {
+        inst.cached_bbox = compute_instance_bbox(inst, inst.x, inst.y);
+        inst.bbox_dirty = false;
+    }
+    return inst.cached_bbox;
+}
+
+bool Vm::instances_collide_bbox(const InstanceObject& a, const InstanceObject& b) const {
+    const InstanceBBox& ab = get_instance_bbox(a);
+    const InstanceBBox& bb = get_instance_bbox(b);
+    if (!ab.valid || !bb.valid) {
         return false;
     }
-    return (al < br) && (ar > bl) && (at < bb) && (ab > bt);
+    return (ab.left < bb.right) && (ab.right > bb.left) && (ab.top < bb.bottom) && (ab.bottom > bb.top);
 }
 
 void Vm::dispatch_collisions() {
-    if (data_ == nullptr) return;
+    if (data_ == nullptr || collidable_instances_.empty()) return;
 
-    // GameMaker iterates collision events in ascending object-index order.
-    std::vector<InstanceObject*> snapshot;
-    snapshot.reserve(instances_.size());
-    for (const auto& inst : instances_) {
-        if (inst && inst->active && !inst->destroyed) {
-            snapshot.push_back(inst.get());
+    const std::uint64_t cutoff = current_create_counter_++;
+    for (auto it = collidable_instances_.begin(); it != collidable_instances_.end();) {
+        InstanceObject* inst = *it;
+        ++it;
+        if (inst == nullptr || inst->destroyed || !inst->active || inst->create_counter > cutoff) {
+            continue;
         }
-    }
-
-    for (InstanceObject* inst : snapshot) {
-        if (inst->destroyed || inst->object_index < 0 ||
-            static_cast<std::size_t>(inst->object_index) >= data_->objects.size()) {
+        const ObjectRuntimeInfo* oinfo = object_info(inst->object_index);
+        if (oinfo == nullptr || oinfo->collision_targets.empty()) {
             continue;
         }
 
-        // Collect all collision target object indices along inst's object hierarchy,
-        // sorted by object index (ascending).
-        std::vector<std::int32_t> target_objs;
-        std::int32_t cur = inst->object_index;
-        int depth = 0;
-        while (cur >= 0 && static_cast<std::size_t>(cur) < data_->objects.size() && depth < 64) {
-            const ObjectAsset& oa = data_->objects[static_cast<std::size_t>(cur)];
-            if (static_cast<std::size_t>(kEvCollision) < oa.events.size()) {
-                for (const EventEntry& ev : oa.events[static_cast<std::size_t>(kEvCollision)]) {
-                    const std::int32_t st = static_cast<std::int32_t>(ev.subtype);
-                    if (std::find(target_objs.begin(), target_objs.end(), st) == target_objs.end()) {
-                        target_objs.push_back(st);
-                    }
-                }
+        for (std::int32_t target_obj : oinfo->collision_targets) {
+            if (inst->destroyed) break;
+            if (target_obj < 0 || static_cast<std::size_t>(target_obj) >= object_info_.size()) {
+                continue;
             }
-            cur = oa.parent_id;
-            ++depth;
-        }
-        if (target_objs.empty()) {
-            continue;
-        }
-        std::sort(target_objs.begin(), target_objs.end());
+            const auto& candidates = object_info_[static_cast<std::size_t>(target_obj)].recursive_instances;
+            if (candidates.empty()) continue;
+            const EffectiveEventHandler* handler = find_event_handler(inst->object_index, kEvCollision, target_obj);
+            if (handler == nullptr) continue;
 
-        for (std::int32_t target_obj : target_objs) {
-            for (InstanceObject* other : snapshot) {
+            for (auto oit = candidates.begin(); oit != candidates.end();) {
+                InstanceObject* other = *oit;
+                ++oit;
                 if (inst->destroyed) break;
-                if (other == inst || other->destroyed) continue;
-                if (!is_object_or_ancestor(other->object_index, target_obj)) continue;
+                if (other == nullptr || other == inst || other->destroyed || !other->active ||
+                    other->create_counter > cutoff) {
+                    continue;
+                }
                 if (instances_collide_bbox(*inst, *other)) {
-                    (void)perform_event_on_instance(inst, other, kEvCollision, target_obj);
+                    (void)execute_event_handler(inst, other, kEvCollision, target_obj, *handler);
                 }
             }
         }
@@ -891,6 +1389,7 @@ StaticObject* Vm::get_or_create_static_scope(std::uint32_t code_id) {
     }
     if (static_scopes_[code_id] == nullptr) {
         static_scopes_[code_id] = heap_.alloc_static();
+        static_scopes_[code_id]->add_ref();
     }
     return static_scopes_[code_id];
 }
@@ -929,9 +1428,10 @@ YYObjectBase* Vm::resolve_object_target(const RValue& val, YYObjectBase* current
     return nullptr;
 }
 
-std::size_t Vm::collect_gc_cycles() {
-    GcHeap::GcRoots roots;
-    roots.objects.push_back(&global_);
+void Vm::gather_gc_roots(GcHeap::GcRoots& roots) const {
+    roots.objects.clear();
+    roots.values.clear();
+    roots.objects.push_back(const_cast<GlobalScope*>(&global_));
     for (const auto& inst : instances_) {
         if (inst) {
             roots.objects.push_back(inst.get());
@@ -945,15 +1445,23 @@ std::size_t Vm::collect_gc_cycles() {
     for (const RValue& rv : stack_) {
         roots.values.push_back(&rv);
     }
+    for (const RValue& lv : locals_stack_) {
+        roots.values.push_back(&lv);
+    }
+    for (const RValue& av : frame_args_stack_) {
+        roots.values.push_back(&av);
+    }
+    for (std::size_t d = 0; d < builtin_arg_depth_ && d < builtin_arg_pool_.size(); ++d) {
+        for (const RValue& av : builtin_arg_pool_[d]) {
+            roots.values.push_back(&av);
+        }
+    }
     roots.values.push_back(&current_exception_);
     for (const CallFrame& f : frames_) {
         roots.values.push_back(&f.receiver_value);
         if (f.self != nullptr) roots.objects.push_back(f.self);
         if (f.other != nullptr) roots.objects.push_back(f.other);
-        for (const RValue& a : f.args) {
-            roots.values.push_back(&a);
-        }
-        for (const auto& [_, lv] : f.locals) {
+        for (const auto& [_, lv] : f.extra_locals) {
             roots.values.push_back(&lv);
         }
     }
@@ -965,7 +1473,21 @@ std::size_t Vm::collect_gc_cycles() {
             if (t != nullptr) roots.objects.push_back(t);
         }
     }
+}
+
+std::size_t Vm::collect_gc_cycles() {
+    GcHeap::GcRoots roots;
+    gather_gc_roots(roots);
     return heap_.collect_cycles(roots);
+}
+
+std::size_t Vm::step_gc() {
+    if (!heap_.should_step_gc()) {
+        return 0u;
+    }
+    GcHeap::GcRoots roots;
+    gather_gc_roots(roots);
+    return heap_.step_collect(roots);
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,6 +1639,8 @@ bool Vm::unwind_exception_internal(std::size_t min_frame_depth) {
 
                 // Pop all inner call frames above fi - 1.
                 frames_.resize(fi);
+                locals_stack_.resize(frames_.back().local_base + frames_.back().local_count);
+                frame_args_stack_.resize(frames_.back().arg_base + frames_.back().arg_count);
                 if (stack_.size() > target_stack) {
                     stack_.resize(target_stack);
                 }
@@ -1142,6 +1666,8 @@ bool Vm::unwind_exception_internal(std::size_t min_frame_depth) {
                 h.armed_finally_from_catch = false;
 
                 frames_.resize(fi);
+                locals_stack_.resize(frames_.back().local_base + frames_.back().local_count);
+                frame_args_stack_.resize(frames_.back().arg_base + frames_.back().arg_count);
                 if (stack_.size() > target_stack) {
                     stack_.resize(target_stack);
                 }
@@ -1164,244 +1690,422 @@ bool Vm::unwind_exception_internal(std::size_t min_frame_depth) {
     unhandled_error_message_ = "Unhandled GML exception: " + current_exception_.to_gml_string();
     log_error("vm", unhandled_error_message_);
     frames_.resize(min_frame_depth);
+    if (frames_.empty()) {
+        locals_stack_.clear();
+        frame_args_stack_.clear();
+    } else {
+        locals_stack_.resize(frames_.back().local_base + frames_.back().local_count);
+        frame_args_stack_.resize(frames_.back().arg_base + frames_.back().arg_count);
+    }
     return false;
 }
 
 // ---------------------------------------------------------------------------
-// Built-in Variable Dispatch
+// Built-in Variable Accessor Table (WAD 17 ID-indexed dispatch)
 // ---------------------------------------------------------------------------
 
-bool Vm::read_builtin_var(std::string_view name, YYObjectBase* target, std::int32_t array_idx, RValue& out) {
-    // Global built-ins
-    if (name == "room_width") { out = RValue::make_real(room_width_); return true; }
-    if (name == "room_height") { out = RValue::make_real(room_height_); return true; }
-    if (name == "room_speed") { out = RValue::make_real(room_speed_); return true; }
-    if (name == "room") { out = RValue::make_real(static_cast<double>(current_room_index_)); return true; }
-    if (name == "room_first") {
-        const std::int32_t first = (!data_->gen8.room_order.empty())
-            ? static_cast<std::int32_t>(data_->gen8.room_order.front()) : 0;
+struct CoreBuiltinVars {
+    static bool get_room_width(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(vm.room_width_); return true; }
+    static bool get_room_height(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(vm.room_height_); return true; }
+    static bool get_room_speed(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(vm.room_speed_); return true; }
+    static bool set_room_speed(Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) { vm.room_speed_ = val.as_real(); return true; }
+    static bool get_room(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(vm.current_room_index_)); return true; }
+    static bool set_room(Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) { vm.request_room_goto(val.as_int32()); return true; }
+    static bool get_room_first(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+        const std::int32_t first = (!vm.data_->gen8.room_order.empty())
+            ? static_cast<std::int32_t>(vm.data_->gen8.room_order.front()) : 0;
         out = RValue::make_real(static_cast<double>(first));
         return true;
     }
-    if (name == "room_last") {
-        const std::int32_t last = (!data_->gen8.room_order.empty())
-            ? static_cast<std::int32_t>(data_->gen8.room_order.back())
-            : static_cast<std::int32_t>(data_->rooms.size()) - 1;
+    static bool get_room_last(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+        const std::int32_t last = (!vm.data_->gen8.room_order.empty())
+            ? static_cast<std::int32_t>(vm.data_->gen8.room_order.back())
+            : static_cast<std::int32_t>(vm.data_->rooms.size()) - 1;
         out = RValue::make_real(static_cast<double>(last));
         return true;
     }
-    if (name == "room_persistent") { out = RValue::make_bool(room_persistent_); return true; }
-    if (name == "score") { out = RValue::make_real(score_); return true; }
-    if (name == "lives") { out = RValue::make_real(lives_); return true; }
-    if (name == "health") { out = RValue::make_real(health_); return true; }
-    if (name == "instance_count") {
-        std::size_t cnt = 0;
-        for (const auto& inst : instances_) {
-            if (inst && inst->active && !inst->destroyed) ++cnt;
+    static bool get_room_persistent(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_bool(vm.room_persistent_); return true; }
+    static bool set_room_persistent(Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) { vm.room_persistent_ = val.as_bool(); return true; }
+    static bool get_score(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(vm.score_); return true; }
+    static bool set_score(Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) { vm.set_score(val.as_real()); return true; }
+    static bool get_lives(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(vm.lives_); return true; }
+    static bool set_lives(Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) { vm.set_lives(val.as_real()); return true; }
+    static bool get_health(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(vm.health_); return true; }
+    static bool set_health(Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) { vm.set_health(val.as_real()); return true; }
+    static bool get_instance_count(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(vm.active_instance_count_)); return true; }
+    static bool get_fps(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(vm.room_speed_); return true; }
+    static bool get_current_time(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(vm.frame_counter_) * (1000.0 / vm.room_speed_)); return true; }
+    static bool get_delta_time(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(1000000.0 / vm.room_speed_); return true; }
+    static bool get_argument_count(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(vm.current_arg_count())); return true; }
+    static bool get_argument(Vm& vm, YYObjectBase*, std::int32_t array_idx, RValue& out) {
+        if (array_idx >= 0) {
+            if (const RValue* p = vm.current_arg_ptr(static_cast<std::size_t>(array_idx)); p != nullptr) {
+                out = *p;
+                return true;
+            }
         }
-        out = RValue::make_real(static_cast<double>(cnt));
+        out = RValue::make_undefined();
         return true;
     }
-    if (name == "fps" || name == "fps_real") { out = RValue::make_real(room_speed_); return true; }
-    if (name == "current_time") { out = RValue::make_real(static_cast<double>(frame_counter_) * (1000.0 / room_speed_)); return true; }
-    if (name == "delta_time") { out = RValue::make_real(1000000.0 / room_speed_); return true; }
-    if (name == "argument_count") {
-        const CallFrame* cf = current_frame();
-        out = RValue::make_real(cf != nullptr ? static_cast<double>(cf->args.size()) : 0.0);
-        return true;
-    }
-    if (name == "argument") {
-        const CallFrame* cf = current_frame();
-        if (cf != nullptr && array_idx >= 0 && static_cast<std::size_t>(array_idx) < cf->args.size()) {
-            out = cf->args[static_cast<std::size_t>(array_idx)];
+    template <std::size_t N>
+    static bool get_arg_n(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+        if (const RValue* p = vm.current_arg_ptr(N); p != nullptr) {
+            out = *p;
         } else {
-            out = RValue::make_undefined();
-        }
-        return true;
-    }
-    if (const int arg_i = parse_argument_index(name); arg_i >= 0) {
-        const CallFrame* cf = current_frame();
-        if (cf != nullptr && static_cast<std::size_t>(arg_i) < cf->args.size()) {
-            out = cf->args[static_cast<std::size_t>(arg_i)];
-        } else {
-            out = (data_ != nullptr && data_->profile.bytecode_era == BytecodeEra::Legacy_8_14)
+            out = (vm.data_ != nullptr && vm.data_->profile.bytecode_era == BytecodeEra::Legacy_8_14)
                 ? RValue::make_real(0.0)
                 : RValue::make_undefined();
         }
         return true;
     }
 
-    // Instance built-ins (ONLY when target is actually an InstanceObject!)
-    if (target != nullptr && target->object_kind() == ObjectKind::Instance) {
-        const auto* inst = static_cast<const InstanceObject*>(target);
-        if (name == "id") { out = RValue::make_real(static_cast<double>(inst->instance_id)); return true; }
-        if (name == "object_index") { out = RValue::make_real(static_cast<double>(inst->object_index)); return true; }
-        if (name == "x") { out = RValue::make_real(inst->x); return true; }
-        if (name == "y") { out = RValue::make_real(inst->y); return true; }
-        if (name == "xstart") { out = RValue::make_real(inst->xstart); return true; }
-        if (name == "ystart") { out = RValue::make_real(inst->ystart); return true; }
-        if (name == "xprevious") { out = RValue::make_real(inst->xprevious); return true; }
-        if (name == "yprevious") { out = RValue::make_real(inst->yprevious); return true; }
-        if (name == "hspeed") { out = RValue::make_real(inst->hspeed); return true; }
-        if (name == "vspeed") { out = RValue::make_real(inst->vspeed); return true; }
-        if (name == "speed") { out = RValue::make_real(inst->speed); return true; }
-        if (name == "direction") { out = RValue::make_real(inst->direction); return true; }
-        if (name == "gravity") { out = RValue::make_real(inst->gravity); return true; }
-        if (name == "gravity_direction") { out = RValue::make_real(inst->gravity_direction); return true; }
-        if (name == "friction") { out = RValue::make_real(inst->friction); return true; }
-        if (name == "depth") { out = RValue::make_real(inst->depth); return true; }
-        if (name == "sprite_index") { out = RValue::make_real(static_cast<double>(inst->sprite_index)); return true; }
-        if (name == "mask_index") { out = RValue::make_real(static_cast<double>(inst->mask_index)); return true; }
-        if (name == "image_index") { out = RValue::make_real(inst->image_index); return true; }
-        if (name == "image_speed") { out = RValue::make_real(inst->image_speed); return true; }
-        if (name == "image_xscale") { out = RValue::make_real(inst->image_xscale); return true; }
-        if (name == "image_yscale") { out = RValue::make_real(inst->image_yscale); return true; }
-        if (name == "image_angle") { out = RValue::make_real(inst->image_angle); return true; }
-        if (name == "image_alpha") { out = RValue::make_real(inst->image_alpha); return true; }
-        if (name == "image_blend") { out = RValue::make_real(static_cast<double>(inst->image_blend)); return true; }
-        if (name == "visible") { out = RValue::make_bool(inst->visible); return true; }
-        if (name == "solid") { out = RValue::make_bool(inst->solid); return true; }
-        if (name == "persistent") { out = RValue::make_bool(inst->persistent); return true; }
-        if (name == "alarm") {
-            const std::size_t idx = (array_idx >= 0 && array_idx < 12) ? static_cast<std::size_t>(array_idx) : 0u;
-            out = RValue::make_real(inst->alarm[idx]);
-            return true;
-        }
-        if (name == "sprite_width" || name == "sprite_height" ||
-            name == "sprite_xoffset" || name == "sprite_yoffset" ||
-            name == "image_number" ||
-            name == "bbox_left" || name == "bbox_right" ||
-            name == "bbox_top" || name == "bbox_bottom") {
-            const SpriteAsset* spr = nullptr;
-            if (data_ != nullptr && inst->sprite_index >= 0 &&
-                static_cast<std::size_t>(inst->sprite_index) < data_->sprites.size()) {
-                spr = &data_->sprites[static_cast<std::size_t>(inst->sprite_index)];
-            }
-            if (name == "sprite_width") {
-                out = RValue::make_real(spr ? static_cast<double>(spr->width) * inst->image_xscale : 0.0);
-                return true;
-            }
-            if (name == "sprite_height") {
-                out = RValue::make_real(spr ? static_cast<double>(spr->height) * inst->image_yscale : 0.0);
-                return true;
-            }
-            if (name == "sprite_xoffset") {
-                out = RValue::make_real(spr ? static_cast<double>(spr->origin_x) * inst->image_xscale : 0.0);
-                return true;
-            }
-            if (name == "sprite_yoffset") {
-                out = RValue::make_real(spr ? static_cast<double>(spr->origin_y) * inst->image_yscale : 0.0);
-                return true;
-            }
-            if (name == "image_number") {
-                out = RValue::make_real(spr ? static_cast<double>(spr->frame_tpag_indices.size()) : 0.0);
-                return true;
-            }
-            const std::int32_t mask_id = (inst->mask_index >= 0) ? inst->mask_index : inst->sprite_index;
-            const SpriteAsset* mspr = nullptr;
-            if (data_ != nullptr && mask_id >= 0 &&
-                static_cast<std::size_t>(mask_id) < data_->sprites.size()) {
-                mspr = &data_->sprites[static_cast<std::size_t>(mask_id)];
-            }
-            if (mspr == nullptr) {
-                out = RValue::make_real((name == "bbox_left" || name == "bbox_right") ? inst->x : inst->y);
-                return true;
-            }
-            const double x0 = inst->x + static_cast<double>(mspr->bbox_left - mspr->origin_x) * inst->image_xscale;
-            const double x1 = inst->x + static_cast<double>(mspr->bbox_right - mspr->origin_x) * inst->image_xscale;
-            const double y0 = inst->y + static_cast<double>(mspr->bbox_top - mspr->origin_y) * inst->image_yscale;
-            const double y1 = inst->y + static_cast<double>(mspr->bbox_bottom - mspr->origin_y) * inst->image_yscale;
-            if (name == "bbox_left") { out = RValue::make_real(std::min(x0, x1)); return true; }
-            if (name == "bbox_right") { out = RValue::make_real(std::max(x0, x1)); return true; }
-            if (name == "bbox_top") { out = RValue::make_real(std::min(y0, y1)); return true; }
-            if (name == "bbox_bottom") { out = RValue::make_real(std::max(y0, y1)); return true; }
-        }
+    // Instance built-in accessors (target is guaranteed to be InstanceObject*)
+    static bool get_id(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(static_cast<const InstanceObject*>(t)->instance_id)); return true; }
+    static bool get_object_index(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(static_cast<const InstanceObject*>(t)->object_index)); return true; }
+    static bool get_x(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->x); return true; }
+    static bool set_x(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        const double v = val.as_real();
+        if (inst->x != v) { inst->x = v; inst->mark_bbox_dirty(); }
+        return true;
     }
-
-    if (extra_read_fn_ != nullptr && extra_read_fn_(user_data_, name, target, array_idx, out)) {
+    static bool get_y(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->y); return true; }
+    static bool set_y(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        const double v = val.as_real();
+        if (inst->y != v) { inst->y = v; inst->mark_bbox_dirty(); }
+        return true;
+    }
+    static bool get_xstart(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->xstart); return true; }
+    static bool set_xstart(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->xstart = val.as_real(); return true; }
+    static bool get_ystart(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->ystart); return true; }
+    static bool set_ystart(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->ystart = val.as_real(); return true; }
+    static bool get_xprevious(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->xprevious); return true; }
+    static bool set_xprevious(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->xprevious = val.as_real(); return true; }
+    static bool get_yprevious(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->yprevious); return true; }
+    static bool set_yprevious(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->yprevious = val.as_real(); return true; }
+    static bool get_hspeed(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->hspeed); return true; }
+    static bool set_hspeed(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        inst->hspeed = val.as_real();
+        inst->speed = std::hypot(inst->hspeed, inst->vspeed);
+        if (inst->speed > 0.0) {
+            double deg = std::atan2(-inst->vspeed, inst->hspeed) * 180.0 / kPi;
+            if (deg < 0.0) deg += 360.0;
+            inst->direction = deg;
+        }
+        return true;
+    }
+    static bool get_vspeed(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->vspeed); return true; }
+    static bool set_vspeed(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        inst->vspeed = val.as_real();
+        inst->speed = std::hypot(inst->hspeed, inst->vspeed);
+        if (inst->speed > 0.0) {
+            double deg = std::atan2(-inst->vspeed, inst->hspeed) * 180.0 / kPi;
+            if (deg < 0.0) deg += 360.0;
+            inst->direction = deg;
+        }
+        return true;
+    }
+    static bool get_speed(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->speed); return true; }
+    static bool set_speed(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        inst->speed = val.as_real();
+        const double rad = inst->direction * kPi / 180.0;
+        inst->hspeed = inst->speed * std::cos(rad);
+        inst->vspeed = -inst->speed * std::sin(rad);
+        return true;
+    }
+    static bool get_direction(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->direction); return true; }
+    static bool set_direction(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        inst->direction = val.as_real();
+        const double rad = inst->direction * kPi / 180.0;
+        inst->hspeed = inst->speed * std::cos(rad);
+        inst->vspeed = -inst->speed * std::sin(rad);
+        return true;
+    }
+    static bool get_gravity(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->gravity); return true; }
+    static bool set_gravity(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->gravity = val.as_real(); return true; }
+    static bool get_gravity_direction(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->gravity_direction); return true; }
+    static bool set_gravity_direction(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->gravity_direction = val.as_real(); return true; }
+    static bool get_friction(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->friction); return true; }
+    static bool set_friction(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->friction = val.as_real(); return true; }
+    static bool get_depth(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->depth); return true; }
+    static bool set_depth(Vm& vm, YYObjectBase* t, std::int32_t, const RValue& val) { vm.set_instance_depth(static_cast<InstanceObject*>(t), val.as_real()); return true; }
+    static bool get_sprite_index(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(static_cast<const InstanceObject*>(t)->sprite_index)); return true; }
+    static bool set_sprite_index(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        const std::int32_t v = val.as_int32();
+        if (inst->sprite_index != v) { inst->sprite_index = v; inst->mark_bbox_dirty(); }
+        return true;
+    }
+    static bool get_mask_index(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(static_cast<const InstanceObject*>(t)->mask_index)); return true; }
+    static bool set_mask_index(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        const std::int32_t v = val.as_int32();
+        if (inst->mask_index != v) { inst->mask_index = v; inst->mark_bbox_dirty(); }
+        return true;
+    }
+    static bool get_image_index(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->image_index); return true; }
+    static bool set_image_index(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->image_index = val.as_real(); return true; }
+    static bool get_image_speed(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->image_speed); return true; }
+    static bool set_image_speed(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->image_speed = val.as_real(); return true; }
+    static bool get_image_xscale(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->image_xscale); return true; }
+    static bool set_image_xscale(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        const double v = val.as_real();
+        if (inst->image_xscale != v) { inst->image_xscale = v; inst->mark_bbox_dirty(); }
+        return true;
+    }
+    static bool get_image_yscale(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->image_yscale); return true; }
+    static bool set_image_yscale(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        const double v = val.as_real();
+        if (inst->image_yscale != v) { inst->image_yscale = v; inst->mark_bbox_dirty(); }
+        return true;
+    }
+    static bool get_image_angle(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->image_angle); return true; }
+    static bool set_image_angle(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        const double v = val.as_real();
+        if (inst->image_angle != v) { inst->image_angle = v; inst->mark_bbox_dirty(); }
+        return true;
+    }
+    static bool get_image_alpha(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->image_alpha); return true; }
+    static bool set_image_alpha(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->image_alpha = val.as_real(); return true; }
+    static bool get_image_blend(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(static_cast<const InstanceObject*>(t)->image_blend)); return true; }
+    static bool set_image_blend(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->image_blend = static_cast<std::uint32_t>(val.as_int32()) & 0xFFFFFFu; return true; }
+    static bool get_visible(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_bool(static_cast<const InstanceObject*>(t)->visible); return true; }
+    static bool set_visible(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->visible = val.as_bool(); return true; }
+    static bool get_solid(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_bool(static_cast<const InstanceObject*>(t)->solid); return true; }
+    static bool set_solid(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->solid = val.as_bool(); return true; }
+    static bool get_persistent(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_bool(static_cast<const InstanceObject*>(t)->persistent); return true; }
+    static bool set_persistent(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->persistent = val.as_bool(); return true; }
+    static bool get_alarm(Vm&, YYObjectBase* t, std::int32_t array_idx, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const std::size_t idx = (array_idx >= 0 && array_idx < 12) ? static_cast<std::size_t>(array_idx) : 0u;
+        out = RValue::make_real(inst->alarm[idx]);
+        return true;
+    }
+    static bool set_alarm(Vm&, YYObjectBase* t, std::int32_t array_idx, const RValue& val) {
+        auto* inst = static_cast<InstanceObject*>(t);
+        const std::size_t idx = (array_idx >= 0 && array_idx < 12) ? static_cast<std::size_t>(array_idx) : 0u;
+        inst->alarm[idx] = val.as_real();
         return true;
     }
 
+    static const SpriteAsset* get_inst_sprite(const Vm& vm, const InstanceObject* inst) noexcept {
+        if (vm.data_ != nullptr && inst->sprite_index >= 0 &&
+            static_cast<std::size_t>(inst->sprite_index) < vm.data_->sprites.size()) {
+            return &vm.data_->sprites[static_cast<std::size_t>(inst->sprite_index)];
+        }
+        return nullptr;
+    }
+    static const SpriteAsset* get_inst_mask_sprite(const Vm& vm, const InstanceObject* inst) noexcept {
+        const std::int32_t mask_id = (inst->mask_index >= 0) ? inst->mask_index : inst->sprite_index;
+        if (vm.data_ != nullptr && mask_id >= 0 &&
+            static_cast<std::size_t>(mask_id) < vm.data_->sprites.size()) {
+            return &vm.data_->sprites[static_cast<std::size_t>(mask_id)];
+        }
+        return nullptr;
+    }
+
+    static bool get_sprite_width(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const SpriteAsset* spr = get_inst_sprite(vm, inst);
+        out = RValue::make_real(spr ? static_cast<double>(spr->width) * inst->image_xscale : 0.0);
+        return true;
+    }
+    static bool get_sprite_height(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const SpriteAsset* spr = get_inst_sprite(vm, inst);
+        out = RValue::make_real(spr ? static_cast<double>(spr->height) * inst->image_yscale : 0.0);
+        return true;
+    }
+    static bool get_sprite_xoffset(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const SpriteAsset* spr = get_inst_sprite(vm, inst);
+        out = RValue::make_real(spr ? static_cast<double>(spr->origin_x) * inst->image_xscale : 0.0);
+        return true;
+    }
+    static bool get_sprite_yoffset(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const SpriteAsset* spr = get_inst_sprite(vm, inst);
+        out = RValue::make_real(spr ? static_cast<double>(spr->origin_y) * inst->image_yscale : 0.0);
+        return true;
+    }
+    static bool get_image_number(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const SpriteAsset* spr = get_inst_sprite(vm, inst);
+        out = RValue::make_real(spr ? static_cast<double>(spr->frame_tpag_indices.size()) : 0.0);
+        return true;
+    }
+    static bool get_bbox_left(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const SpriteAsset* mspr = get_inst_mask_sprite(vm, inst);
+        if (mspr == nullptr) { out = RValue::make_real(inst->x); return true; }
+        const double x0 = inst->x + static_cast<double>(mspr->bbox_left - mspr->origin_x) * inst->image_xscale;
+        const double x1 = inst->x + static_cast<double>(mspr->bbox_right - mspr->origin_x) * inst->image_xscale;
+        out = RValue::make_real(std::min(x0, x1));
+        return true;
+    }
+    static bool get_bbox_right(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const SpriteAsset* mspr = get_inst_mask_sprite(vm, inst);
+        if (mspr == nullptr) { out = RValue::make_real(inst->x); return true; }
+        const double x0 = inst->x + static_cast<double>(mspr->bbox_left - mspr->origin_x) * inst->image_xscale;
+        const double x1 = inst->x + static_cast<double>(mspr->bbox_right - mspr->origin_x) * inst->image_xscale;
+        out = RValue::make_real(std::max(x0, x1));
+        return true;
+    }
+    static bool get_bbox_top(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const SpriteAsset* mspr = get_inst_mask_sprite(vm, inst);
+        if (mspr == nullptr) { out = RValue::make_real(inst->y); return true; }
+        const double y0 = inst->y + static_cast<double>(mspr->bbox_top - mspr->origin_y) * inst->image_yscale;
+        const double y1 = inst->y + static_cast<double>(mspr->bbox_bottom - mspr->origin_y) * inst->image_yscale;
+        out = RValue::make_real(std::min(y0, y1));
+        return true;
+    }
+    static bool get_bbox_bottom(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
+        const auto* inst = static_cast<const InstanceObject*>(t);
+        const SpriteAsset* mspr = get_inst_mask_sprite(vm, inst);
+        if (mspr == nullptr) { out = RValue::make_real(inst->y); return true; }
+        const double y0 = inst->y + static_cast<double>(mspr->bbox_top - mspr->origin_y) * inst->image_yscale;
+        const double y1 = inst->y + static_cast<double>(mspr->bbox_bottom - mspr->origin_y) * inst->image_yscale;
+        out = RValue::make_real(std::max(y0, y1));
+        return true;
+    }
+};
+
+void Vm::register_core_builtin_vars() {
+    // Global built-ins
+    register_builtin_var("room_width", &CoreBuiltinVars::get_room_width, nullptr, false);
+    register_builtin_var("room_height", &CoreBuiltinVars::get_room_height, nullptr, false);
+    register_builtin_var("room_speed", &CoreBuiltinVars::get_room_speed, &CoreBuiltinVars::set_room_speed, false);
+    register_builtin_var("room", &CoreBuiltinVars::get_room, &CoreBuiltinVars::set_room, false);
+    register_builtin_var("room_first", &CoreBuiltinVars::get_room_first, nullptr, false);
+    register_builtin_var("room_last", &CoreBuiltinVars::get_room_last, nullptr, false);
+    register_builtin_var("room_persistent", &CoreBuiltinVars::get_room_persistent, &CoreBuiltinVars::set_room_persistent, false);
+    register_builtin_var("score", &CoreBuiltinVars::get_score, &CoreBuiltinVars::set_score, false);
+    register_builtin_var("lives", &CoreBuiltinVars::get_lives, &CoreBuiltinVars::set_lives, false);
+    register_builtin_var("health", &CoreBuiltinVars::get_health, &CoreBuiltinVars::set_health, false);
+    register_builtin_var("instance_count", &CoreBuiltinVars::get_instance_count, nullptr, false);
+    register_builtin_var("fps", &CoreBuiltinVars::get_fps, nullptr, false);
+    register_builtin_var("fps_real", &CoreBuiltinVars::get_fps, nullptr, false);
+    register_builtin_var("current_time", &CoreBuiltinVars::get_current_time, nullptr, false);
+    register_builtin_var("delta_time", &CoreBuiltinVars::get_delta_time, nullptr, false);
+    register_builtin_var("argument_count", &CoreBuiltinVars::get_argument_count, nullptr, false);
+    register_builtin_var("argument", &CoreBuiltinVars::get_argument, nullptr, false);
+    register_builtin_var("argument0", &CoreBuiltinVars::get_arg_n<0>, nullptr, false);
+    register_builtin_var("argument1", &CoreBuiltinVars::get_arg_n<1>, nullptr, false);
+    register_builtin_var("argument2", &CoreBuiltinVars::get_arg_n<2>, nullptr, false);
+    register_builtin_var("argument3", &CoreBuiltinVars::get_arg_n<3>, nullptr, false);
+    register_builtin_var("argument4", &CoreBuiltinVars::get_arg_n<4>, nullptr, false);
+    register_builtin_var("argument5", &CoreBuiltinVars::get_arg_n<5>, nullptr, false);
+    register_builtin_var("argument6", &CoreBuiltinVars::get_arg_n<6>, nullptr, false);
+    register_builtin_var("argument7", &CoreBuiltinVars::get_arg_n<7>, nullptr, false);
+    register_builtin_var("argument8", &CoreBuiltinVars::get_arg_n<8>, nullptr, false);
+    register_builtin_var("argument9", &CoreBuiltinVars::get_arg_n<9>, nullptr, false);
+    register_builtin_var("argument10", &CoreBuiltinVars::get_arg_n<10>, nullptr, false);
+    register_builtin_var("argument11", &CoreBuiltinVars::get_arg_n<11>, nullptr, false);
+    register_builtin_var("argument12", &CoreBuiltinVars::get_arg_n<12>, nullptr, false);
+    register_builtin_var("argument13", &CoreBuiltinVars::get_arg_n<13>, nullptr, false);
+    register_builtin_var("argument14", &CoreBuiltinVars::get_arg_n<14>, nullptr, false);
+    register_builtin_var("argument15", &CoreBuiltinVars::get_arg_n<15>, nullptr, false);
+
+    // Instance built-ins (fire only when target is an InstanceObject)
+    register_builtin_var("id", &CoreBuiltinVars::get_id, nullptr, true);
+    register_builtin_var("object_index", &CoreBuiltinVars::get_object_index, nullptr, true);
+    register_builtin_var("x", &CoreBuiltinVars::get_x, &CoreBuiltinVars::set_x, true);
+    register_builtin_var("y", &CoreBuiltinVars::get_y, &CoreBuiltinVars::set_y, true);
+    register_builtin_var("xstart", &CoreBuiltinVars::get_xstart, &CoreBuiltinVars::set_xstart, true);
+    register_builtin_var("ystart", &CoreBuiltinVars::get_ystart, &CoreBuiltinVars::set_ystart, true);
+    register_builtin_var("xprevious", &CoreBuiltinVars::get_xprevious, &CoreBuiltinVars::set_xprevious, true);
+    register_builtin_var("yprevious", &CoreBuiltinVars::get_yprevious, &CoreBuiltinVars::set_yprevious, true);
+    register_builtin_var("hspeed", &CoreBuiltinVars::get_hspeed, &CoreBuiltinVars::set_hspeed, true);
+    register_builtin_var("vspeed", &CoreBuiltinVars::get_vspeed, &CoreBuiltinVars::set_vspeed, true);
+    register_builtin_var("speed", &CoreBuiltinVars::get_speed, &CoreBuiltinVars::set_speed, true);
+    register_builtin_var("direction", &CoreBuiltinVars::get_direction, &CoreBuiltinVars::set_direction, true);
+    register_builtin_var("gravity", &CoreBuiltinVars::get_gravity, &CoreBuiltinVars::set_gravity, true);
+    register_builtin_var("gravity_direction", &CoreBuiltinVars::get_gravity_direction, &CoreBuiltinVars::set_gravity_direction, true);
+    register_builtin_var("friction", &CoreBuiltinVars::get_friction, &CoreBuiltinVars::set_friction, true);
+    register_builtin_var("depth", &CoreBuiltinVars::get_depth, &CoreBuiltinVars::set_depth, true);
+    register_builtin_var("sprite_index", &CoreBuiltinVars::get_sprite_index, &CoreBuiltinVars::set_sprite_index, true);
+    register_builtin_var("mask_index", &CoreBuiltinVars::get_mask_index, &CoreBuiltinVars::set_mask_index, true);
+    register_builtin_var("image_index", &CoreBuiltinVars::get_image_index, &CoreBuiltinVars::set_image_index, true);
+    register_builtin_var("image_speed", &CoreBuiltinVars::get_image_speed, &CoreBuiltinVars::set_image_speed, true);
+    register_builtin_var("image_xscale", &CoreBuiltinVars::get_image_xscale, &CoreBuiltinVars::set_image_xscale, true);
+    register_builtin_var("image_yscale", &CoreBuiltinVars::get_image_yscale, &CoreBuiltinVars::set_image_yscale, true);
+    register_builtin_var("image_angle", &CoreBuiltinVars::get_image_angle, &CoreBuiltinVars::set_image_angle, true);
+    register_builtin_var("image_alpha", &CoreBuiltinVars::get_image_alpha, &CoreBuiltinVars::set_image_alpha, true);
+    register_builtin_var("image_blend", &CoreBuiltinVars::get_image_blend, &CoreBuiltinVars::set_image_blend, true);
+    register_builtin_var("visible", &CoreBuiltinVars::get_visible, &CoreBuiltinVars::set_visible, true);
+    register_builtin_var("solid", &CoreBuiltinVars::get_solid, &CoreBuiltinVars::set_solid, true);
+    register_builtin_var("persistent", &CoreBuiltinVars::get_persistent, &CoreBuiltinVars::set_persistent, true);
+    register_builtin_var("alarm", &CoreBuiltinVars::get_alarm, &CoreBuiltinVars::set_alarm, true);
+    register_builtin_var("sprite_width", &CoreBuiltinVars::get_sprite_width, nullptr, true);
+    register_builtin_var("sprite_height", &CoreBuiltinVars::get_sprite_height, nullptr, true);
+    register_builtin_var("sprite_xoffset", &CoreBuiltinVars::get_sprite_xoffset, nullptr, true);
+    register_builtin_var("sprite_yoffset", &CoreBuiltinVars::get_sprite_yoffset, nullptr, true);
+    register_builtin_var("image_number", &CoreBuiltinVars::get_image_number, nullptr, true);
+    register_builtin_var("bbox_left", &CoreBuiltinVars::get_bbox_left, nullptr, true);
+    register_builtin_var("bbox_right", &CoreBuiltinVars::get_bbox_right, nullptr, true);
+    register_builtin_var("bbox_top", &CoreBuiltinVars::get_bbox_top, nullptr, true);
+    register_builtin_var("bbox_bottom", &CoreBuiltinVars::get_bbox_bottom, nullptr, true);
+}
+
+bool Vm::read_builtin_var_by_id(std::int32_t builtin_id, YYObjectBase* target, std::int32_t array_idx, RValue& out) {
+    if (builtin_id < 0 || static_cast<std::size_t>(builtin_id) >= builtin_vars_.size()) {
+        return false;
+    }
+    const BuiltinVarEntry& e = builtin_vars_[static_cast<std::size_t>(builtin_id)];
+    if (e.get_fn == nullptr) {
+        return false;
+    }
+    if (e.is_instance_var && (target == nullptr || target->object_kind() != ObjectKind::Instance)) {
+        return false;
+    }
+    return e.get_fn(*this, target, array_idx, out);
+}
+
+bool Vm::write_builtin_var_by_id(std::int32_t builtin_id, YYObjectBase* target, std::int32_t array_idx, const RValue& val) {
+    if (builtin_id < 0 || static_cast<std::size_t>(builtin_id) >= builtin_vars_.size()) {
+        return false;
+    }
+    const BuiltinVarEntry& e = builtin_vars_[static_cast<std::size_t>(builtin_id)];
+    if (e.set_fn == nullptr) {
+        return false;
+    }
+    if (e.is_instance_var && (target == nullptr || target->object_kind() != ObjectKind::Instance)) {
+        return false;
+    }
+    return e.set_fn(*this, target, array_idx, val);
+}
+
+bool Vm::read_builtin_var(std::string_view name, YYObjectBase* target, std::int32_t array_idx, RValue& out) {
+    if (const auto it = builtin_var_name_to_id_.find(std::string(name)); it != builtin_var_name_to_id_.end()) {
+        if (read_builtin_var_by_id(it->second, target, array_idx, out)) {
+            return true;
+        }
+    }
+    if (extra_read_fn_ != nullptr && extra_read_fn_(user_data_, name, target, array_idx, out)) {
+        return true;
+    }
     return false;
 }
 
 bool Vm::write_builtin_var(std::string_view name, YYObjectBase* target, std::int32_t array_idx, const RValue& val) {
-    if (name == "score") { set_score(val.as_real()); return true; }
-    if (name == "lives") { set_lives(val.as_real()); return true; }
-    if (name == "health") { set_health(val.as_real()); return true; }
-    if (name == "room_speed") { room_speed_ = val.as_real(); return true; }
-    if (name == "room_persistent") { room_persistent_ = val.as_bool(); return true; }
-    if (name == "room") { request_room_goto(val.as_int32()); return true; }
-
-    if (target != nullptr && target->object_kind() == ObjectKind::Instance) {
-        auto* inst = static_cast<InstanceObject*>(target);
-        if (name == "x") { inst->x = val.as_real(); return true; }
-        if (name == "y") { inst->y = val.as_real(); return true; }
-        if (name == "xstart") { inst->xstart = val.as_real(); return true; }
-        if (name == "ystart") { inst->ystart = val.as_real(); return true; }
-        if (name == "xprevious") { inst->xprevious = val.as_real(); return true; }
-        if (name == "yprevious") { inst->yprevious = val.as_real(); return true; }
-        if (name == "hspeed") {
-            inst->hspeed = val.as_real();
-            inst->speed = std::hypot(inst->hspeed, inst->vspeed);
-            if (inst->speed > 0.0) {
-                double deg = std::atan2(-inst->vspeed, inst->hspeed) * 180.0 / 3.14159265358979323846;
-                if (deg < 0.0) deg += 360.0;
-                inst->direction = deg;
-            }
-            return true;
-        }
-        if (name == "vspeed") {
-            inst->vspeed = val.as_real();
-            inst->speed = std::hypot(inst->hspeed, inst->vspeed);
-            if (inst->speed > 0.0) {
-                double deg = std::atan2(-inst->vspeed, inst->hspeed) * 180.0 / 3.14159265358979323846;
-                if (deg < 0.0) deg += 360.0;
-                inst->direction = deg;
-            }
-            return true;
-        }
-        if (name == "speed") {
-            inst->speed = val.as_real();
-            const double rad = inst->direction * 3.14159265358979323846 / 180.0;
-            inst->hspeed = inst->speed * std::cos(rad);
-            inst->vspeed = -inst->speed * std::sin(rad);
-            return true;
-        }
-        if (name == "direction") {
-            inst->direction = val.as_real();
-            const double rad = inst->direction * 3.14159265358979323846 / 180.0;
-            inst->hspeed = inst->speed * std::cos(rad);
-            inst->vspeed = -inst->speed * std::sin(rad);
-            return true;
-        }
-        if (name == "gravity") { inst->gravity = val.as_real(); return true; }
-        if (name == "gravity_direction") { inst->gravity_direction = val.as_real(); return true; }
-        if (name == "friction") { inst->friction = val.as_real(); return true; }
-        if (name == "depth") { inst->depth = val.as_real(); return true; }
-        if (name == "sprite_index") { inst->sprite_index = val.as_int32(); return true; }
-        if (name == "mask_index") { inst->mask_index = val.as_int32(); return true; }
-        if (name == "image_index") { inst->image_index = val.as_real(); return true; }
-        if (name == "image_speed") { inst->image_speed = val.as_real(); return true; }
-        if (name == "image_xscale") { inst->image_xscale = val.as_real(); return true; }
-        if (name == "image_yscale") { inst->image_yscale = val.as_real(); return true; }
-        if (name == "image_angle") { inst->image_angle = val.as_real(); return true; }
-        if (name == "image_alpha") { inst->image_alpha = val.as_real(); return true; }
-        if (name == "image_blend") { inst->image_blend = static_cast<std::uint32_t>(val.as_int32()) & 0xFFFFFFu; return true; }
-        if (name == "visible") { inst->visible = val.as_bool(); return true; }
-        if (name == "solid") { inst->solid = val.as_bool(); return true; }
-        if (name == "persistent") { inst->persistent = val.as_bool(); return true; }
-        if (name == "alarm") {
-            const std::size_t idx = (array_idx >= 0 && array_idx < 12) ? static_cast<std::size_t>(array_idx) : 0u;
-            inst->alarm[idx] = val.as_real();
+    if (const auto it = builtin_var_name_to_id_.find(std::string(name)); it != builtin_var_name_to_id_.end()) {
+        if (write_builtin_var_by_id(it->second, target, array_idx, val)) {
             return true;
         }
     }
-
     if (extra_write_fn_ != nullptr && extra_write_fn_(user_data_, name, target, array_idx, val)) {
         return true;
     }
-
     return false;
 }
 
@@ -1430,7 +2134,8 @@ RefArray* Vm::prepare_array_for_write(RValue& slot) {
 RValue Vm::read_from_target(
     std::int32_t inst_type,
     YYObjectBase* explicit_obj,
-    std::string_view var_name,
+    const LinkedVarSymbol* sym,
+    std::uint16_t local_slot,
     bool has_array_index,
     std::int32_t array_index,
     CallFrame& frame) {
@@ -1458,20 +2163,32 @@ RValue Vm::read_from_target(
         return container.v.arr->get(static_cast<std::size_t>(array_index));
     };
 
+    const std::int32_t bid = (sym != nullptr) ? sym->builtin_var_id : -1;
+    const std::uint32_t name_id = (sym != nullptr) ? sym->name_id : kInvalidVarNameId;
+
     // Arguments scope (-15)
     if (inst_type == kScopeArg) {
         RValue out;
-        if (read_builtin_var(var_name, frame.self, has_array_index ? array_index : 0, out)) {
+        if (bid >= 0 && read_builtin_var_by_id(bid, frame.self, has_array_index ? array_index : 0, out)) {
+            return out;
+        }
+        if (extra_read_fn_ != nullptr && sym != nullptr &&
+            extra_read_fn_(user_data_, sym->name, frame.self, has_array_index ? array_index : 0, out)) {
             return out;
         }
         return RValue::make_undefined();
     }
 
-    // Local variable scope (-7)
+    // Local variable scope (-7): O(1) numeric slot lookup (fallback to extra_locals if unbound).
     if (inst_type == kScopeLocal) {
-        const auto it = frame.locals.find(std::string(var_name));
-        if (it != frame.locals.end()) {
-            return index_array_value(it->second);
+        if (local_slot < frame.local_count) {
+            return index_array_value(locals_stack_[frame.local_base + local_slot]);
+        }
+        if (name_id != kInvalidVarNameId) {
+            const auto it = frame.extra_locals.find(name_id);
+            if (it != frame.extra_locals.end()) {
+                return index_array_value(it->second);
+            }
         }
         return RValue::make_undefined();
     }
@@ -1479,8 +2196,8 @@ RValue Vm::read_from_target(
     // Static variable scope (-16)
     if (inst_type == kScopeStatic) {
         StaticObject* st = get_or_create_static_scope(frame.code_id);
-        if (st != nullptr) {
-            if (const RValue* v = st->find_var(var_name); v != nullptr) {
+        if (st != nullptr && name_id != kInvalidVarNameId) {
+            if (const RValue* v = st->find_var_id(name_id); v != nullptr) {
                 return index_array_value(*v);
             }
         }
@@ -1489,11 +2206,17 @@ RValue Vm::read_from_target(
 
     // Global variable scope (-5)
     if (inst_type == kScopeGlobal) {
-        if (const RValue* v = global_.find_own_var(var_name); v != nullptr) {
-            return index_array_value(*v);
+        if (name_id != kInvalidVarNameId) {
+            if (const RValue* v = global_.find_own_var_id(name_id); v != nullptr) {
+                return index_array_value(*v);
+            }
         }
         RValue out;
-        if (read_builtin_var(var_name, &global_, has_array_index ? array_index : 0, out)) {
+        if (bid >= 0 && read_builtin_var_by_id(bid, &global_, has_array_index ? array_index : 0, out)) {
+            return out;
+        }
+        if (extra_read_fn_ != nullptr && sym != nullptr &&
+            extra_read_fn_(user_data_, sym->name, &global_, has_array_index ? array_index : 0, out)) {
             return out;
         }
         return RValue::make_undefined();
@@ -1511,25 +2234,29 @@ RValue Vm::read_from_target(
         } else if (inst_type >= 0) {
             target = find_first_instance_of(inst_type);
         } else if (inst_type == kScopeAll) {
-            target = instances_.empty() ? nullptr : instances_.front().get();
+            target = find_first_instance_of(kScopeAll);
         }
     }
 
-    // Check built-ins first for Builtin/Self/Other/Instance scopes
+    // Check ID-bound built-ins first for Builtin/Self/Other/Instance scopes
     RValue builtin_val;
-    if (read_builtin_var(var_name, target, has_array_index ? array_index : 0, builtin_val)) {
+    if (bid >= 0 && read_builtin_var_by_id(bid, target, has_array_index ? array_index : 0, builtin_val)) {
+        return builtin_val;
+    }
+    if (extra_read_fn_ != nullptr && sym != nullptr &&
+        extra_read_fn_(user_data_, sym->name, target, has_array_index ? array_index : 0, builtin_val)) {
         return builtin_val;
     }
 
-    if (target != nullptr) {
-        if (const RValue* v = target->find_var(var_name); v != nullptr) {
+    if (target != nullptr && name_id != kInvalidVarNameId) {
+        if (const RValue* v = target->find_var_id(name_id); v != nullptr) {
             return index_array_value(*v);
         }
     }
 
     // In GMS 2.3+, unqualified global functions / global variables may live on global_
-    if (inst_type == kScopeBuiltin || inst_type == kScopeSelf) {
-        if (const RValue* gv = global_.find_own_var(var_name); gv != nullptr) {
+    if ((inst_type == kScopeBuiltin || inst_type == kScopeSelf) && name_id != kInvalidVarNameId) {
+        if (const RValue* gv = global_.find_own_var_id(name_id); gv != nullptr) {
             return index_array_value(*gv);
         }
     }
@@ -1540,7 +2267,8 @@ RValue Vm::read_from_target(
 void Vm::write_to_target(
     std::int32_t inst_type,
     YYObjectBase* explicit_obj,
-    std::string_view var_name,
+    const LinkedVarSymbol* sym,
+    std::uint16_t local_slot,
     bool has_array_index,
     std::int32_t array_index,
     RValue value,
@@ -1568,59 +2296,65 @@ void Vm::write_to_target(
         arr->set(static_cast<std::size_t>(array_index), value);
     };
 
+    const std::int32_t bid = (sym != nullptr) ? sym->builtin_var_id : -1;
+    const std::uint32_t name_id = (sym != nullptr) ? sym->name_id : kInvalidVarNameId;
+
     if (inst_type == kScopeArg) {
-        if (const int arg_i = parse_argument_index(var_name); arg_i >= 0) {
-            if (static_cast<std::size_t>(arg_i) >= frame.args.size()) {
-                frame.args.resize(static_cast<std::size_t>(arg_i) + 1u, RValue::make_undefined());
-            }
-            write_slot(frame.args[static_cast<std::size_t>(arg_i)]);
-        } else if (var_name == "argument" && has_array_index && array_index >= 0) {
-            if (static_cast<std::size_t>(array_index) >= frame.args.size()) {
-                frame.args.resize(static_cast<std::size_t>(array_index) + 1u, RValue::make_undefined());
-            }
-            frame.args[static_cast<std::size_t>(array_index)] = std::move(value);
+        if (sym != nullptr && sym->arg_index >= 0) {
+            write_slot(ensure_current_arg_slot(static_cast<std::size_t>(sym->arg_index)));
+        } else if (sym != nullptr && sym->arg_index == -2 && has_array_index && array_index >= 0) {
+            ensure_current_arg_slot(static_cast<std::size_t>(array_index)) = std::move(value);
         }
         return;
     }
 
     if (inst_type == kScopeLocal) {
-        write_slot(frame.locals[std::string(var_name)]);
+        if (local_slot < frame.local_count) {
+            write_slot(locals_stack_[frame.local_base + local_slot]);
+            return;
+        }
+        if (name_id != kInvalidVarNameId) {
+            write_slot(frame.extra_locals[name_id]);
+        }
         return;
     }
 
     if (inst_type == kScopeStatic) {
         StaticObject* st = get_or_create_static_scope(frame.code_id);
-        if (st != nullptr) {
-            write_slot(st->get_or_create_var(var_name));
+        if (st != nullptr && name_id != kInvalidVarNameId) {
+            write_slot(st->get_or_create_var_id(name_id));
         }
         return;
     }
 
     if (inst_type == kScopeGlobal) {
-        if (write_builtin_var(var_name, &global_, has_array_index ? array_index : 0, value)) {
+        if (bid >= 0 && write_builtin_var_by_id(bid, &global_, has_array_index ? array_index : 0, value)) {
             return;
         }
-        write_slot(global_.get_or_create_var(var_name));
+        if (extra_write_fn_ != nullptr && sym != nullptr &&
+            extra_write_fn_(user_data_, sym->name, &global_, has_array_index ? array_index : 0, value)) {
+            return;
+        }
+        if (name_id != kInvalidVarNameId) {
+            write_slot(global_.get_or_create_var_id(name_id));
+        }
         return;
     }
 
     // Multiple-target writes (e.g., obj_enemy.hp = 0 or all.visible = false)
     if (explicit_obj == nullptr && (inst_type == kScopeAll || (inst_type >= 0 && inst_type < 100000))) {
-        std::vector<InstanceObject*> targets;
-        if (inst_type == kScopeAll) {
-            for (const auto& inst : instances_) {
-                if (inst && inst->active && !inst->destroyed) {
-                    targets.push_back(inst.get());
-                }
-            }
-        } else {
-            targets = find_all_instances_of(inst_type);
-        }
+        const std::vector<InstanceObject*> targets = find_all_instances_of(inst_type);
         for (InstanceObject* t : targets) {
-            if (write_builtin_var(var_name, t, has_array_index ? array_index : 0, value)) {
+            if (bid >= 0 && write_builtin_var_by_id(bid, t, has_array_index ? array_index : 0, value)) {
                 continue;
             }
-            write_slot(t->get_or_create_var(var_name));
+            if (extra_write_fn_ != nullptr && sym != nullptr &&
+                extra_write_fn_(user_data_, sym->name, t, has_array_index ? array_index : 0, value)) {
+                continue;
+            }
+            if (name_id != kInvalidVarNameId) {
+                write_slot(t->get_or_create_var_id(name_id));
+            }
         }
         return;
     }
@@ -1636,32 +2370,45 @@ void Vm::write_to_target(
         }
     }
 
-    if (write_builtin_var(var_name, target, has_array_index ? array_index : 0, value)) {
+    if (bid >= 0 && write_builtin_var_by_id(bid, target, has_array_index ? array_index : 0, value)) {
+        return;
+    }
+    if (extra_write_fn_ != nullptr && sym != nullptr &&
+        extra_write_fn_(user_data_, sym->name, target, has_array_index ? array_index : 0, value)) {
         return;
     }
 
-    if (target != nullptr) {
-        write_slot(target->get_or_create_var(var_name));
+    if (target != nullptr && name_id != kInvalidVarNameId) {
+        write_slot(target->get_or_create_var_id(name_id));
     }
 }
 
 RValue Vm::read_var_op(const VmInstruction& insn, CallFrame& frame) {
     const std::uint32_t vid = insn.imm.u32;
-    const std::string_view var_name = (vid < program_.var_symbols.size())
-        ? std::string_view(program_.var_symbols[vid].name)
-        : std::string_view{};
+    const LinkedVarSymbol* sym = (vid < program_.var_symbols.size())
+        ? &program_.var_symbols[vid]
+        : nullptr;
 
     if (insn.op == VmOp::PushLocal) {
-        return read_from_target(kScopeLocal, nullptr, var_name, false, 0, frame);
+        if (insn.aux < frame.local_count) {
+            return locals_stack_[frame.local_base + insn.aux];
+        }
+        return read_from_target(kScopeLocal, nullptr, sym, insn.aux, false, 0, frame);
     }
     if (insn.op == VmOp::PushGlobal) {
-        return read_from_target(kScopeGlobal, nullptr, var_name, false, 0, frame);
+        return read_from_target(kScopeGlobal, nullptr, sym, kInvalidLocalSlot, false, 0, frame);
     }
     if (insn.op == VmOp::PushBuiltin) {
-        return read_from_target(kScopeBuiltin, nullptr, var_name, false, 0, frame);
+        return read_from_target(kScopeBuiltin, nullptr, sym, kInvalidLocalSlot, false, 0, frame);
     }
 
     const std::uint8_t ref_type = insn.extra;
+    // Fast path for non-indexed local push via PushVar
+    if (insn.inst_type == kScopeLocal && ref_type != kRefArray && ref_type != kRefStackTop &&
+        ref_type != kRefRoomInstance && insn.aux < frame.local_count) {
+        return locals_stack_[frame.local_base + insn.aux];
+    }
+
     bool has_array_idx = false;
     std::int32_t array_idx = 0;
     std::int32_t inst_type = static_cast<std::int32_t>(insn.inst_type);
@@ -1701,8 +2448,9 @@ RValue Vm::read_var_op(const VmInstruction& insn, CallFrame& frame) {
                 }
                 explicit_obj = resolve_object_target(target, frame.self);
                 if (explicit_obj == nullptr && target.is_undefined()) {
+                    const std::string_view vname = (sym != nullptr) ? std::string_view(sym->name) : std::string_view{};
                     throw_runtime_error(log_format("Variable <undefined>.%.*s cannot be resolved",
-                                                   static_cast<int>(var_name.size()), var_name.data()));
+                                                   static_cast<int>(vname.size()), vname.data()));
                     return RValue::make_undefined();
                 }
             }
@@ -1719,16 +2467,23 @@ RValue Vm::read_var_op(const VmInstruction& insn, CallFrame& frame) {
         explicit_obj = resolve_object_target(target, frame.self);
     }
 
-    return read_from_target(inst_type, explicit_obj, var_name, has_array_idx, array_idx, frame);
+    return read_from_target(inst_type, explicit_obj, sym, insn.aux, has_array_idx, array_idx, frame);
 }
 
 void Vm::write_var_op(const VmInstruction& insn, CallFrame& frame) {
-    const std::uint32_t vid = insn.imm.u32;
-    const std::string_view var_name = (vid < program_.var_symbols.size())
-        ? std::string_view(program_.var_symbols[vid].name)
-        : std::string_view{};
-
     const std::uint8_t ref_type = insn.extra;
+    // Fast path for non-indexed local pop
+    if (insn.inst_type == kScopeLocal && ref_type != kRefArray && ref_type != kRefStackTop &&
+        ref_type != kRefRoomInstance && insn.aux < frame.local_count) {
+        locals_stack_[frame.local_base + insn.aux] = pop();
+        return;
+    }
+
+    const std::uint32_t vid = insn.imm.u32;
+    const LinkedVarSymbol* sym = (vid < program_.var_symbols.size())
+        ? &program_.var_symbols[vid]
+        : nullptr;
+
     bool has_array_idx = false;
     std::int32_t array_idx = 0;
     std::int32_t inst_type = static_cast<std::int32_t>(insn.inst_type);
@@ -1767,7 +2522,7 @@ void Vm::write_var_op(const VmInstruction& insn, CallFrame& frame) {
     }
 
     RValue value = pop();
-    write_to_target(inst_type, explicit_obj, var_name, has_array_idx, array_idx, std::move(value), frame);
+    write_to_target(inst_type, explicit_obj, sym, insn.aux, has_array_idx, array_idx, std::move(value), frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -1796,6 +2551,8 @@ Result<RValue> Vm::execute_code(
     const std::size_t base_depth = frames_.size();
     const std::size_t base_stack = stack_.size();
     const std::size_t base_env = env_stack_.size();
+    const std::size_t base_args = frame_args_stack_.size();
+    const std::size_t base_locals = locals_stack_.size();
 
     CallFrame frame{};
     frame.code_id = code_id;
@@ -1806,12 +2563,19 @@ Result<RValue> Vm::execute_code(
     frame.other = (other != nullptr) ? other : frame.self;
     frame.stack_base = base_stack;
     frame.env_base = base_env;
+    frame.arg_base = base_args;
+    frame.arg_count = (args != nullptr) ? argc : 0u;
+    frame.local_base = base_locals;
+    frame.local_count = entry.local_slot_count;
     frame.is_constructor = is_constructor;
     frame.event_owner_obj = event_owner_obj;
     frame.event_type = event_type;
     frame.event_subtype = event_subtype;
     if (args != nullptr && argc > 0u) {
-        frame.args.assign(args, args + argc);
+        frame_args_stack_.insert(frame_args_stack_.end(), args, args + argc);
+    }
+    if (frame.local_count > 0u) {
+        locals_stack_.resize(base_locals + frame.local_count, RValue::make_undefined());
     }
 
     frames_.push_back(std::move(frame));
@@ -1941,11 +2705,15 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
             // Implicit return / fall-off end of code entry
             const std::size_t sbase = frame.stack_base;
             const std::size_t ebase = frame.env_base;
+            const std::size_t abase = frame.arg_base;
+            const std::size_t lbase = frame.local_base;
             const bool is_ctor = frame.is_constructor;
             YYObjectBase* self_obj = frame.self;
             frames_.pop_back();
             stack_.resize(sbase);
             env_stack_.resize(ebase);
+            frame_args_stack_.resize(abase);
+            locals_stack_.resize(lbase);
             push(is_ctor ? RValue::make_object(self_obj) : RValue::make_real(0.0));
             continue;
         }
@@ -2285,9 +3053,10 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                             targets.push_back(inst);
                         }
                     } else if (rt == AssetRefType::Object) {
-                        for (InstanceObject* inst : find_all_instances_of(idx)) {
+                        for_each_matching_instance(idx, [&](InstanceObject* inst) {
                             targets.push_back(inst);
-                        }
+                            return true;
+                        });
                     }
                 } else {
                     const std::int32_t id = target_val.as_int32();
@@ -2298,11 +3067,10 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                     } else if (id == kScopeGlobal) {
                         targets.push_back(&global_);
                     } else if (id == kScopeAll) {
-                        for (const auto& inst : instances_) {
-                            if (inst && inst->active && !inst->destroyed) {
-                                targets.push_back(inst.get());
-                            }
-                        }
+                        for_each_matching_instance(kScopeAll, [&](InstanceObject* inst) {
+                            targets.push_back(inst);
+                            return true;
+                        });
                     } else if (id == kScopeNoone) {
                         // empty
                     } else if (id >= 100000) {
@@ -2310,9 +3078,10 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                             targets.push_back(inst);
                         }
                     } else if (id >= 0) {
-                        for (InstanceObject* inst : find_all_instances_of(id)) {
+                        for_each_matching_instance(id, [&](InstanceObject* inst) {
                             targets.push_back(inst);
-                        }
+                            return true;
+                        });
                     }
                 }
 
@@ -2371,14 +3140,9 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 const std::uint32_t fid = insn.imm.u32;
                 const std::size_t argc = static_cast<std::size_t>(insn.aux);
 
-                // Arguments were pushed in reverse order: arg[0] is on TOP of stack!
-                std::vector<RValue> call_args;
-                call_args.reserve(argc);
-                for (std::size_t i = 0; i < argc; ++i) {
-                    call_args.push_back(pop());
-                }
-
                 if (fid >= program_.func_symbols.size()) {
+                    const std::size_t drop = std::min(argc, stack_.size());
+                    stack_.resize(stack_.size() - drop);
                     throw_runtime_error(log_format("Invalid function index %u", fid));
                     break;
                 }
@@ -2389,8 +3153,16 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                     static_cast<std::size_t>(fsym.code_id) < program_.code_entries.size()) {
                     const LinkedCodeEntry& callee_entry = program_.code_entries[static_cast<std::size_t>(fsym.code_id)];
                     if (callee_entry.entry_ip >= callee_entry.end_ip) {
+                        const std::size_t drop = std::min(argc, stack_.size());
+                        stack_.resize(stack_.size() - drop);
                         push(RValue::make_real(0.0));
                     } else {
+                        const std::size_t arg_base = frame_args_stack_.size();
+                        pop_args_into_vector(argc, frame_args_stack_);
+                        const std::size_t local_base = locals_stack_.size();
+                        if (callee_entry.local_slot_count > 0u) {
+                            locals_stack_.resize(local_base + callee_entry.local_slot_count, RValue::make_undefined());
+                        }
                         CallFrame next{};
                         next.code_id = static_cast<std::uint32_t>(fsym.code_id);
                         next.blob_index = callee_entry.blob_index;
@@ -2400,18 +3172,24 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                         next.other = frame.other;
                         next.stack_base = stack_.size();
                         next.env_base = env_stack_.size();
-                        next.args = std::move(call_args);
+                        next.arg_base = arg_base;
+                        next.arg_count = argc;
+                        next.local_base = local_base;
+                        next.local_count = callee_entry.local_slot_count;
                         frames_.push_back(std::move(next));
                     }
                     break;
                 }
+
+                // Built-in or dynamic call: pop arguments into reusable per-depth argument buffer.
+                ScopedArgBuffer call_args(*this, argc);
 
                 if (fid < func_builtins_.size() && func_builtins_[fid] != nullptr) {
                     RValue ret = func_builtins_[fid](
                         *this,
                         frame.self,
                         frame.other,
-                        call_args.empty() ? nullptr : call_args.data(),
+                        call_args.data(),
                         call_args.size());
                     if (!exception_pending_dispatch_ && !unhandled_exception_) {
                         push(std::move(ret));
@@ -2420,9 +3198,10 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 }
 
                 // Fallback: look up user function stored on self or global (GMS 2.3+)
-                const RValue* dyn_fn = (frame.self != nullptr) ? frame.self->find_var(fsym.name) : nullptr;
-                if (dyn_fn == nullptr) {
-                    dyn_fn = global_.find_own_var(fsym.name);
+                const RValue* dyn_fn = (frame.self != nullptr && fsym.name_id != kInvalidVarNameId)
+                    ? frame.self->find_var_id(fsym.name_id) : nullptr;
+                if (dyn_fn == nullptr && fsym.name_id != kInvalidVarNameId) {
+                    dyn_fn = global_.find_own_var_id(fsym.name_id);
                 }
                 if (dyn_fn != nullptr && (dyn_fn->is_method() || dyn_fn->is_ref())) {
                     RValue fn_copy = *dyn_fn;
@@ -2430,7 +3209,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                         fn_copy,
                         frame.self,
                         frame.self,
-                        call_args.empty() ? nullptr : call_args.data(),
+                        call_args.data(),
                         call_args.size(),
                         false);
                     if (!res) {
@@ -2453,11 +3232,6 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 // Stack (bottom -> top): [arg[argc-1], ..., arg[0], receiver_self, callee_fn]
                 const RValue callee = pop();
                 const RValue receiver_val = pop();
-                std::vector<RValue> call_args;
-                call_args.reserve(argc);
-                for (std::size_t i = 0; i < argc; ++i) {
-                    call_args.push_back(pop());
-                }
 
                 YYObjectBase* receiver_obj = resolve_object_target(receiver_val, frame.self);
                 if (receiver_obj == nullptr) {
@@ -2478,8 +3252,16 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                         static_cast<std::size_t>(m->code_id) < program_.code_entries.size()) {
                         const LinkedCodeEntry& entry = program_.code_entries[static_cast<std::size_t>(m->code_id)];
                         if (entry.entry_ip >= entry.end_ip) {
+                            const std::size_t drop = std::min(argc, stack_.size());
+                            stack_.resize(stack_.size() - drop);
                             push(RValue::make_real(0.0));
                         } else {
+                            const std::size_t arg_base = frame_args_stack_.size();
+                            pop_args_into_vector(argc, frame_args_stack_);
+                            const std::size_t local_base = locals_stack_.size();
+                            if (entry.local_slot_count > 0u) {
+                                locals_stack_.resize(local_base + entry.local_slot_count, RValue::make_undefined());
+                            }
                             CallFrame next{};
                             next.code_id = static_cast<std::uint32_t>(m->code_id);
                             next.blob_index = entry.blob_index;
@@ -2490,18 +3272,22 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                             next.other = frame.self;
                             next.stack_base = stack_.size();
                             next.env_base = env_stack_.size();
-                            next.args = std::move(call_args);
+                            next.arg_base = arg_base;
+                            next.arg_count = argc;
+                            next.local_base = local_base;
+                            next.local_count = entry.local_slot_count;
                             frames_.push_back(std::move(next));
                         }
                         break;
                     }
                 }
 
+                ScopedArgBuffer call_args(*this, argc);
                 const auto res = call_value(
                     callee,
                     receiver_obj,
                     frame.self,
-                    call_args.empty() ? nullptr : call_args.data(),
+                    call_args.data(),
                     call_args.size(),
                     false);
                 if (!res) {
@@ -2517,11 +3303,15 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 RValue ret_val = pop();
                 const std::size_t sbase = frame.stack_base;
                 const std::size_t ebase = frame.env_base;
+                const std::size_t abase = frame.arg_base;
+                const std::size_t lbase = frame.local_base;
                 const bool is_ctor = frame.is_constructor;
                 YYObjectBase* self_obj = frame.self;
                 frames_.pop_back();
                 stack_.resize(sbase);
                 env_stack_.resize(ebase);
+                frame_args_stack_.resize(abase);
+                locals_stack_.resize(lbase);
                 push(is_ctor ? RValue::make_object(self_obj) : std::move(ret_val));
                 break;
             }
@@ -2529,11 +3319,15 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
             case VmOp::Exit: {
                 const std::size_t sbase = frame.stack_base;
                 const std::size_t ebase = frame.env_base;
+                const std::size_t abase = frame.arg_base;
+                const std::size_t lbase = frame.local_base;
                 const bool is_ctor = frame.is_constructor;
                 YYObjectBase* self_obj = frame.self;
                 frames_.pop_back();
                 stack_.resize(sbase);
                 env_stack_.resize(ebase);
+                frame_args_stack_.resize(abase);
+                locals_stack_.resize(lbase);
                 push(is_ctor ? RValue::make_object(self_obj) : RValue::make_real(0.0));
                 break;
             }

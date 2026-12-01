@@ -147,16 +147,11 @@ public:
         rng_.seed(seed);
     }
 
-    // Collision engine (AABB + rotated bbox)
-    struct BBox {
-        double left = 0.0;
-        double top = 0.0;
-        double right = 0.0;
-        double bottom = 0.0;
-        bool valid = false;
-    };
+    // Collision engine (AABB + rotated bbox, backed by Vm cached bounds)
+    using BBox = InstanceBBox;
 
     BBox compute_bbox(const InstanceObject& inst, double at_x, double at_y) const;
+    const BBox& get_bbox(const InstanceObject& inst) const;
     bool bboxes_overlap(const BBox& a, const BBox& b) const noexcept;
     bool point_in_bbox(double px, double py, const BBox& b) const noexcept;
     bool circle_overlaps_bbox(double cx, double cy, double r, const BBox& b) const noexcept;
@@ -184,6 +179,7 @@ private:
     void render_room_pass(float vx, float vy, float vw, float vh);
     void render_gms2_layer(const RoomLayer& layer, float vx, float vy, float vw, float vh);
 
+    void register_runtime_builtin_vars();
     static bool extra_builtin_read(void* ud, std::string_view name, YYObjectBase* target, std::int32_t idx, RValue& out);
     static bool extra_builtin_write(void* ud, std::string_view name, YYObjectBase* target, std::int32_t idx, const RValue& val);
 
@@ -214,6 +210,14 @@ private:
     float draw_alpha_ = 1.0f;
     std::int32_t draw_halign_ = 0;
     std::int32_t draw_valign_ = 0;
+
+    struct StaticDrawItem {
+        double depth = 0.0;
+        std::size_t order = 0;
+        std::uint8_t kind = 0; // 0=layer, 1=tile
+        const void* ptr = nullptr;
+    };
+    std::vector<StaticDrawItem> static_draw_items_;
 
     bool action_relative_ = false;
     std::uint32_t rng_seed_ = 0x12345678u;

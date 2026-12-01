@@ -816,15 +816,13 @@ RValue bi_motion_add(Vm&, YYObjectBase* self, YYObjectBase*, const RValue* args,
 }
 
 RValue bi_instance_nearest(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
-    GameRuntime* rt = get_rt(vm);
-    if (rt == nullptr || argc < 3u) return RValue::make_real(-4.0);
+    if (argc < 3u) return RValue::make_real(-4.0);
     const double x = args[0].as_real();
     const double y = args[1].as_real();
     const std::int32_t obj = args[2].as_int32();
     double best_d2 = 1e30;
     std::int32_t best_id = -4;
-    for (const auto& inst : vm.instances()) {
-        if (!inst || !rt->matches_object_filter(*inst, obj)) continue;
+    vm.for_each_matching_instance(obj, [&](InstanceObject* inst) {
         const double dx = inst->x - x;
         const double dy = inst->y - y;
         const double d2 = dx * dx + dy * dy;
@@ -832,20 +830,19 @@ RValue bi_instance_nearest(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* a
             best_d2 = d2;
             best_id = inst->instance_id;
         }
-    }
+        return true;
+    });
     return RValue::make_real(static_cast<double>(best_id));
 }
 
 RValue bi_instance_furthest(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
-    GameRuntime* rt = get_rt(vm);
-    if (rt == nullptr || argc < 3u) return RValue::make_real(-4.0);
+    if (argc < 3u) return RValue::make_real(-4.0);
     const double x = args[0].as_real();
     const double y = args[1].as_real();
     const std::int32_t obj = args[2].as_int32();
     double best_d2 = -1.0;
     std::int32_t best_id = -4;
-    for (const auto& inst : vm.instances()) {
-        if (!inst || !rt->matches_object_filter(*inst, obj)) continue;
+    vm.for_each_matching_instance(obj, [&](InstanceObject* inst) {
         const double dx = inst->x - x;
         const double dy = inst->y - y;
         const double d2 = dx * dx + dy * dy;
@@ -853,22 +850,26 @@ RValue bi_instance_furthest(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* 
             best_d2 = d2;
             best_id = inst->instance_id;
         }
-    }
+        return true;
+    });
     return RValue::make_real(static_cast<double>(best_id));
 }
 
 RValue bi_instance_find(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
-    GameRuntime* rt = get_rt(vm);
-    if (rt == nullptr || argc < 2u) return RValue::make_real(-4.0);
+    if (argc < 2u) return RValue::make_real(-4.0);
     const std::int32_t obj = args[0].as_int32();
     std::int32_t n = args[1].as_int32();
     if (n < 0) return RValue::make_real(-4.0);
-    for (const auto& inst : vm.instances()) {
-        if (!inst || !rt->matches_object_filter(*inst, obj)) continue;
-        if (n == 0) return RValue::make_real(static_cast<double>(inst->instance_id));
+    std::int32_t found_id = -4;
+    vm.for_each_matching_instance(obj, [&](InstanceObject* inst) {
+        if (n == 0) {
+            found_id = inst->instance_id;
+            return false;
+        }
         --n;
-    }
-    return RValue::make_real(-4.0);
+        return true;
+    });
+    return RValue::make_real(static_cast<double>(found_id));
 }
 
 RValue bi_instance_deactivate_all(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
@@ -876,7 +877,7 @@ RValue bi_instance_deactivate_all(Vm& vm, YYObjectBase* self, YYObjectBase*, con
     for (const auto& inst : vm.instances()) {
         if (!inst || inst->destroyed) continue;
         if (notme && inst.get() == self) continue;
-        inst->active = false;
+        vm.set_instance_active(inst.get(), false);
     }
     return RValue::make_undefined();
 }
@@ -884,18 +885,18 @@ RValue bi_instance_deactivate_all(Vm& vm, YYObjectBase* self, YYObjectBase*, con
 RValue bi_instance_deactivate_object(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
     if (argc < 1u) return RValue::make_undefined();
     const std::int32_t obj = args[0].as_int32();
-    for (const auto& inst : vm.instances()) {
-        if (!inst || inst->destroyed) continue;
-        if (obj == -3 || inst->instance_id == obj || vm.is_object_or_ancestor(inst->object_index, obj)) {
-            inst->active = false;
-        }
-    }
+    vm.for_each_matching_instance(obj, [&](InstanceObject* inst) {
+        vm.set_instance_active(inst, false);
+        return true;
+    });
     return RValue::make_undefined();
 }
 
 RValue bi_instance_activate_all(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
     for (const auto& inst : vm.instances()) {
-        if (inst && !inst->destroyed) inst->active = true;
+        if (inst && !inst->destroyed) {
+            vm.set_instance_active(inst.get(), true);
+        }
     }
     return RValue::make_undefined();
 }
@@ -906,7 +907,7 @@ RValue bi_instance_activate_object(Vm& vm, YYObjectBase*, YYObjectBase*, const R
     for (const auto& inst : vm.instances()) {
         if (!inst || inst->destroyed) continue;
         if (obj == -3 || inst->instance_id == obj || vm.is_object_or_ancestor(inst->object_index, obj)) {
-            inst->active = true;
+            vm.set_instance_active(inst.get(), true);
         }
     }
     return RValue::make_undefined();
@@ -919,15 +920,15 @@ RValue bi_distance_to_point(Vm&, YYObjectBase* self, YYObjectBase*, const RValue
 }
 
 RValue bi_distance_to_object(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
-    GameRuntime* rt = get_rt(vm);
     const InstanceObject* inst = as_inst(self);
-    if (rt == nullptr || inst == nullptr || argc < 1u) return RValue::make_real(1e9);
+    if (inst == nullptr || argc < 1u) return RValue::make_real(1e9);
     const std::int32_t obj = args[0].as_int32();
     double best = 1e9;
-    for (const auto& other : vm.instances()) {
-        if (!other || other.get() == inst || !rt->matches_object_filter(*other, obj)) continue;
+    vm.for_each_matching_instance(obj, [&](InstanceObject* other) {
+        if (other == inst) return true;
         best = std::min(best, std::hypot(other->x - inst->x, other->y - inst->y));
-    }
+        return true;
+    });
     return RValue::make_real(best);
 }
 
@@ -1468,7 +1469,11 @@ RValue bi_action_set_relative(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue
 RValue bi_action_sprite_set(Vm&, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
     InstanceObject* inst = as_inst(self);
     if (inst != nullptr && argc >= 3u) {
-        inst->sprite_index = args[0].as_int32();
+        const std::int32_t spr = args[0].as_int32();
+        if (inst->sprite_index != spr) {
+            inst->sprite_index = spr;
+            inst->mark_bbox_dirty();
+        }
         const double sub = args[1].as_real();
         if (sub >= 0.0) {
             inst->image_index = sub;
@@ -1678,7 +1683,7 @@ RValue bi_action_if_variable(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*
 
 RValue bi_action_if_number(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
     if (argc < 3u) return RValue::make_bool(false);
-    const double cnt = static_cast<double>(vm.find_all_instances_of(args[0].as_int32()).size());
+    const double cnt = static_cast<double>(vm.count_instances_of(args[0].as_int32()));
     return RValue::make_bool(eval_action_cmp(cnt, args[1].as_real(), args[2].as_int32(), vm.math_epsilon()));
 }
 
@@ -1702,6 +1707,7 @@ RValue bi_action_move_to(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue
             inst->x = args[0].as_real();
             inst->y = args[1].as_real();
         }
+        inst->mark_bbox_dirty();
     }
     return RValue::make_undefined();
 }
@@ -1710,6 +1716,7 @@ RValue bi_action_move_start(Vm&, YYObjectBase* self, YYObjectBase*, const RValue
     if (InstanceObject* inst = as_inst(self)) {
         inst->x = inst->xstart;
         inst->y = inst->ystart;
+        inst->mark_bbox_dirty();
     }
     return RValue::make_undefined();
 }
@@ -1726,6 +1733,265 @@ RValue bi_action_reverse_ydir(Vm&, YYObjectBase* self, YYObjectBase*, const RVal
         inst->vspeed = -inst->vspeed;
     }
     return RValue::make_undefined();
+}
+
+RValue bi_sprite_get_texture(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 2u) return RValue::make_real(-1.0);
+    const std::int32_t spr_id = args[0].as_int32();
+    const std::int32_t subimg = args[1].as_int32();
+    const auto& sprites = rt->game_data().sprites;
+    if (spr_id < 0 || static_cast<std::size_t>(spr_id) >= sprites.size()) return RValue::make_real(-1.0);
+    const SpriteAsset& spr = sprites[static_cast<std::size_t>(spr_id)];
+    if (spr.frame_tpag_indices.empty()) return RValue::make_real(-1.0);
+    const std::int32_t n = static_cast<std::int32_t>(spr.frame_tpag_indices.size());
+    std::int32_t f = subimg % n;
+    if (f < 0) f += n;
+    const std::int32_t tpag_idx = spr.frame_tpag_indices[static_cast<std::size_t>(f)];
+    if (tpag_idx < 0 || static_cast<std::size_t>(tpag_idx) >= rt->game_data().tpag_items.size()) {
+        return RValue::make_real(-1.0);
+    }
+    return RValue::make_real(static_cast<double>(rt->game_data().tpag_items[static_cast<std::size_t>(tpag_idx)].sheet_id));
+}
+
+RValue bi_background_get_texture(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u) return RValue::make_real(-1.0);
+    const std::int32_t bg_id = args[0].as_int32();
+    const auto& bgs = rt->game_data().backgrounds;
+    if (bg_id < 0 || static_cast<std::size_t>(bg_id) >= bgs.size()) return RValue::make_real(-1.0);
+    const std::int32_t tpag_idx = bgs[static_cast<std::size_t>(bg_id)].tpag_index;
+    if (tpag_idx < 0 || static_cast<std::size_t>(tpag_idx) >= rt->game_data().tpag_items.size()) {
+        return RValue::make_real(-1.0);
+    }
+    return RValue::make_real(static_cast<double>(rt->game_data().tpag_items[static_cast<std::size_t>(tpag_idx)].sheet_id));
+}
+
+RValue bi_font_get_texture(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u) return RValue::make_real(-1.0);
+    const std::int32_t f_id = args[0].as_int32();
+    const auto& fonts = rt->game_data().fonts;
+    if (f_id < 0 || static_cast<std::size_t>(f_id) >= fonts.size()) return RValue::make_real(-1.0);
+    const std::int32_t tpag_idx = fonts[static_cast<std::size_t>(f_id)].tpag_index;
+    if (tpag_idx < 0 || static_cast<std::size_t>(tpag_idx) >= rt->game_data().tpag_items.size()) {
+        return RValue::make_real(-1.0);
+    }
+    return RValue::make_real(static_cast<double>(rt->game_data().tpag_items[static_cast<std::size_t>(tpag_idx)].sheet_id));
+}
+
+// ---------------------------------------------------------------------------
+// Texture Group & Page Residency Built-ins (WAD 17)
+// ---------------------------------------------------------------------------
+
+const TextureGroupInfo* find_wad_texture_group(const GameData& data, std::string_view name) noexcept {
+    for (const TextureGroupInfo& g : data.texture_groups) {
+        if (g.name == name) return &g;
+    }
+    return nullptr;
+}
+
+RValue make_i32_ref_array(Vm& vm, const std::vector<std::int32_t>& ids) {
+    RefArray* arr = vm.heap().alloc_array(ids.size(), vm.current_array_owner());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        arr->elements[i] = RValue::make_real(static_cast<double>(ids[i]));
+    }
+    return RValue::make_array(arr);
+}
+
+RValue bi_texturegroup_get_names(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
+    GameRuntime* rt = get_rt(vm);
+    RefArray* arr = vm.heap().alloc_array(0u, vm.current_array_owner());
+    if (rt == nullptr) return RValue::make_array(arr);
+    if (rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        const auto& groups = rt->renderer()->texture_groups();
+        arr->elements.reserve(groups.size());
+        for (const TextureGroupRuntime& g : groups) {
+            arr->elements.push_back(RValue::make_string(g.name));
+        }
+    } else if (!rt->game_data().texture_groups.empty()) {
+        arr->elements.reserve(rt->game_data().texture_groups.size());
+        for (const TextureGroupInfo& g : rt->game_data().texture_groups) {
+            arr->elements.push_back(RValue::make_string(g.name));
+        }
+    } else {
+        arr->elements.push_back(RValue::make_string("Default"));
+    }
+    return RValue::make_array(arr);
+}
+
+RValue bi_texturegroup_exists(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u) return RValue::make_bool(false);
+    const std::string name = args[0].to_gml_string();
+    if (rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        return RValue::make_bool(rt->renderer()->texture_group_exists(name));
+    }
+    if (!rt->game_data().texture_groups.empty()) {
+        return RValue::make_bool(find_wad_texture_group(rt->game_data(), name) != nullptr);
+    }
+    return RValue::make_bool(name == "Default");
+}
+
+RValue bi_texturegroup_get_textures(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u) return RValue::make_array(vm.heap().alloc_array(0u, vm.current_array_owner()));
+    const std::string name = args[0].to_gml_string();
+    if (rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        const std::int32_t gi = rt->renderer()->find_texture_group_index(name);
+        if (gi >= 0) {
+            return make_i32_ref_array(vm, rt->renderer()->texture_groups()[static_cast<std::size_t>(gi)].texture_page_ids);
+        }
+    } else if (const TextureGroupInfo* g = find_wad_texture_group(rt->game_data(), name)) {
+        return make_i32_ref_array(vm, g->texture_page_ids);
+    } else if (rt->game_data().texture_groups.empty() && name == "Default") {
+        RefArray* arr = vm.heap().alloc_array(rt->game_data().textures.size(), vm.current_array_owner());
+        for (std::size_t i = 0; i < rt->game_data().textures.size(); ++i) {
+            arr->elements[i] = RValue::make_real(static_cast<double>(i));
+        }
+        return RValue::make_array(arr);
+    }
+    return RValue::make_array(vm.heap().alloc_array(0u, vm.current_array_owner()));
+}
+
+RValue bi_texturegroup_get_sprites(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u) return RValue::make_array(vm.heap().alloc_array(0u, vm.current_array_owner()));
+    const std::string name = args[0].to_gml_string();
+    if (rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        const std::int32_t gi = rt->renderer()->find_texture_group_index(name);
+        if (gi >= 0) {
+            return make_i32_ref_array(vm, rt->renderer()->texture_groups()[static_cast<std::size_t>(gi)].sprite_ids);
+        }
+    } else if (const TextureGroupInfo* g = find_wad_texture_group(rt->game_data(), name)) {
+        return make_i32_ref_array(vm, g->sprite_ids);
+    }
+    return RValue::make_array(vm.heap().alloc_array(0u, vm.current_array_owner()));
+}
+
+RValue bi_texturegroup_get_fonts(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u) return RValue::make_array(vm.heap().alloc_array(0u, vm.current_array_owner()));
+    const std::string name = args[0].to_gml_string();
+    if (rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        const std::int32_t gi = rt->renderer()->find_texture_group_index(name);
+        if (gi >= 0) {
+            return make_i32_ref_array(vm, rt->renderer()->texture_groups()[static_cast<std::size_t>(gi)].font_ids);
+        }
+    } else if (const TextureGroupInfo* g = find_wad_texture_group(rt->game_data(), name)) {
+        return make_i32_ref_array(vm, g->font_ids);
+    }
+    return RValue::make_array(vm.heap().alloc_array(0u, vm.current_array_owner()));
+}
+
+RValue bi_texturegroup_get_tilesets(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u) return RValue::make_array(vm.heap().alloc_array(0u, vm.current_array_owner()));
+    const std::string name = args[0].to_gml_string();
+    if (rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        const std::int32_t gi = rt->renderer()->find_texture_group_index(name);
+        if (gi >= 0) {
+            return make_i32_ref_array(vm, rt->renderer()->texture_groups()[static_cast<std::size_t>(gi)].tileset_ids);
+        }
+    } else if (const TextureGroupInfo* g = find_wad_texture_group(rt->game_data(), name)) {
+        return make_i32_ref_array(vm, g->tileset_ids);
+    }
+    return RValue::make_array(vm.heap().alloc_array(0u, vm.current_array_owner()));
+}
+
+RValue bi_texturegroup_load(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u || !args[0].is_string()) return RValue::make_real(-1.0);
+    const std::string name = args[0].to_gml_string();
+    const bool prefetch = (argc >= 2u) ? args[1].as_bool() : true;
+    if (rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        return RValue::make_real(rt->renderer()->load_texture_group(name, prefetch) ? 0.0 : -1.0);
+    }
+    const bool exists = !rt->game_data().texture_groups.empty()
+        ? (find_wad_texture_group(rt->game_data(), name) != nullptr)
+        : (name == "Default");
+    return RValue::make_real(exists ? 0.0 : -1.0);
+}
+
+RValue bi_texturegroup_unload(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u || !args[0].is_string()) return RValue::make_real(-1.0);
+    const std::string name = args[0].to_gml_string();
+    if (rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        return RValue::make_real(rt->renderer()->unload_texture_group(name) ? 0.0 : -1.0);
+    }
+    if (const TextureGroupInfo* g = find_wad_texture_group(rt->game_data(), name)) {
+        return RValue::make_real(g->load_type != 0u ? 0.0 : -1.0);
+    }
+    return RValue::make_real(-1.0);
+}
+
+RValue bi_texturegroup_get_status(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u || !args[0].is_string()) return RValue::make_real(-1.0);
+    const std::string name = args[0].to_gml_string();
+    if (rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        return RValue::make_real(static_cast<double>(rt->renderer()->get_texture_group_status(name)));
+    }
+    if (!rt->game_data().texture_groups.empty()) {
+        if (const TextureGroupInfo* g = find_wad_texture_group(rt->game_data(), name)) {
+            return RValue::make_real(g->load_type == 0u ? 2.0 : 0.0);
+        }
+        return RValue::make_real(-1.0);
+    }
+    return RValue::make_real(name == "Default" ? 2.0 : -1.0);
+}
+
+RValue bi_texturegroup_set_mode(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt != nullptr && argc >= 1u && rt->renderer() != nullptr) {
+        rt->renderer()->set_texture_group_mode(args[0].as_bool());
+    }
+    return RValue::make_real(-1.0);
+}
+
+RValue bi_texture_is_ready(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt == nullptr || argc < 1u) return RValue::make_real(0.0);
+    if (rt->renderer() == nullptr || !rt->renderer()->is_initialized()) {
+        return RValue::make_real(1.0);
+    }
+    if (args[0].is_string()) {
+        return RValue::make_real(rt->renderer()->is_texture_group_ready(args[0].as_string_view()) ? 1.0 : 0.0);
+    }
+    const std::int32_t sid = args[0].as_int32();
+    if (sid < 0) return RValue::make_real(0.0);
+    return RValue::make_real(rt->renderer()->is_texture_page_ready(static_cast<std::uint32_t>(sid)) ? 1.0 : 0.0);
+}
+
+RValue bi_texture_prefetch(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt != nullptr && argc >= 1u && rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        if (args[0].is_string()) {
+            (void)rt->renderer()->prefetch_texture_group(args[0].as_string_view());
+        } else {
+            const std::int32_t sid = args[0].as_int32();
+            if (sid >= 0) {
+                (void)rt->renderer()->prefetch_texture_page(static_cast<std::uint32_t>(sid));
+            }
+        }
+    }
+    return RValue::make_real(-1.0);
+}
+
+RValue bi_texture_flush(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    GameRuntime* rt = get_rt(vm);
+    if (rt != nullptr && argc >= 1u && rt->renderer() != nullptr && rt->renderer()->is_initialized()) {
+        if (args[0].is_string()) {
+            (void)rt->renderer()->flush_texture_group(args[0].as_string_view());
+        } else {
+            const std::int32_t sid = args[0].as_int32();
+            if (sid >= 0) {
+                rt->renderer()->flush_texture_page(static_cast<std::uint32_t>(sid));
+            }
+        }
+    }
+    return RValue::make_real(-1.0);
 }
 
 } // namespace
@@ -1918,9 +2184,27 @@ void register_2d_builtins(GameRuntime& runtime) {
     vm.register_builtin("sprite_get_height", bi_sprite_get_height);
     vm.register_builtin("sprite_get_xoffset", bi_sprite_get_xoffset);
     vm.register_builtin("sprite_get_yoffset", bi_sprite_get_yoffset);
+    vm.register_builtin("sprite_get_texture", bi_sprite_get_texture);
+    vm.register_builtin("background_get_texture", bi_background_get_texture);
+    vm.register_builtin("font_get_texture", bi_font_get_texture);
     vm.register_builtin("object_get_name", bi_object_get_name);
     vm.register_builtin("object_get_parent", bi_object_get_parent);
     vm.register_builtin("object_is_ancestor", bi_object_is_ancestor);
+
+    // Texture groups & residency (WAD 17)
+    vm.register_builtin("texturegroup_get_names", bi_texturegroup_get_names);
+    vm.register_builtin("texturegroup_exists", bi_texturegroup_exists);
+    vm.register_builtin("texturegroup_get_textures", bi_texturegroup_get_textures);
+    vm.register_builtin("texturegroup_get_sprites", bi_texturegroup_get_sprites);
+    vm.register_builtin("texturegroup_get_fonts", bi_texturegroup_get_fonts);
+    vm.register_builtin("texturegroup_get_tilesets", bi_texturegroup_get_tilesets);
+    vm.register_builtin("texturegroup_load", bi_texturegroup_load);
+    vm.register_builtin("texturegroup_unload", bi_texturegroup_unload);
+    vm.register_builtin("texturegroup_get_status", bi_texturegroup_get_status);
+    vm.register_builtin("texturegroup_set_mode", bi_texturegroup_set_mode);
+    vm.register_builtin("texture_is_ready", bi_texture_is_ready);
+    vm.register_builtin("texture_prefetch", bi_texture_prefetch);
+    vm.register_builtin("texture_flush", bi_texture_flush);
 
     // Classic DnD action_*
     vm.register_builtin("action_set_relative", bi_action_set_relative);

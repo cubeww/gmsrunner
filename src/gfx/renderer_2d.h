@@ -34,6 +34,24 @@ struct PresentRect {
     int height = 0;
 };
 
+enum class TextureGroupStatus : std::int32_t {
+    Unloaded = 0,
+    Loading = 1,
+    Loaded = 2,
+    Fetched = 3,
+};
+
+struct TextureGroupRuntime {
+    std::string name;
+    std::uint32_t load_type = 0; // 0 = InFile (default), 1+ = Dynamic/Separate
+    std::vector<std::int32_t> texture_page_ids;
+    std::vector<std::int32_t> sprite_ids;
+    std::vector<std::int32_t> font_ids;
+    std::vector<std::int32_t> tileset_ids;
+    bool loaded = false;
+    bool fetched = false;
+};
+
 // Unified OpenGL 3.3 Core / WebGL 2.0 2D batch renderer and application surface manager.
 class Renderer2D {
 public:
@@ -43,11 +61,33 @@ public:
     Renderer2D(const Renderer2D&) = delete;
     Renderer2D& operator=(const Renderer2D&) = delete;
 
-    // Initializes GL shaders, batch buffers, and uploads all embedded TXTR pages.
+    // Initializes GL shaders, batch buffers, and texture-group metadata (pages upload lazily or by group).
     Status init(const GameData& data);
     void shutdown();
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+
+    // Texture-group residency & on-demand GPU upload/unload (WAD 17 TextureLoadManager model).
+    void set_texture_group_mode(bool explicit_mode) noexcept { texture_explicit_mode_ = explicit_mode; }
+    [[nodiscard]] bool texture_group_explicit_mode() const noexcept { return texture_explicit_mode_; }
+    [[nodiscard]] bool texture_group_exists(std::string_view name) const noexcept;
+    [[nodiscard]] std::int32_t find_texture_group_index(std::string_view name) const noexcept;
+    [[nodiscard]] std::int32_t get_texture_group_status(std::string_view name) const noexcept;
+    bool load_texture_group(std::string_view name, bool prefetch = true);
+    bool unload_texture_group(std::string_view name);
+    bool prefetch_texture_page(std::uint32_t sheet_id);
+    bool prefetch_texture_group(std::string_view name);
+    void flush_texture_page(std::uint32_t sheet_id);
+    bool flush_texture_group(std::string_view name);
+    [[nodiscard]] bool is_texture_page_ready(std::uint32_t sheet_id) const noexcept;
+    [[nodiscard]] bool is_texture_group_ready(std::string_view name) const noexcept;
+    [[nodiscard]] const std::vector<TextureGroupRuntime>& texture_groups() const noexcept { return texture_groups_; }
+
+    // Residency telemetry
+    [[nodiscard]] std::size_t uploaded_texture_count() const noexcept { return uploaded_texture_count_; }
+    [[nodiscard]] std::size_t total_texture_uploads() const noexcept { return total_texture_uploads_; }
+    [[nodiscard]] std::size_t resident_texture_bytes() const noexcept { return resident_texture_bytes_; }
+    [[nodiscard]] std::size_t peak_resident_texture_bytes() const noexcept { return peak_resident_texture_bytes_; }
 
     // Frame & Application Surface lifecycle
     void begin_frame(int app_width, int app_height);
@@ -207,6 +247,11 @@ private:
     Status create_shader_program();
     void ensure_app_surface(int width, int height);
     void destroy_app_surface();
+    GpuTexture upload_rgba_texture(int width, int height, const std::uint8_t* rgba, std::int32_t filter);
+    const GpuTexture* ensure_texture_loaded(std::uint32_t sheet_id);
+    bool upload_texture_sheet(std::uint32_t sheet_id);
+    void delete_texture_sheet(std::uint32_t sheet_id);
+    void refresh_group_status(std::int32_t group_idx) noexcept;
     void set_ortho(float left, float right, float bottom, float top);
     void set_batch_state(std::uint32_t tex_handle, std::uint32_t prim_mode);
     void push_quad(
@@ -249,6 +294,17 @@ private:
     PresentRect last_present_rect_{};
 
     std::vector<GpuTexture> textures_;
+    std::vector<bool> texture_decode_failed_;
+    std::vector<std::int32_t> sheet_to_group_;
+    std::vector<TextureGroupRuntime> texture_groups_;
+    std::unordered_map<std::string, std::int32_t> group_name_to_idx_;
+    std::int32_t texture_filter_ = 0;
+    bool texture_explicit_mode_ = false;
+    std::size_t uploaded_texture_count_ = 0;
+    std::size_t total_texture_uploads_ = 0;
+    std::size_t resident_texture_bytes_ = 0;
+    std::size_t peak_resident_texture_bytes_ = 0;
+
     GpuTexture builtin_font_tex_{};
     std::vector<std::unordered_map<std::uint16_t, std::size_t>> font_glyph_maps_;
 

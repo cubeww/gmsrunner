@@ -88,11 +88,21 @@ void RValue::retain() noexcept {
             if (v.str != nullptr) v.str->add_ref();
             break;
         case ValueKind::Array:
-            if (v.arr != nullptr) v.arr->add_ref();
+            if (v.arr != nullptr) {
+                v.arr->add_ref();
+                if (v.arr->heap != nullptr && v.arr->heap->is_marking()) {
+                    v.arr->heap->write_barrier_array(v.arr);
+                }
+            }
             break;
         case ValueKind::Object:
         case ValueKind::Method:
-            if (v.obj != nullptr) v.obj->add_ref();
+            if (v.obj != nullptr) {
+                v.obj->add_ref();
+                if (v.obj->gc_heap() != nullptr && v.obj->gc_heap()->is_marking()) {
+                    v.obj->gc_heap()->write_barrier_object(v.obj);
+                }
+            }
             break;
         default:
             break;
@@ -105,11 +115,21 @@ void RValue::reset() noexcept {
             if (v.str != nullptr) v.str->release();
             break;
         case ValueKind::Array:
-            if (v.arr != nullptr) v.arr->release();
+            if (v.arr != nullptr) {
+                if (v.arr->ref_count > 1u && v.arr->heap != nullptr && v.arr->heap->is_marking()) {
+                    v.arr->heap->write_barrier_array(v.arr);
+                }
+                v.arr->release();
+            }
             break;
         case ValueKind::Object:
         case ValueKind::Method:
-            if (v.obj != nullptr) v.obj->release();
+            if (v.obj != nullptr) {
+                if (v.obj->ref_count() > 1u && v.obj->gc_heap() != nullptr && v.obj->gc_heap()->is_marking()) {
+                    v.obj->gc_heap()->write_barrier_object(v.obj);
+                }
+                v.obj->release();
+            }
             break;
         default:
             break;
@@ -154,6 +174,13 @@ RValue& RValue::operator=(RValue&& other) noexcept {
         other.v.u64 = 0;
         other.flags = 0;
         other.kind = ValueKind::Undefined;
+        if (kind == ValueKind::Array && v.arr != nullptr &&
+            v.arr->heap != nullptr && v.arr->heap->is_marking()) {
+            v.arr->heap->write_barrier_array(v.arr);
+        } else if ((kind == ValueKind::Object || kind == ValueKind::Method) && v.obj != nullptr &&
+                   v.obj->gc_heap() != nullptr && v.obj->gc_heap()->is_marking()) {
+            v.obj->gc_heap()->write_barrier_object(v.obj);
+        }
     }
     return *this;
 }
@@ -498,18 +525,21 @@ std::string format_value_recursive(const RValue& rv, bool quote_strings, int dep
                 std::snprintf(buf, sizeof(buf), "ref instance %d", inst->instance_id);
                 return std::string(buf);
             }
-            const auto& names = rv.v.obj->var_names();
-            if (names.empty()) {
+            const auto& ids = rv.v.obj->var_order_ids();
+            if (ids.empty()) {
                 return "{ }";
             }
+            GcHeap* heap = rv.v.obj->gc_heap();
             std::string out = "{ ";
-            for (std::size_t i = 0; i < names.size(); ++i) {
+            for (std::size_t i = 0; i < ids.size(); ++i) {
                 if (i > 0u) {
                     out += ", ";
                 }
-                out += names[i];
+                if (heap != nullptr) {
+                    out += heap->var_name_by_id(ids[i]);
+                }
                 out += " : ";
-                const RValue* val = rv.v.obj->find_own_var(names[i]);
+                const RValue* val = rv.v.obj->find_own_var_id(ids[i]);
                 out += (val != nullptr) ? format_value_recursive(*val, true, depth + 1) : "undefined";
             }
             out += " }";

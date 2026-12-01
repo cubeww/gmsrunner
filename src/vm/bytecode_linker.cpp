@@ -3,10 +3,12 @@
 #include "core/binary_reader.h"
 #include "core/log.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace gms {
 
@@ -638,6 +640,147 @@ Result<LinkedProgram> link_bytecode(const GameData& data) {
                     fsym.kind = FuncTargetKind::CodeEntry;
                     fsym.code_id = scpt.code_id;
                 }
+            }
+        }
+    }
+
+    // 5. Pre-parse argument variable indices (argument0..15, argument, argument_count) on LinkedVarSymbol.
+    for (LinkedVarSymbol& sym : prog.var_symbols) {
+        if (sym.name == "argument") {
+            sym.arg_index = -2;
+        } else if (sym.name == "argument_count") {
+            sym.arg_index = -3;
+        } else if (sym.name.starts_with("argument") && sym.name.size() > 8u) {
+            const std::string_view suffix = std::string_view(sym.name).substr(8u);
+            bool all_digits = !suffix.empty();
+            int val = 0;
+            for (char c : suffix) {
+                if (c < '0' || c > '9') {
+                    all_digits = false;
+                    break;
+                }
+                val = val * 10 + (c - '0');
+            }
+            if (all_digits && val >= 0 && val <= 15) {
+                sym.arg_index = static_cast<std::int8_t>(val);
+            }
+        }
+    }
+
+    // 6. Bind compact per-code-entry numeric local variable slots into insn.aux
+    //    (safe for both standalone WAD 8-14 entries and nested GMS 2.3+ pooled blobs).
+    {
+        std::vector<std::vector<std::uint32_t>> blob_entries(prog.blobs.size());
+        for (std::uint32_t ci = 0; ci < static_cast<std::uint32_t>(prog.code_entries.size()); ++ci) {
+            const LinkedCodeEntry& ce = prog.code_entries[ci];
+            if (ce.blob_index < prog.blobs.size() && ce.entry_ip < ce.end_ip) {
+                blob_entries[ce.blob_index].push_back(ci);
+            }
+        }
+
+        constexpr std::uint32_t kNoOwner = 0xFFFFFFFFu;
+        for (std::size_t bi = 0; bi < prog.blobs.size(); ++bi) {
+            auto& insns = prog.blobs[bi].instructions;
+            const std::size_t n_insns = insns.size();
+            if (n_insns == 0u) continue;
+
+            // Default all variable ops to kInvalidLocalSlot so unbound dynamic local refs fall back safely.
+            for (VmInstruction& insn : insns) {
+                if (insn.op == VmOp::PushLocal || insn.op == VmOp::PushVar || insn.op == VmOp::PopVar) {
+                    insn.aux = kInvalidLocalSlot;
+                }
+            }
+
+            // Compute innermost owning LinkedCodeEntry for each instruction in this blob.
+            std::vector<std::uint32_t> owner(n_insns, kNoOwner);
+            std::vector<std::uint32_t> owner_span(n_insns, 0xFFFFFFFFu);
+            for (std::uint32_t ci : blob_entries[bi]) {
+                const LinkedCodeEntry& ce = prog.code_entries[ci];
+                const std::uint32_t end_ip = std::min<std::uint32_t>(ce.end_ip, static_cast<std::uint32_t>(n_insns));
+                const std::uint32_t span = (end_ip > ce.entry_ip) ? (end_ip - ce.entry_ip) : 0xFFFFFFFFu;
+                for (std::uint32_t ip = ce.entry_ip; ip < end_ip; ++ip) {
+                    if (owner[ip] == kNoOwner || span < owner_span[ip] ||
+                        (span == owner_span[ip] && ce.entry_ip >= prog.code_entries[owner[ip]].entry_ip)) {
+                        owner[ip] = ci;
+                        owner_span[ip] = span;
+                    }
+                }
+            }
+
+            // Safety check: if any branch crosses between two distinct owners, disable fast local slots
+            // for those owners so execution falls back cleanly to extra_locals.
+            std::unordered_set<std::uint32_t> cross_owner_entries;
+            for (std::uint32_t ip = 0; ip < static_cast<std::uint32_t>(n_insns); ++ip) {
+                const VmInstruction& insn = insns[ip];
+                if (insn.op == VmOp::Branch || insn.op == VmOp::BranchTrue ||
+                    insn.op == VmOp::BranchFalse || insn.op == VmOp::PushEnv || insn.op == VmOp::PopEnv) {
+                    const std::uint32_t dst = insn.imm.u32;
+                    if (dst < n_insns && owner[ip] != kNoOwner && owner[dst] != kNoOwner && owner[ip] != owner[dst]) {
+                        cross_owner_entries.insert(owner[ip]);
+                        cross_owner_entries.insert(owner[dst]);
+                    }
+                }
+            }
+
+            // Assign compact 0-based numeric local slots per code entry (retaining names for diagnostics).
+            std::unordered_map<std::uint32_t, std::unordered_map<std::string, std::uint16_t>> entry_slot_maps;
+            for (std::uint32_t ip = 0; ip < static_cast<std::uint32_t>(n_insns); ++ip) {
+                const std::uint32_t ci = owner[ip];
+                if (ci == kNoOwner || cross_owner_entries.find(ci) != cross_owner_entries.end()) {
+                    continue;
+                }
+                VmInstruction& insn = insns[ip];
+                if (insn.op != VmOp::PushLocal && insn.op != VmOp::PushVar && insn.op != VmOp::PopVar) {
+                    continue;
+                }
+                const std::uint32_t vid = insn.imm.u32;
+                if (vid >= prog.var_symbols.size()) {
+                    continue;
+                }
+                const LinkedVarSymbol& sym = prog.var_symbols[vid];
+                const bool is_local_op =
+                    (insn.op == VmOp::PushLocal) ||
+                    (insn.inst_type == -7) ||
+                    (sym.instance_type == -7);
+                if (!is_local_op) {
+                    continue;
+                }
+
+                auto& smap = entry_slot_maps[ci];
+                auto it = smap.find(sym.name);
+                std::uint16_t slot = kInvalidLocalSlot;
+                if (it != smap.end()) {
+                    slot = it->second;
+                } else if (smap.size() < static_cast<std::size_t>(kInvalidLocalSlot)) {
+                    slot = static_cast<std::uint16_t>(smap.size());
+                    smap.emplace(sym.name, slot);
+                    prog.code_entries[ci].local_slot_names.push_back(sym.name);
+                }
+                insn.aux = slot;
+            }
+
+            if (data.profile.bytecode_era == BytecodeEra::Legacy_8_14 && !entry_slot_maps.empty()) {
+                // Legacy VARI has no scope. Indexed references get their scope from the stack,
+                // even when another instruction accesses the same local directly.
+                for (std::size_t ip = 0; ip < n_insns; ++ip) {
+                    VmInstruction& insn = insns[ip];
+                    if ((insn.op != VmOp::PushVar && insn.op != VmOp::PopVar) ||
+                        insn.aux != kInvalidLocalSlot || insn.imm.u32 >= prog.var_symbols.size()) {
+                        continue;
+                    }
+                    const auto entry = entry_slot_maps.find(owner[ip]);
+                    if (entry == entry_slot_maps.end()) continue;
+                    const auto slot = entry->second.find(prog.var_symbols[insn.imm.u32].name);
+                    if (slot != entry->second.end()) {
+                        // The VM uses this slot only if the resolved scope is local.
+                        insn.aux = slot->second;
+                    }
+                }
+            }
+
+            for (std::uint32_t ci : blob_entries[bi]) {
+                prog.code_entries[ci].local_slot_count =
+                    static_cast<std::uint16_t>(prog.code_entries[ci].local_slot_names.size());
             }
         }
     }

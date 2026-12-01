@@ -62,10 +62,14 @@ struct RefString {
 struct RValue;
 
 struct RefArray {
+    static constexpr std::size_t kNotInWorklist = static_cast<std::size_t>(-1);
+
     GcHeap* heap = nullptr;
     std::size_t gc_index = 0;
+    std::size_t gc_worklist_idx = kNotInWorklist;
     std::uint32_t ref_count = 0;
-    bool gc_marked = false;
+    std::uint32_t gc_mark_epoch = 0;
+    std::uint8_t gc_gen = 0;
     bool gc_releasing = false;
     std::int64_t owner_id = 0;
     std::vector<RValue> elements;

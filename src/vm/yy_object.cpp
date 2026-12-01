@@ -1,9 +1,22 @@
 #include "vm/yy_object.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <limits>
 #include <utility>
 
 namespace gms {
+
+namespace {
+
+inline std::uint64_t gc_now_us() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+}
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // YYObjectBase
@@ -36,24 +49,31 @@ void YYObjectBase::set_prototype(YYObjectBase* proto) noexcept {
     }
     if (proto != nullptr) {
         proto->add_ref();
+        if (heap_ != nullptr && heap_->is_marking()) {
+            heap_->write_barrier_object(proto);
+        }
     }
     YYObjectBase* old = prototype_;
     prototype_ = proto;
     if (old != nullptr) {
+        if (old->ref_count() > 1u && heap_ != nullptr && heap_->is_marking()) {
+            heap_->write_barrier_object(old);
+        }
         old->release();
     }
 }
 
-bool YYObjectBase::has_own_var(std::string_view name) const {
-    return vars_.find(std::string(name)) != vars_.end();
+bool YYObjectBase::has_own_var_id(std::uint32_t var_id) const noexcept {
+    if (var_id == kInvalidVarId) return false;
+    return vars_.find(var_id) != vars_.end();
 }
 
-bool YYObjectBase::has_var(std::string_view name) const {
-    const std::string key(name);
+bool YYObjectBase::has_var_id(std::uint32_t var_id) const noexcept {
+    if (var_id == kInvalidVarId) return false;
     const YYObjectBase* cur = this;
     int depth = 0;
     while (cur != nullptr && depth < 32) {
-        if (cur->vars_.find(key) != cur->vars_.end()) {
+        if (cur->vars_.find(var_id) != cur->vars_.end()) {
             return true;
         }
         cur = cur->prototype_;
@@ -62,17 +82,18 @@ bool YYObjectBase::has_var(std::string_view name) const {
     return false;
 }
 
-const RValue* YYObjectBase::find_own_var(std::string_view name) const {
-    const auto it = vars_.find(std::string(name));
+const RValue* YYObjectBase::find_own_var_id(std::uint32_t var_id) const noexcept {
+    if (var_id == kInvalidVarId) return nullptr;
+    const auto it = vars_.find(var_id);
     return (it != vars_.end()) ? &it->second : nullptr;
 }
 
-const RValue* YYObjectBase::find_var(std::string_view name) const {
-    const std::string key(name);
+const RValue* YYObjectBase::find_var_id(std::uint32_t var_id) const noexcept {
+    if (var_id == kInvalidVarId) return nullptr;
     const YYObjectBase* cur = this;
     int depth = 0;
     while (cur != nullptr && depth < 32) {
-        const auto it = cur->vars_.find(key);
+        const auto it = cur->vars_.find(var_id);
         if (it != cur->vars_.end()) {
             return &it->second;
         }
@@ -82,64 +103,102 @@ const RValue* YYObjectBase::find_var(std::string_view name) const {
     return nullptr;
 }
 
-RValue* YYObjectBase::find_own_var_mut(std::string_view name) {
-    const auto it = vars_.find(std::string(name));
+RValue* YYObjectBase::find_own_var_mut_id(std::uint32_t var_id) noexcept {
+    if (var_id == kInvalidVarId) return nullptr;
+    const auto it = vars_.find(var_id);
     return (it != vars_.end()) ? &it->second : nullptr;
 }
 
-RValue& YYObjectBase::get_or_create_var(std::string_view name) {
-    std::string key(name);
-    const auto it = vars_.find(key);
+RValue& YYObjectBase::get_or_create_var_id(std::uint32_t var_id) {
+    const auto it = vars_.find(var_id);
     if (it != vars_.end()) {
         return it->second;
     }
-    var_order_.push_back(key);
-    auto [inserted, _] = vars_.emplace(std::move(key), RValue::make_undefined());
+    var_order_.push_back(var_id);
+    auto [inserted, _] = vars_.emplace(var_id, RValue::make_undefined());
     return inserted->second;
 }
 
-void YYObjectBase::set_var(std::string_view name, RValue value) {
-    std::string key(name);
-    const auto it = vars_.find(key);
+void YYObjectBase::set_var_id(std::uint32_t var_id, RValue value) {
+    const auto it = vars_.find(var_id);
     if (it != vars_.end()) {
         it->second = std::move(value);
         return;
     }
-    var_order_.push_back(key);
-    vars_.emplace(std::move(key), std::move(value));
+    var_order_.push_back(var_id);
+    vars_.emplace(var_id, std::move(value));
 }
 
-bool YYObjectBase::remove_var(std::string_view name) {
-    const std::string key(name);
-    const auto it = vars_.find(key);
+bool YYObjectBase::remove_var_id(std::uint32_t var_id) {
+    if (var_id == kInvalidVarId) return false;
+    const auto it = vars_.find(var_id);
     if (it == vars_.end()) {
         return false;
     }
     vars_.erase(it);
-    const auto oit = std::find(var_order_.begin(), var_order_.end(), key);
+    const auto oit = std::find(var_order_.begin(), var_order_.end(), var_id);
     if (oit != var_order_.end()) {
         var_order_.erase(oit);
     }
     return true;
 }
 
-void YYObjectBase::trace_references(
-    std::vector<YYObjectBase*>& obj_worklist,
-    std::vector<RefArray*>& arr_worklist) const {
-    if (prototype_ != nullptr && !prototype_->gc_marked) {
-        prototype_->gc_marked = true;
-        obj_worklist.push_back(prototype_);
+bool YYObjectBase::has_own_var(std::string_view name) const {
+    if (heap_ == nullptr) return false;
+    return has_own_var_id(heap_->find_var_name(name));
+}
+
+bool YYObjectBase::has_var(std::string_view name) const {
+    if (heap_ == nullptr) return false;
+    return has_var_id(heap_->find_var_name(name));
+}
+
+const RValue* YYObjectBase::find_own_var(std::string_view name) const {
+    if (heap_ == nullptr) return nullptr;
+    return find_own_var_id(heap_->find_var_name(name));
+}
+
+const RValue* YYObjectBase::find_var(std::string_view name) const {
+    if (heap_ == nullptr) return nullptr;
+    return find_var_id(heap_->find_var_name(name));
+}
+
+RValue* YYObjectBase::find_own_var_mut(std::string_view name) {
+    if (heap_ == nullptr) return nullptr;
+    return find_own_var_mut_id(heap_->find_var_name(name));
+}
+
+RValue& YYObjectBase::get_or_create_var(std::string_view name) {
+    const std::uint32_t id = (heap_ != nullptr) ? heap_->intern_var_name(name) : 0u;
+    return get_or_create_var_id(id);
+}
+
+void YYObjectBase::set_var(std::string_view name, RValue value) {
+    const std::uint32_t id = (heap_ != nullptr) ? heap_->intern_var_name(name) : 0u;
+    set_var_id(id, std::move(value));
+}
+
+bool YYObjectBase::remove_var(std::string_view name) {
+    if (heap_ == nullptr) return false;
+    return remove_var_id(heap_->find_var_name(name));
+}
+
+std::vector<std::string> YYObjectBase::var_names() const {
+    std::vector<std::string> out;
+    if (heap_ == nullptr) return out;
+    out.reserve(var_order_.size());
+    for (std::uint32_t id : var_order_) {
+        out.push_back(heap_->var_name_by_id(id));
+    }
+    return out;
+}
+
+void YYObjectBase::trace_references(GcHeap& heap) const {
+    if (prototype_ != nullptr) {
+        heap.mark_object(prototype_);
     }
     for (const auto& [_, val] : vars_) {
-        if ((val.kind == ValueKind::Object || val.kind == ValueKind::Method) &&
-            val.v.obj != nullptr && !val.v.obj->gc_marked) {
-            val.v.obj->gc_marked = true;
-            obj_worklist.push_back(val.v.obj);
-        } else if (val.kind == ValueKind::Array &&
-                   val.v.arr != nullptr && !val.v.arr->gc_marked) {
-            val.v.arr->gc_marked = true;
-            arr_worklist.push_back(val.v.arr);
-        }
+        heap.mark_value(&val);
     }
 }
 
@@ -167,21 +226,24 @@ void MethodObject::set_bound_self(YYObjectBase* self_obj) noexcept {
     }
     if (self_obj != nullptr) {
         self_obj->add_ref();
+        if (heap_ != nullptr && heap_->is_marking()) {
+            heap_->write_barrier_object(self_obj);
+        }
     }
     YYObjectBase* old = bound_self_;
     bound_self_ = self_obj;
     if (old != nullptr) {
+        if (old->ref_count() > 1u && heap_ != nullptr && heap_->is_marking()) {
+            heap_->write_barrier_object(old);
+        }
         old->release();
     }
 }
 
-void MethodObject::trace_references(
-    std::vector<YYObjectBase*>& obj_worklist,
-    std::vector<RefArray*>& arr_worklist) const {
-    YYObjectBase::trace_references(obj_worklist, arr_worklist);
-    if (bound_self_ != nullptr && !bound_self_->gc_marked) {
-        bound_self_->gc_marked = true;
-        obj_worklist.push_back(bound_self_);
+void MethodObject::trace_references(GcHeap& heap) const {
+    YYObjectBase::trace_references(heap);
+    if (bound_self_ != nullptr) {
+        heap.mark_object(bound_self_);
     }
 }
 
@@ -195,23 +257,40 @@ void MethodObject::clear_references() noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// GcHeap
+// GcHeap (Generational, Incremental, Frame-Budgeted Cycle Collector)
 // ---------------------------------------------------------------------------
 
 GcHeap::~GcHeap() {
     shutting_down_ = true;
-    // Break all reference cycles before deleting tracked heap nodes.
+    gc_phase_ = GcPhase::Idle;
+    obj_worklist_.clear();
+    arr_worklist_.clear();
+
+    // Pending nodes can own the last reference to a tracked node. Suppress
+    // reference-count deletion across both sets before breaking either graph.
     for (YYObjectBase* obj : objects_) {
         obj->gc_releasing = true;
     }
     for (RefArray* arr : arrays_) {
         arr->gc_releasing = true;
     }
+    for (std::size_t i = break_obj_idx_; i < pending_free_objs_.size(); ++i) {
+        pending_free_objs_[i]->clear_references();
+    }
+    for (std::size_t i = break_arr_idx_; i < pending_free_arrs_.size(); ++i) {
+        pending_free_arrs_[i]->elements.clear();
+    }
     for (YYObjectBase* obj : objects_) {
         obj->clear_references();
     }
     for (RefArray* arr : arrays_) {
         arr->elements.clear();
+    }
+    for (std::size_t i = del_obj_idx_; i < pending_free_objs_.size(); ++i) {
+        delete pending_free_objs_[i];
+    }
+    for (std::size_t i = del_arr_idx_; i < pending_free_arrs_.size(); ++i) {
+        delete pending_free_arrs_[i];
     }
     for (YYObjectBase* obj : objects_) {
         delete obj;
@@ -221,23 +300,46 @@ GcHeap::~GcHeap() {
     }
     objects_.clear();
     arrays_.clear();
+    gen_counts_.fill(0u);
 }
 
 void GcHeap::track_object(YYObjectBase* obj) {
     obj->gc_index = objects_.size();
+    obj->gc_worklist_idx = YYObjectBase::kNotInWorklist;
+    obj->gc_gen = 0u;
+    // Objects allocated during an active mark phase survive the in-flight cycle (born black).
+    obj->gc_mark_epoch = (gc_phase_ == GcPhase::Marking) ? mark_epoch_ : 0u;
     objects_.push_back(obj);
+    ++gen_counts_[0];
     ++allocs_since_gc_;
 }
 
 void GcHeap::track_array(RefArray* arr) {
     arr->gc_index = arrays_.size();
+    arr->gc_worklist_idx = RefArray::kNotInWorklist;
+    arr->gc_gen = 0u;
+    arr->gc_mark_epoch = (gc_phase_ == GcPhase::Marking) ? mark_epoch_ : 0u;
     arrays_.push_back(arr);
+    ++gen_counts_[0];
     ++allocs_since_gc_;
 }
 
 void GcHeap::untrack_object(YYObjectBase* obj) noexcept {
-    if (shutting_down_ || obj == nullptr || obj->gc_index >= objects_.size()) {
+    if (shutting_down_ || obj == nullptr) {
         return;
+    }
+    if (obj->gc_worklist_idx != YYObjectBase::kNotInWorklist) {
+        if (obj->gc_worklist_idx < obj_worklist_.size() &&
+            obj_worklist_[obj->gc_worklist_idx] == obj) {
+            obj_worklist_[obj->gc_worklist_idx] = nullptr;
+        }
+        obj->gc_worklist_idx = YYObjectBase::kNotInWorklist;
+    }
+    if (obj->gc_index >= objects_.size()) {
+        return;
+    }
+    if (obj->gc_gen < kNumGenerations && gen_counts_[obj->gc_gen] > 0u) {
+        --gen_counts_[obj->gc_gen];
     }
     const std::size_t idx = obj->gc_index;
     YYObjectBase* last = objects_.back();
@@ -248,8 +350,21 @@ void GcHeap::untrack_object(YYObjectBase* obj) noexcept {
 }
 
 void GcHeap::untrack_array(RefArray* arr) noexcept {
-    if (shutting_down_ || arr == nullptr || arr->gc_index >= arrays_.size()) {
+    if (shutting_down_ || arr == nullptr) {
         return;
+    }
+    if (arr->gc_worklist_idx != RefArray::kNotInWorklist) {
+        if (arr->gc_worklist_idx < arr_worklist_.size() &&
+            arr_worklist_[arr->gc_worklist_idx] == arr) {
+            arr_worklist_[arr->gc_worklist_idx] = nullptr;
+        }
+        arr->gc_worklist_idx = RefArray::kNotInWorklist;
+    }
+    if (arr->gc_index >= arrays_.size()) {
+        return;
+    }
+    if (arr->gc_gen < kNumGenerations && gen_counts_[arr->gc_gen] > 0u) {
+        --gen_counts_[arr->gc_gen];
     }
     const std::size_t idx = arr->gc_index;
     RefArray* last = arrays_.back();
@@ -301,104 +416,373 @@ RefArray* GcHeap::clone_array(const RefArray& src, std::int64_t new_owner_id) {
     return dst;
 }
 
-std::size_t GcHeap::collect_cycles(const GcRoots& roots) {
-    allocs_since_gc_ = 0u;
+void GcHeap::mark_object(YYObjectBase* obj) noexcept {
+    if (obj == nullptr || obj->gc_releasing || obj->gc_mark_epoch == mark_epoch_) {
+        return;
+    }
+    obj->gc_mark_epoch = mark_epoch_;
+    try {
+        obj->gc_worklist_idx = obj_worklist_.size();
+        obj_worklist_.push_back(obj);
+    } catch (...) {
+        obj->gc_worklist_idx = YYObjectBase::kNotInWorklist;
+    }
+}
 
+void GcHeap::mark_array(RefArray* arr) noexcept {
+    if (arr == nullptr || arr->gc_releasing || arr->gc_mark_epoch == mark_epoch_) {
+        return;
+    }
+    arr->gc_mark_epoch = mark_epoch_;
+    try {
+        arr->gc_worklist_idx = arr_worklist_.size();
+        arr_worklist_.push_back(arr);
+    } catch (...) {
+        arr->gc_worklist_idx = RefArray::kNotInWorklist;
+    }
+}
+
+void GcHeap::mark_value(const RValue* rv) noexcept {
+    if (rv == nullptr) return;
+    if ((rv->kind == ValueKind::Object || rv->kind == ValueKind::Method) && rv->v.obj != nullptr) {
+        mark_object(rv->v.obj);
+    } else if (rv->kind == ValueKind::Array && rv->v.arr != nullptr) {
+        mark_array(rv->v.arr);
+    }
+}
+
+void GcHeap::mark_roots(const GcRoots& roots, bool include_older_generations) noexcept {
     for (YYObjectBase* obj : objects_) {
-        obj->gc_marked = false;
-    }
-    for (RefArray* arr : arrays_) {
-        arr->gc_marked = false;
-    }
-    // The global scope and other caller-owned roots can live outside the heap.
-    for (YYObjectBase* root : roots.objects) {
-        if (root != nullptr) root->gc_marked = false;
-    }
-
-    std::vector<YYObjectBase*> obj_worklist;
-    std::vector<RefArray*> arr_worklist;
-    obj_worklist.reserve(roots.objects.size() + 32u);
-    arr_worklist.reserve(32u);
-
-    auto mark_obj = [&](YYObjectBase* obj) {
-        if (obj != nullptr && !obj->gc_marked) {
-            obj->gc_marked = true;
-            obj_worklist.push_back(obj);
+        if (obj->is_pinned() || (include_older_generations && obj->gc_gen > active_target_gen_)) {
+            mark_object(obj);
         }
-    };
-    auto mark_val = [&](const RValue* rv) {
-        if (rv == nullptr) return;
-        if ((rv->kind == ValueKind::Object || rv->kind == ValueKind::Method) && rv->v.obj != nullptr) {
-            mark_obj(rv->v.obj);
-        } else if (rv->kind == ValueKind::Array && rv->v.arr != nullptr && !rv->v.arr->gc_marked) {
-            rv->v.arr->gc_marked = true;
-            arr_worklist.push_back(rv->v.arr);
-        }
-    };
-
-    for (YYObjectBase* obj : objects_) {
-        if (obj->is_pinned()) {
-            mark_obj(obj);
+    }
+    // Older nodes stay allocated throughout a minor collection, so all of
+    // their outgoing references must survive, even from an unreachable cycle.
+    if (include_older_generations) {
+        for (RefArray* arr : arrays_) {
+            if (arr->gc_gen > active_target_gen_) mark_array(arr);
         }
     }
     for (YYObjectBase* r : roots.objects) {
-        mark_obj(r);
+        mark_object(r);
     }
     for (const RValue* rv : roots.values) {
-        mark_val(rv);
+        mark_value(rv);
+    }
+}
+
+void GcHeap::begin_cycle(const GcRoots& roots, bool force_full) {
+    allocs_since_gc_ = 0u;
+    synchronous_cycle_ = force_full;
+    active_target_gen_ = force_full ? (kNumGenerations - 1u) : next_gen_to_collect_;
+    force_full_gc_ = false;
+
+    ++mark_epoch_;
+    if (mark_epoch_ == 0u) {
+        // Handle 32-bit epoch wraparound cleanly.
+        for (YYObjectBase* obj : objects_) obj->gc_mark_epoch = 0u;
+        for (RefArray* arr : arrays_) arr->gc_mark_epoch = 0u;
+        for (YYObjectBase* r : roots.objects) {
+            if (r != nullptr) r->gc_mark_epoch = 0u;
+        }
+        mark_epoch_ = 1u;
     }
 
-    while (!obj_worklist.empty() || !arr_worklist.empty()) {
-        while (!obj_worklist.empty()) {
-            YYObjectBase* obj = obj_worklist.back();
-            obj_worklist.pop_back();
-            obj->trace_references(obj_worklist, arr_worklist);
-        }
-        while (!arr_worklist.empty()) {
-            RefArray* arr = arr_worklist.back();
-            arr_worklist.pop_back();
-            for (const RValue& elem : arr->elements) {
-                mark_val(&elem);
-            }
-        }
-    }
+    obj_worklist_.clear();
+    arr_worklist_.clear();
+    pending_free_objs_.clear();
+    pending_free_arrs_.clear();
+    break_obj_idx_ = 0u;
+    break_arr_idx_ = 0u;
+    del_obj_idx_ = 0u;
+    del_arr_idx_ = 0u;
 
-    // Collect unmarked (cyclic) objects and arrays.
-    std::vector<YYObjectBase*> dead_objs;
+    cycle_touched_ = 0u;
+    cycle_collected_ = 0u;
+    cycle_traversal_us_ = 0u;
+    cycle_collection_us_ = 0u;
+
+    gc_phase_ = GcPhase::Marking;
+    mark_roots(roots, active_target_gen_ < kNumGenerations - 1u);
+}
+
+void GcHeap::finish_marking_and_partition() {
+    pending_free_objs_.clear();
+    pending_free_arrs_.clear();
+
+    // Partition live vs dead cyclic objects in generations <= active_target_gen_,
+    // promoting survivors one generation up (WAD 17 generational promotion).
     for (YYObjectBase* obj : objects_) {
-        if (!obj->gc_marked && !obj->is_pinned()) {
+        if (obj->gc_mark_epoch == mark_epoch_) {
+            if (obj->gc_gen <= active_target_gen_ && obj->gc_gen + 1u < kNumGenerations) {
+                --gen_counts_[obj->gc_gen];
+                ++obj->gc_gen;
+                ++gen_counts_[obj->gc_gen];
+            }
+        } else if (!obj->is_pinned() && obj->gc_gen <= active_target_gen_) {
             obj->gc_releasing = true;
-            dead_objs.push_back(obj);
-        }
-    }
-    std::vector<RefArray*> dead_arrs;
-    for (RefArray* arr : arrays_) {
-        if (!arr->gc_marked) {
-            arr->gc_releasing = true;
-            dead_arrs.push_back(arr);
+            pending_free_objs_.push_back(obj);
         }
     }
 
-    for (YYObjectBase* obj : dead_objs) {
+    for (RefArray* arr : arrays_) {
+        if (arr->gc_mark_epoch == mark_epoch_) {
+            if (arr->gc_gen <= active_target_gen_ && arr->gc_gen + 1u < kNumGenerations) {
+                --gen_counts_[arr->gc_gen];
+                ++arr->gc_gen;
+                ++gen_counts_[arr->gc_gen];
+            }
+        } else if (arr->gc_gen <= active_target_gen_) {
+            arr->gc_releasing = true;
+            pending_free_arrs_.push_back(arr);
+        }
+    }
+
+    for (YYObjectBase* obj : pending_free_objs_) {
         untrack_object(obj);
     }
-    for (RefArray* arr : dead_arrs) {
+    for (RefArray* arr : pending_free_arrs_) {
         untrack_array(arr);
     }
-    for (YYObjectBase* obj : dead_objs) {
-        obj->clear_references();
+
+    cycle_collected_ = pending_free_objs_.size() + pending_free_arrs_.size();
+    break_obj_idx_ = 0u;
+    break_arr_idx_ = 0u;
+    del_obj_idx_ = 0u;
+    del_arr_idx_ = 0u;
+
+    if (cycle_collected_ == 0u) {
+        complete_cycle();
+    } else {
+        gc_phase_ = GcPhase::BreakingCycles;
     }
-    for (RefArray* arr : dead_arrs) {
-        arr->elements.clear();
-    }
-    for (YYObjectBase* obj : dead_objs) {
-        delete obj;
-    }
-    for (RefArray* arr : dead_arrs) {
-        delete arr;
+}
+
+void GcHeap::complete_cycle() {
+    pending_free_objs_.clear();
+    pending_free_arrs_.clear();
+    break_obj_idx_ = 0u;
+    break_arr_idx_ = 0u;
+    del_obj_idx_ = 0u;
+    del_arr_idx_ = 0u;
+
+    ++gc_frame_;
+    last_stats_.did_gc = true;
+    last_stats_.objects_touched = cycle_touched_;
+    last_stats_.objects_collected = cycle_collected_;
+    last_stats_.traversal_time_us = cycle_traversal_us_;
+    last_stats_.collection_time_us = cycle_collection_us_;
+    last_stats_.gc_frame = gc_frame_;
+    last_stats_.generation_collected = static_cast<std::int32_t>(active_target_gen_);
+    last_stats_.num_objects_in_generation = gen_counts_;
+
+    // WAD 17-inspired generation escalation: escalate when current gen grew/reclaimed/exceeded
+    // time threshold, otherwise return to gen 0 (with periodic promotion sweeps of older gens).
+    if (cycle_collected_ > 0u ||
+        gen_counts_[active_target_gen_] > 256u ||
+        cycle_traversal_us_ > 500u) {
+        next_gen_to_collect_ = (active_target_gen_ + 1u < kNumGenerations) ? (active_target_gen_ + 1u) : 0u;
+    } else if (active_target_gen_ > 0u) {
+        next_gen_to_collect_ = 0u;
+    } else if ((gc_frame_ & 3u) == 0u &&
+               (gen_counts_[1] + gen_counts_[2] + gen_counts_[3] + gen_counts_[4]) > 0u) {
+        next_gen_to_collect_ = 1u;
     }
 
-    return dead_objs.size() + dead_arrs.size();
+    synchronous_cycle_ = false;
+    gc_phase_ = GcPhase::Idle;
+}
+
+GcHeap::GcStats GcHeap::stats() const noexcept {
+    GcStats out = last_stats_;
+    out.num_objects_in_generation = gen_counts_;
+    return out;
+}
+
+std::size_t GcHeap::step_collect(const GcRoots& roots) {
+    if (gc_phase_ == GcPhase::Idle) {
+        if (!force_full_gc_ && (!gc_enabled_ || allocs_since_gc_ < gc_threshold_)) {
+            return 0u;
+        }
+        begin_cycle(roots, force_full_gc_);
+    } else if (force_full_gc_ && gc_phase_ == GcPhase::Marking) {
+        // A minor mark treats excluded generations as roots. Restart marking
+        // from the actual roots before collecting those generations as well.
+        begin_cycle(roots, true);
+    } else if (force_full_gc_) {
+        // The sweep set is fixed. Finish it and leave the full mark queued.
+        synchronous_cycle_ = true;
+    }
+
+    const std::uint64_t budget_us = (synchronous_cycle_ || target_frame_time_us_ == 0)
+        ? std::numeric_limits<std::uint64_t>::max()
+        : static_cast<std::uint64_t>(std::llabs(target_frame_time_us_));
+    const std::uint64_t slice_start = gc_now_us();
+
+    auto budget_exceeded = [&]() noexcept -> bool {
+        return budget_us != std::numeric_limits<std::uint64_t>::max() &&
+               (gc_now_us() - slice_start) >= budget_us;
+    };
+
+    if (gc_phase_ == GcPhase::Marking) {
+        constexpr std::size_t kMarkChunk = 32u;
+        while (!obj_worklist_.empty() || !arr_worklist_.empty()) {
+            std::size_t steps = 0u;
+            while (steps < kMarkChunk && !obj_worklist_.empty()) {
+                YYObjectBase* obj = obj_worklist_.back();
+                obj_worklist_.pop_back();
+                if (obj == nullptr) continue;
+                obj->gc_worklist_idx = YYObjectBase::kNotInWorklist;
+                ++cycle_touched_;
+                obj->trace_references(*this);
+                ++steps;
+            }
+            while (steps < kMarkChunk && !arr_worklist_.empty()) {
+                RefArray* arr = arr_worklist_.back();
+                arr_worklist_.pop_back();
+                if (arr == nullptr) continue;
+                arr->gc_worklist_idx = RefArray::kNotInWorklist;
+                ++cycle_touched_;
+                for (const RValue& elem : arr->elements) {
+                    mark_value(&elem);
+                }
+                ++steps;
+            }
+            if (budget_exceeded() && (!obj_worklist_.empty() || !arr_worklist_.empty())) {
+                cycle_traversal_us_ += gc_now_us() - slice_start;
+                return 0u;
+            }
+        }
+
+        // Final root verification before sweeping to pick up any roots added between frame slices.
+        mark_roots(roots, false);
+        while (!obj_worklist_.empty() || !arr_worklist_.empty()) {
+            std::size_t steps = 0u;
+            while (steps < kMarkChunk && !obj_worklist_.empty()) {
+                YYObjectBase* obj = obj_worklist_.back();
+                obj_worklist_.pop_back();
+                if (obj == nullptr) continue;
+                obj->gc_worklist_idx = YYObjectBase::kNotInWorklist;
+                ++cycle_touched_;
+                obj->trace_references(*this);
+                ++steps;
+            }
+            while (steps < kMarkChunk && !arr_worklist_.empty()) {
+                RefArray* arr = arr_worklist_.back();
+                arr_worklist_.pop_back();
+                if (arr == nullptr) continue;
+                arr->gc_worklist_idx = RefArray::kNotInWorklist;
+                ++cycle_touched_;
+                for (const RValue& elem : arr->elements) {
+                    mark_value(&elem);
+                }
+                ++steps;
+            }
+            if (budget_exceeded() && (!obj_worklist_.empty() || !arr_worklist_.empty())) {
+                cycle_traversal_us_ += gc_now_us() - slice_start;
+                return 0u;
+            }
+        }
+
+        cycle_traversal_us_ += gc_now_us() - slice_start;
+        finish_marking_and_partition();
+        if (gc_phase_ == GcPhase::Idle) {
+            return cycle_collected_;
+        }
+        if (budget_exceeded()) {
+            return 0u;
+        }
+    }
+
+    const std::uint64_t sweep_start = gc_now_us();
+
+    if (gc_phase_ == GcPhase::BreakingCycles) {
+        constexpr std::size_t kBreakChunk = 32u;
+        while (break_obj_idx_ < pending_free_objs_.size()) {
+            const std::size_t end = std::min(break_obj_idx_ + kBreakChunk, pending_free_objs_.size());
+            while (break_obj_idx_ < end) {
+                pending_free_objs_[break_obj_idx_++]->clear_references();
+            }
+            if (budget_exceeded()) {
+                cycle_collection_us_ += gc_now_us() - sweep_start;
+                return 0u;
+            }
+        }
+        while (break_arr_idx_ < pending_free_arrs_.size()) {
+            const std::size_t end = std::min(break_arr_idx_ + kBreakChunk, pending_free_arrs_.size());
+            while (break_arr_idx_ < end) {
+                pending_free_arrs_[break_arr_idx_++]->elements.clear();
+            }
+            if (budget_exceeded()) {
+                cycle_collection_us_ += gc_now_us() - sweep_start;
+                return 0u;
+            }
+        }
+        gc_phase_ = GcPhase::Deleting;
+    }
+
+    if (gc_phase_ == GcPhase::Deleting) {
+        constexpr std::size_t kDelChunk = 64u;
+        while (del_obj_idx_ < pending_free_objs_.size()) {
+            const std::size_t end = std::min(del_obj_idx_ + kDelChunk, pending_free_objs_.size());
+            while (del_obj_idx_ < end) {
+                delete pending_free_objs_[del_obj_idx_++];
+            }
+            if (budget_exceeded()) {
+                cycle_collection_us_ += gc_now_us() - sweep_start;
+                return 0u;
+            }
+        }
+        while (del_arr_idx_ < pending_free_arrs_.size()) {
+            const std::size_t end = std::min(del_arr_idx_ + kDelChunk, pending_free_arrs_.size());
+            while (del_arr_idx_ < end) {
+                delete pending_free_arrs_[del_arr_idx_++];
+            }
+            if (budget_exceeded()) {
+                cycle_collection_us_ += gc_now_us() - sweep_start;
+                return 0u;
+            }
+        }
+        cycle_collection_us_ += gc_now_us() - sweep_start;
+        const std::size_t reclaimed = cycle_collected_;
+        complete_cycle();
+        return reclaimed;
+    }
+
+    return 0u;
+}
+
+std::size_t GcHeap::collect_cycles(const GcRoots& roots) {
+    request_full_collect();
+    std::size_t total = 0u;
+    do {
+        total += step_collect(roots);
+    } while (gc_phase_ != GcPhase::Idle || force_full_gc_);
+    return total;
+}
+
+std::uint32_t GcHeap::intern_var_name(std::string_view name) {
+    if (const auto it = var_name_to_id_.find(name); it != var_name_to_id_.end()) {
+        return it->second;
+    }
+    const std::uint32_t id = static_cast<std::uint32_t>(var_names_.size());
+    std::string key(name);
+    var_names_.push_back(key);
+    var_name_to_id_.emplace(std::move(key), id);
+    return id;
+}
+
+std::uint32_t GcHeap::find_var_name(std::string_view name) const noexcept {
+    if (const auto it = var_name_to_id_.find(name); it != var_name_to_id_.end()) {
+        return it->second;
+    }
+    return YYObjectBase::kInvalidVarId;
+}
+
+const std::string& GcHeap::var_name_by_id(std::uint32_t id) const noexcept {
+    static const std::string kEmpty;
+    return (id < var_names_.size()) ? var_names_[id] : kEmpty;
 }
 
 } // namespace gms

@@ -288,39 +288,81 @@ Status Renderer2D::init(const GameData& data) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white_px);
 
-    auto upload_texture = [&](const DecodedImage& img, GLint filter) {
-        GLuint tex = 0;
-        glGenTextures(1, &tex);
-        gl_.bind_texture_2d(tex, 0);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(
-            GL_TEXTURE_2D,
-            0,
-            GL_RGBA8,
-            static_cast<GLsizei>(img.width),
-            static_cast<GLsizei>(img.height),
-            0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            img.rgba.data());
-        return GpuTexture{tex, img.width, img.height};
-    };
-    const GLint filter = (data.options.flags & 0x02u) != 0u ? GL_LINEAR : GL_NEAREST;
-    builtin_font_tex_ = upload_texture(font_image.value(), filter);
-    textures_.resize(data.textures.size());
-    for (std::size_t i = 0; i < data.textures.size(); ++i) {
-        const TextureSheet& sheet = data.textures[i];
-        if (sheet.format == TextureFormat::External || sheet.blob.empty()) continue;
-        const auto decoded = decode_texture_image(data.slice(sheet.blob));
-        if (!decoded) {
-            log_warn("gfx", log_format("TXTR[%zu] decode failed: %s", i, decoded.error().message.c_str()));
-            continue;
+    texture_filter_ = (data.options.flags & 0x02u) != 0u ? GL_LINEAR : GL_NEAREST;
+    builtin_font_tex_ = upload_rgba_texture(
+        font_image.value().width,
+        font_image.value().height,
+        font_image.value().rgba.data(),
+        texture_filter_);
+
+    // Defer decoding and GPU upload of embedded TXTR pages until drawn or explicitly
+    // loaded/prefetched by texture group (WAD 17 TextureLoadManager residency model).
+    textures_.assign(data.textures.size(), GpuTexture{});
+    texture_decode_failed_.assign(data.textures.size(), false);
+    sheet_to_group_.assign(data.textures.size(), -1);
+    texture_groups_.clear();
+    group_name_to_idx_.clear();
+    texture_explicit_mode_ = false;
+    uploaded_texture_count_ = 0u;
+    total_texture_uploads_ = 0u;
+    resident_texture_bytes_ = 0u;
+    peak_resident_texture_bytes_ = 0u;
+
+    if (!data.texture_groups.empty()) {
+        texture_groups_.reserve(data.texture_groups.size());
+        for (std::size_t gi = 0; gi < data.texture_groups.size(); ++gi) {
+            const TextureGroupInfo& src = data.texture_groups[gi];
+            TextureGroupRuntime grp{};
+            grp.name = src.name;
+            grp.load_type = src.load_type;
+            grp.texture_page_ids = src.texture_page_ids;
+            grp.sprite_ids = src.sprite_ids;
+            grp.font_ids = src.font_ids;
+            grp.tileset_ids = src.tileset_ids;
+            grp.loaded = (src.load_type == 0u);
+            grp.fetched = false;
+            const std::int32_t gidx = static_cast<std::int32_t>(texture_groups_.size());
+            group_name_to_idx_[grp.name] = gidx;
+            for (std::int32_t sheet_id : grp.texture_page_ids) {
+                if (sheet_id >= 0 && static_cast<std::size_t>(sheet_id) < sheet_to_group_.size()) {
+                    sheet_to_group_[static_cast<std::size_t>(sheet_id)] = gidx;
+                }
+            }
+            texture_groups_.push_back(std::move(grp));
         }
-        textures_[i] = upload_texture(decoded.value(), filter);
+        // Any sheet not explicitly listed in TGIN falls back to group 0 ("Default").
+        for (std::size_t si = 0; si < sheet_to_group_.size(); ++si) {
+            if (sheet_to_group_[si] < 0) {
+                sheet_to_group_[si] = 0;
+                texture_groups_[0].texture_page_ids.push_back(static_cast<std::int32_t>(si));
+            }
+        }
+    } else {
+        // Synthesize a "Default" texture group for WAD 8-16 packages without TGIN.
+        TextureGroupRuntime def{};
+        def.name = "Default";
+        def.load_type = 0u;
+        def.loaded = true;
+        def.fetched = false;
+        def.texture_page_ids.reserve(data.textures.size());
+        for (std::size_t si = 0; si < data.textures.size(); ++si) {
+            def.texture_page_ids.push_back(static_cast<std::int32_t>(si));
+            sheet_to_group_[si] = 0;
+        }
+        def.sprite_ids.reserve(data.sprites.size());
+        for (std::size_t si = 0; si < data.sprites.size(); ++si) {
+            def.sprite_ids.push_back(static_cast<std::int32_t>(si));
+        }
+        def.font_ids.reserve(data.fonts.size());
+        for (std::size_t fi = 0; fi < data.fonts.size(); ++fi) {
+            def.font_ids.push_back(static_cast<std::int32_t>(fi));
+        }
+        def.tileset_ids.reserve(data.backgrounds.size());
+        for (std::size_t bi = 0; bi < data.backgrounds.size(); ++bi) {
+            def.tileset_ids.push_back(static_cast<std::int32_t>(bi));
+        }
+        group_name_to_idx_[def.name] = 0;
+        texture_groups_.push_back(std::move(def));
     }
 
     // Build fast glyph lookup maps for each FONT
@@ -337,6 +379,242 @@ Status Renderer2D::init(const GameData& data) {
     current_prim_mode_ = GL_TRIANGLES;
     initialized_ = true;
     return Status::ok_result();
+}
+
+GpuTexture Renderer2D::upload_rgba_texture(int width, int height, const std::uint8_t* rgba, std::int32_t filter) {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    gl_.bind_texture_2d(tex, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(
+        GL_TEXTURE_2D,
+        0,
+        GL_RGBA8,
+        static_cast<GLsizei>(width),
+        static_cast<GLsizei>(height),
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        rgba);
+    return GpuTexture{tex, width, height};
+}
+
+bool Renderer2D::upload_texture_sheet(std::uint32_t sheet_id) {
+    if (!initialized_ || data_ == nullptr || sheet_id >= textures_.size()) {
+        return false;
+    }
+    if (textures_[sheet_id].handle != 0u) {
+        return true;
+    }
+    if (texture_decode_failed_[sheet_id]) {
+        return false;
+    }
+    const TextureSheet& sheet = data_->textures[sheet_id];
+    if (sheet.format == TextureFormat::External || sheet.blob.empty()) {
+        texture_decode_failed_[sheet_id] = true;
+        return false;
+    }
+    const auto decoded = decode_texture_image(data_->slice(sheet.blob));
+    if (!decoded) {
+        log_warn("gfx", log_format("TXTR[%u] decode failed: %s", sheet_id, decoded.error().message.c_str()));
+        texture_decode_failed_[sheet_id] = true;
+        return false;
+    }
+
+    // Flush any queued vertices before binding the newly uploaded texture handle.
+    if (!vertices_.empty()) {
+        flush();
+    }
+    const GpuTexture uploaded = upload_rgba_texture(
+        decoded.value().width,
+        decoded.value().height,
+        decoded.value().rgba.data(),
+        texture_filter_);
+    textures_[sheet_id] = uploaded;
+    ++uploaded_texture_count_;
+    ++total_texture_uploads_;
+    const std::size_t bytes =
+        static_cast<std::size_t>(std::max(0, uploaded.width)) *
+        static_cast<std::size_t>(std::max(0, uploaded.height)) * 4u;
+    resident_texture_bytes_ += bytes;
+    peak_resident_texture_bytes_ = std::max(peak_resident_texture_bytes_, resident_texture_bytes_);
+
+    if (sheet_id < sheet_to_group_.size() && sheet_to_group_[sheet_id] >= 0) {
+        const std::int32_t gidx = sheet_to_group_[sheet_id];
+        texture_groups_[static_cast<std::size_t>(gidx)].loaded = true;
+        refresh_group_status(gidx);
+    }
+    return true;
+}
+
+void Renderer2D::delete_texture_sheet(std::uint32_t sheet_id) {
+    if (!initialized_ || sheet_id >= textures_.size()) {
+        return;
+    }
+    GpuTexture& tex = textures_[sheet_id];
+    if (tex.handle == 0u) {
+        return;
+    }
+    if (!vertices_.empty()) {
+        flush();
+    }
+    if (current_batch_tex_ == tex.handle) {
+        current_batch_tex_ = 0u;
+    }
+    gl_.bind_texture_2d(0u, 0);
+    glDeleteTextures(1, &tex.handle);
+    const std::size_t bytes =
+        static_cast<std::size_t>(std::max(0, tex.width)) *
+        static_cast<std::size_t>(std::max(0, tex.height)) * 4u;
+    if (resident_texture_bytes_ >= bytes) {
+        resident_texture_bytes_ -= bytes;
+    } else {
+        resident_texture_bytes_ = 0u;
+    }
+    if (uploaded_texture_count_ > 0u) {
+        --uploaded_texture_count_;
+    }
+    tex = GpuTexture{};
+}
+
+void Renderer2D::refresh_group_status(std::int32_t group_idx) noexcept {
+    if (group_idx < 0 || static_cast<std::size_t>(group_idx) >= texture_groups_.size() || data_ == nullptr) {
+        return;
+    }
+    TextureGroupRuntime& grp = texture_groups_[static_cast<std::size_t>(group_idx)];
+    if (!grp.loaded) {
+        grp.fetched = false;
+        return;
+    }
+    bool all_ready = true;
+    for (std::int32_t sid : grp.texture_page_ids) {
+        if (sid < 0 || static_cast<std::size_t>(sid) >= textures_.size()) {
+            continue;
+        }
+        const TextureSheet& sh = data_->textures[static_cast<std::size_t>(sid)];
+        if (sh.format == TextureFormat::External || sh.blob.empty()) {
+            continue;
+        }
+        if (textures_[static_cast<std::size_t>(sid)].handle == 0u) {
+            all_ready = false;
+            break;
+        }
+    }
+    grp.fetched = all_ready;
+}
+
+const GpuTexture* Renderer2D::ensure_texture_loaded(std::uint32_t sheet_id) {
+    if (sheet_id >= textures_.size()) {
+        return nullptr;
+    }
+    if (textures_[sheet_id].handle != 0u) {
+        return &textures_[sheet_id];
+    }
+    if (texture_explicit_mode_ && sheet_id < sheet_to_group_.size()) {
+        const std::int32_t gidx = sheet_to_group_[sheet_id];
+        if (gidx >= 0 && static_cast<std::size_t>(gidx) < texture_groups_.size() &&
+            !texture_groups_[static_cast<std::size_t>(gidx)].loaded) {
+            return nullptr;
+        }
+    }
+    if (!upload_texture_sheet(sheet_id)) {
+        return nullptr;
+    }
+    return &textures_[sheet_id];
+}
+
+std::int32_t Renderer2D::find_texture_group_index(std::string_view name) const noexcept {
+    const auto it = group_name_to_idx_.find(std::string(name));
+    return (it != group_name_to_idx_.end()) ? it->second : -1;
+}
+
+bool Renderer2D::texture_group_exists(std::string_view name) const noexcept {
+    return find_texture_group_index(name) >= 0;
+}
+
+std::int32_t Renderer2D::get_texture_group_status(std::string_view name) const noexcept {
+    const std::int32_t gidx = find_texture_group_index(name);
+    if (gidx < 0) return -1;
+    const TextureGroupRuntime& grp = texture_groups_[static_cast<std::size_t>(gidx)];
+    if (grp.fetched) return static_cast<std::int32_t>(TextureGroupStatus::Fetched);
+    if (grp.loaded) return static_cast<std::int32_t>(TextureGroupStatus::Loaded);
+    return static_cast<std::int32_t>(TextureGroupStatus::Unloaded);
+}
+
+bool Renderer2D::load_texture_group(std::string_view name, bool prefetch) {
+    const std::int32_t gidx = find_texture_group_index(name);
+    if (gidx < 0) return false;
+    TextureGroupRuntime& grp = texture_groups_[static_cast<std::size_t>(gidx)];
+    grp.loaded = true;
+    if (prefetch) {
+        for (std::int32_t sid : grp.texture_page_ids) {
+            if (sid >= 0) {
+                (void)upload_texture_sheet(static_cast<std::uint32_t>(sid));
+            }
+        }
+    }
+    refresh_group_status(gidx);
+    return true;
+}
+
+bool Renderer2D::unload_texture_group(std::string_view name) {
+    const std::int32_t gidx = find_texture_group_index(name);
+    if (gidx < 0) return false;
+    TextureGroupRuntime& grp = texture_groups_[static_cast<std::size_t>(gidx)];
+    // Match WAD 17 TextureLoadManager::UnloadGroup: load_type == 0 (InFile) cannot be unloaded.
+    if (grp.load_type == 0u) {
+        return false;
+    }
+    for (std::int32_t sid : grp.texture_page_ids) {
+        if (sid >= 0) {
+            delete_texture_sheet(static_cast<std::uint32_t>(sid));
+        }
+    }
+    grp.loaded = false;
+    grp.fetched = false;
+    return true;
+}
+
+bool Renderer2D::prefetch_texture_page(std::uint32_t sheet_id) {
+    return upload_texture_sheet(sheet_id);
+}
+
+bool Renderer2D::prefetch_texture_group(std::string_view name) {
+    return load_texture_group(name, true);
+}
+
+void Renderer2D::flush_texture_page(std::uint32_t sheet_id) {
+    delete_texture_sheet(sheet_id);
+    if (sheet_id < sheet_to_group_.size() && sheet_to_group_[sheet_id] >= 0) {
+        refresh_group_status(sheet_to_group_[sheet_id]);
+    }
+}
+
+bool Renderer2D::flush_texture_group(std::string_view name) {
+    const std::int32_t gidx = find_texture_group_index(name);
+    if (gidx < 0) return false;
+    TextureGroupRuntime& grp = texture_groups_[static_cast<std::size_t>(gidx)];
+    for (std::int32_t sid : grp.texture_page_ids) {
+        if (sid >= 0) {
+            delete_texture_sheet(static_cast<std::uint32_t>(sid));
+        }
+    }
+    refresh_group_status(gidx);
+    return true;
+}
+
+bool Renderer2D::is_texture_page_ready(std::uint32_t sheet_id) const noexcept {
+    return sheet_id < textures_.size() && textures_[sheet_id].handle != 0u;
+}
+
+bool Renderer2D::is_texture_group_ready(std::string_view name) const noexcept {
+    const std::int32_t gidx = find_texture_group_index(name);
+    if (gidx < 0) return false;
+    return texture_groups_[static_cast<std::size_t>(gidx)].fetched;
 }
 
 void Renderer2D::destroy_app_surface() {
@@ -363,6 +641,14 @@ void Renderer2D::shutdown() {
         }
     }
     textures_.clear();
+    texture_decode_failed_.clear();
+    sheet_to_group_.clear();
+    texture_groups_.clear();
+    group_name_to_idx_.clear();
+    uploaded_texture_count_ = 0u;
+    total_texture_uploads_ = 0u;
+    resident_texture_bytes_ = 0u;
+    peak_resident_texture_bytes_ = 0u;
     glDeleteTextures(1, &builtin_font_tex_.handle);
     builtin_font_tex_ = {};
     font_glyph_maps_.clear();
@@ -642,10 +928,11 @@ void Renderer2D::draw_tpag(
         return;
     }
     const TexturePageItem& tp = data_->tpag_items[static_cast<std::size_t>(tpag_index)];
-    if (tp.sheet_id >= textures_.size() || textures_[tp.sheet_id].handle == 0) {
+    const GpuTexture* tex_ptr = ensure_texture_loaded(tp.sheet_id);
+    if (tex_ptr == nullptr) {
         return;
     }
-    const GpuTexture& tex = textures_[tp.sheet_id];
+    const GpuTexture& tex = *tex_ptr;
     const float inv_w = 1.0f / static_cast<float>(tex.width);
     const float inv_h = 1.0f / static_cast<float>(tex.height);
 
@@ -746,8 +1033,9 @@ void Renderer2D::draw_sprite_part(
     const std::int32_t tpag_idx = spr.frame_tpag_indices[static_cast<std::size_t>(frame)];
     if (tpag_idx < 0 || static_cast<std::size_t>(tpag_idx) >= data_->tpag_items.size()) return;
     const TexturePageItem& tp = data_->tpag_items[static_cast<std::size_t>(tpag_idx)];
-    if (tp.sheet_id >= textures_.size() || textures_[tp.sheet_id].handle == 0) return;
-    const GpuTexture& tex = textures_[tp.sheet_id];
+    const GpuTexture* tex_ptr = ensure_texture_loaded(tp.sheet_id);
+    if (tex_ptr == nullptr) return;
+    const GpuTexture& tex = *tex_ptr;
 
     // Clip requested rect [left, left+width) against trimmed TPAG target rect
     const float t_l = static_cast<float>(tp.target_x);
@@ -911,10 +1199,11 @@ void Renderer2D::draw_room_tile(const RoomTile& tile) {
         return;
     }
     const TexturePageItem& tp = data_->tpag_items[static_cast<std::size_t>(bg.tpag_index)];
-    if (tp.sheet_id >= textures_.size() || textures_[tp.sheet_id].handle == 0) {
+    const GpuTexture* tex_ptr = ensure_texture_loaded(tp.sheet_id);
+    if (tex_ptr == nullptr) {
         return;
     }
-    const GpuTexture& tex = textures_[tp.sheet_id];
+    const GpuTexture& tex = *tex_ptr;
     const float inv_w = 1.0f / static_cast<float>(tex.width);
     const float inv_h = 1.0f / static_cast<float>(tex.height);
 
@@ -1062,8 +1351,9 @@ void Renderer2D::draw_text(
     if (!builtin) {
         if (font.tpag_index < 0 || static_cast<std::size_t>(font.tpag_index) >= data_->tpag_items.size()) return;
         const TexturePageItem& tp = data_->tpag_items[static_cast<std::size_t>(font.tpag_index)];
-        if (tp.sheet_id >= textures_.size()) return;
-        tex = textures_[tp.sheet_id];
+        const GpuTexture* tex_ptr = ensure_texture_loaded(tp.sheet_id);
+        if (tex_ptr == nullptr) return;
+        tex = *tex_ptr;
         atlas_x = tp.src_x;
         atlas_y = tp.src_y;
     }
