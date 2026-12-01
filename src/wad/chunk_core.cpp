@@ -448,15 +448,40 @@ Status parse_chunk_tags(const IffContainer& iff, GameData& out) {
     if (chunk == nullptr || chunk->size < 8u) {
         return Status::ok_result();
     }
+    const std::size_t chunk_end = chunk->payload_offset + chunk->size;
     BinaryReader reader(iff.raw());
     if (const Status s = reader.seek(chunk->payload_offset); !s) return s;
     const auto ver = reader.read_u32();
     if (!ver) return ver.error();
     const auto tag_ptrs = read_pointer_list(reader);
     if (!tag_ptrs) return tag_ptrs.error();
+    out.tags.clear();
     out.tags.reserve(tag_ptrs.value().size());
     for (std::uint32_t p : tag_ptrs.value()) {
         out.tags.push_back(out.resolve_string(p));
+    }
+
+    out.asset_tags.clear();
+    if (reader.tell() + 4u <= chunk_end) {
+        const auto entry_ptrs = read_pointer_list(reader);
+        if (entry_ptrs) {
+            for (std::uint32_t ptr : entry_ptrs.value()) {
+                if (ptr == 0u || ptr + 8u > chunk_end) continue;
+                if (!reader.seek(ptr)) continue;
+                const auto asset_key = reader.read_u32();
+                const auto count = reader.read_u32();
+                if (!asset_key || !count) continue;
+                if (reader.tell() + static_cast<std::size_t>(count.value()) * 4u > chunk_end) continue;
+                std::vector<std::string> list;
+                list.reserve(count.value());
+                for (std::uint32_t i = 0; i < count.value(); ++i) {
+                    const auto sp = reader.read_u32();
+                    if (!sp) break;
+                    list.push_back(out.resolve_string(sp.value()));
+                }
+                out.asset_tags[asset_key.value()] = std::move(list);
+            }
+        }
     }
     return Status::ok_result();
 }

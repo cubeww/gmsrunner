@@ -62,7 +62,9 @@ constexpr std::int32_t kScopeArg = -15;
 constexpr std::int32_t kScopeStatic = -16;
 
 constexpr std::uint8_t kRefArray = 0x00u;
+constexpr std::uint8_t kRefArrayPushAF = 0x10u;
 constexpr std::uint8_t kRefStackTop = 0x80u;
+constexpr std::uint8_t kRefArrayPopAF = 0x90u;
 constexpr std::uint8_t kRefRoomInstance = 0xE0u;
 
 // DoDup addresses the VM stack in bytes. A boxed integer takes a full RValue
@@ -483,7 +485,7 @@ Status Vm::load_room(std::int32_t room_index) {
             inst->image_angle = static_cast<double>(ri.rotation);
             inst->mark_bbox_dirty();
             inst->image_blend = ri.color & 0x00FFFFFFu;
-            inst->image_alpha = static_cast<double>((ri.color >> 24u) & 0xFFu) / 255.0;
+            inst->image_alpha = static_cast<float>((ri.color >> 24u) & 0xFFu) / 255.0f;
             if (ri.image_index >= 0) {
                 inst->image_index = static_cast<double>(ri.image_index);
             }
@@ -600,31 +602,7 @@ Status Vm::run_step_events() {
     if (const Status s = perform_event_all(kEvStep, kEvStepBegin); !s) return s;
     if (finish_event_phase()) return Status::ok_result();
 
-    // Alarms
-    {
-        const std::uint64_t cutoff = current_create_counter_++;
-        const std::size_t count = instances_.size();
-        for (std::size_t i = 0; i < count && i < instances_.size(); ++i) {
-            InstanceObject* inst = instances_[i].get();
-            if (inst == nullptr || !inst->active || inst->destroyed || inst->create_counter > cutoff) {
-                continue;
-            }
-            for (std::size_t a = 0; a < inst->alarm.size(); ++a) {
-                if (inst->alarm[a] >= 0.0) {
-                    inst->alarm[a] -= 1.0;
-                    if (inst->alarm[a] <= 0.0) {
-                        inst->alarm[a] = -1.0;
-                        if (const Status s = perform_event_on_instance(
-                                inst, inst, kEvAlarm, static_cast<std::int32_t>(a));
-                            !s) {
-                            return s;
-                        }
-                        if (inst->destroyed) break;
-                    }
-                }
-            }
-        }
-    }
+    if (const Status s = dispatch_alarms(); !s) return s;
     if (finish_event_phase()) return Status::ok_result();
 
     // Injected key presses (KeyPress event + vk_anykey)
@@ -922,6 +900,7 @@ void Vm::set_instance_depth(InstanceObject* inst, double new_depth) {
     if (inst == nullptr) {
         return;
     }
+    if (layer_depth_cb_ && !inst->destroyed) layer_depth_cb_(*inst, new_depth);
     inst->depth = new_depth;
     if (!inst->destroyed && inst->in_depth_list && inst->depth != inst->current_depth && !inst->depth_change_queued) {
         inst->depth_change_queued = true;
@@ -1003,7 +982,9 @@ InstanceObject* Vm::create_instance(
     std::int32_t creation_code_id,
     std::int32_t pre_create_code_id,
     bool override_depth,
-    double initial_depth) {
+    double initial_depth,
+    std::int32_t layer_id,
+    const RValue* initial_vars) {
     if (object_index < 0 || data_ == nullptr ||
         static_cast<std::size_t>(object_index) >= data_->objects.size()) {
         return nullptr;
@@ -1033,6 +1014,8 @@ InstanceObject* Vm::create_instance(
     inst->solid = oi.solid;
     inst->persistent = oi.persistent;
     inst->depth = override_depth ? initial_depth : oi.depth;
+    inst->layer_id = layer_id;
+    if (bind_layer_cb_ && !bind_layer_cb_(*inst, forced_id >= 0)) return nullptr;
     inst->current_depth = inst->depth;
     inst->create_counter = current_create_counter_;
     inst->bbox_dirty = true;
@@ -1049,6 +1032,30 @@ InstanceObject* Vm::create_instance(
         if (pre_create_code_id >= 0 &&
             static_cast<std::size_t>(pre_create_code_id) < program_.code_entries.size()) {
             (void)execute_code(static_cast<std::uint32_t>(pre_create_code_id), raw, raw);
+        }
+        if (!raw->destroyed && initial_vars && initial_vars->is_object()) {
+            const auto* vars = initial_vars->v.obj;
+            for (auto id : vars->var_order_ids()) {
+                const auto* field = vars->find_own_var_id(id);
+                if (!field) continue;
+                RValue value = *field;
+                if (value.is_method()) {
+                    const auto* method = static_cast<const MethodObject*>(value.v.obj);
+                    if (method->bound_self() == vars) {
+                        auto* bound = heap_.alloc_method();
+                        bound->code_id = method->code_id;
+                        bound->func_id = method->func_id;
+                        bound->set_bound_self(raw);
+                        value = RValue::make_method(bound);
+                    }
+                }
+                const auto it = builtin_var_name_to_id_.find(heap_.var_name_by_id(id));
+                if (it != builtin_var_name_to_id_.end() && builtin_vars_[it->second].is_instance_var) {
+                    write_builtin_var_by_id(it->second, raw, 0, value);
+                } else {
+                    raw->set_var_id(id, std::move(value));
+                }
+            }
         }
         if (!raw->destroyed) {
             (void)perform_event_on_instance(raw, raw, kEvCreate, 0);
@@ -1075,6 +1082,7 @@ Status Vm::destroy_instance(InstanceObject* inst, bool run_destroy_event) {
     if (inst->active && active_instance_count_ > 0u) {
         --active_instance_count_;
     }
+    if (remove_layer_cb_) remove_layer_cb_(inst->instance_id);
     inst->destroyed = true;
     inst->active = false;
     return result;
@@ -1351,6 +1359,17 @@ Status Vm::perform_event_on_instance(
     return execute_event_handler(inst, other, event_type, subtype, *handler);
 }
 
+Status Vm::dispatch_alarms() {
+    const auto cutoff = advance_create_counter();
+    for (std::int32_t slot = 0; slot < InstanceObject::kAlarmCount; ++slot) {
+        const auto it = event_objects_.find(make_event_key(kEvAlarm, slot));
+        if (it != event_objects_.end()) {
+            if (const Status s = dispatch_object_event(it->second, kEvAlarm, slot, cutoff); !s) return s;
+        }
+    }
+    return Status::ok_result();
+}
+
 Status Vm::perform_event_all(std::int32_t event_type, std::int32_t subtype) {
     const std::uint64_t key = make_event_key(event_type, subtype);
 
@@ -1415,7 +1434,12 @@ Status Vm::perform_event_all(std::int32_t event_type, std::int32_t subtype) {
         return Status::ok_result();
     }
 
-    for (std::int32_t obj_idx : *eligible_objs) {
+    return dispatch_object_event(*eligible_objs, event_type, subtype, cutoff);
+}
+
+Status Vm::dispatch_object_event(const std::vector<std::int32_t>& objects, std::int32_t event_type,
+                                 std::int32_t subtype, std::uint64_t cutoff) {
+    for (std::int32_t obj_idx : objects) {
         const ObjectRuntimeInfo& oinfo = object_info_[static_cast<std::size_t>(obj_idx)];
         if (oinfo.direct_instances.empty()) {
             continue;
@@ -1434,9 +1458,13 @@ Status Vm::perform_event_all(std::int32_t event_type, std::int32_t subtype) {
             // to the instance's current type if an earlier recipient changed it.
             const auto* current = inst->object_index == obj_idx ? handler
                 : find_event_handler(inst->object_index, event_type, subtype);
-            if (current != nullptr) {
-                if (const Status s = execute_event_handler(inst, inst, event_type, subtype, *current); !s) return s;
+            if (current == nullptr) continue;
+            if (event_type == kEvAlarm) {
+                auto& timer = inst->alarm[static_cast<std::size_t>(subtype)];
+                // Leave zero visible to the handler. On the next tick it becomes -1.
+                if (timer < 0 || --timer != 0) continue;
             }
+            if (const Status s = execute_event_handler(inst, inst, event_type, subtype, *current); !s) return s;
         }
     }
     return Status::ok_result();
@@ -1719,7 +1747,7 @@ YYObjectBase* Vm::resolve_object_target(const RValue& val, YYObjectBase* current
 
 void Vm::gather_gc_roots(GcHeap::GcRoots& roots) const {
     roots.objects.clear();
-    roots.values.clear();
+    roots.values.assign(builtin_roots_.begin(), builtin_roots_.end());
     if (gc_roots_cb_) gc_roots_cb_(roots);
     roots.objects.push_back(const_cast<GlobalScope*>(&global_));
     for (const auto& inst : instances_) {
@@ -2178,7 +2206,7 @@ struct CoreBuiltinVars {
         return true;
     }
     static bool get_image_alpha(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<const InstanceObject*>(t)->image_alpha); return true; }
-    static bool set_image_alpha(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->image_alpha = val.as_real(); return true; }
+    static bool set_image_alpha(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->image_alpha = static_cast<float>(val.as_real()); return true; }
     static bool get_image_blend(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(static_cast<const InstanceObject*>(t)->image_blend)); return true; }
     static bool set_image_blend(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->image_blend = static_cast<std::uint32_t>(val.as_int32()) & 0xFFFFFFu; return true; }
     static bool get_visible(Vm&, YYObjectBase* t, std::int32_t, RValue& out) { out = RValue::make_bool(static_cast<const InstanceObject*>(t)->visible); return true; }
@@ -2189,14 +2217,19 @@ struct CoreBuiltinVars {
     static bool set_persistent(Vm&, YYObjectBase* t, std::int32_t, const RValue& val) { static_cast<InstanceObject*>(t)->persistent = val.as_bool(); return true; }
     static bool get_alarm(Vm&, YYObjectBase* t, std::int32_t array_idx, RValue& out) {
         const auto* inst = static_cast<const InstanceObject*>(t);
-        const std::size_t idx = (array_idx >= 0 && array_idx < 12) ? static_cast<std::size_t>(array_idx) : 0u;
+        const std::size_t idx = (array_idx >= 0 && array_idx < InstanceObject::kAlarmCount) ? static_cast<std::size_t>(array_idx) : 0u;
         out = RValue::make_real(inst->alarm[idx]);
         return true;
     }
-    static bool set_alarm(Vm&, YYObjectBase* t, std::int32_t array_idx, const RValue& val) {
+    static bool set_alarm(Vm& vm, YYObjectBase* t, std::int32_t array_idx, const RValue& val) {
         auto* inst = static_cast<InstanceObject*>(t);
-        const std::size_t idx = (array_idx >= 0 && array_idx < 12) ? static_cast<std::size_t>(array_idx) : 0u;
-        inst->alarm[idx] = val.as_real();
+        const std::size_t idx = (array_idx >= 0 && array_idx < InstanceObject::kAlarmCount) ? static_cast<std::size_t>(array_idx) : 0u;
+        // GMS1 writes alarm[] through its single-precision round-to-integer setter.
+        const double ticks = vm.game_data().profile.is_gms2
+            ? std::trunc(val.as_real())
+            : std::nearbyint(static_cast<float>(val.as_real()));
+        inst->alarm[idx] = (ticks >= INT32_MIN && ticks <= INT32_MAX)
+            ? static_cast<std::int32_t>(ticks) : INT32_MIN;
         return true;
     }
 
@@ -2678,6 +2711,19 @@ RValue Vm::read_from_target(
     }
 
     if (target != nullptr && name_id != kInvalidVarNameId) {
+        if (target->object_kind() == ObjectKind::Struct) {
+            auto* so = static_cast<StructObject*>(target);
+            if (so->is_weak_ref && sym != nullptr && sym->name == "ref") {
+                if (so->weak_target != nullptr) {
+                    if (so->weak_target->object_kind() == ObjectKind::Instance &&
+                        static_cast<InstanceObject*>(so->weak_target)->destroyed) {
+                        return RValue::make_undefined();
+                    }
+                    return RValue::make_object(so->weak_target);
+                }
+                return RValue::make_undefined();
+            }
+        }
         if (const RValue* v = target->find_var_id(name_id); v != nullptr) {
             return index_array_value(*v);
         }
@@ -2691,6 +2737,86 @@ RValue Vm::read_from_target(
     }
 
     return RValue::make_undefined();
+}
+
+RValue Vm::prepare_array_popaf_target(
+    std::int32_t inst_type,
+    YYObjectBase* explicit_obj,
+    const LinkedVarSymbol* sym,
+    std::uint16_t local_slot,
+    std::int32_t array_index,
+    CallFrame& frame) {
+    if (array_index < 0) {
+        throw_runtime_error(log_format("Array index [%d] out of range", array_index));
+        return RValue::make_undefined();
+    }
+
+    const std::uint32_t name_id = (sym != nullptr) ? sym->name_id : kInvalidVarNameId;
+    RValue* slot = nullptr;
+
+    if (inst_type == kScopeArg) {
+        if (sym != nullptr && sym->arg_index >= 0) {
+            slot = &ensure_current_arg_slot(static_cast<std::size_t>(sym->arg_index));
+        }
+    } else if (inst_type == kScopeLocal) {
+        if (local_slot < frame.local_count) {
+            slot = &locals_stack_[frame.local_base + local_slot];
+        } else if (name_id != kInvalidVarNameId) {
+            slot = &frame.extra_locals[name_id];
+        }
+    } else if (inst_type == kScopeStatic) {
+        StaticObject* st = get_or_create_static_scope(frame.code_id);
+        if (st != nullptr && name_id != kInvalidVarNameId) {
+            slot = &st->get_or_create_var_id(name_id);
+        }
+    } else if (inst_type == kScopeGlobal) {
+        if (name_id != kInvalidVarNameId) {
+            slot = &global_.get_or_create_var_id(name_id);
+        }
+    } else {
+        YYObjectBase* target = explicit_obj;
+        if (target == nullptr) {
+            if (inst_type == kScopeSelf || inst_type == kScopeBuiltin) {
+                target = frame.self;
+            } else if (inst_type == kScopeOther) {
+                target = frame.other;
+            } else if (inst_type >= 100000) {
+                target = find_instance_by_id(inst_type);
+            } else if (inst_type >= 0) {
+                target = find_first_instance_of(inst_type);
+            } else if (inst_type == kScopeAll) {
+                target = find_first_instance_of(kScopeAll);
+            }
+        }
+        if (target != nullptr && name_id != kInvalidVarNameId) {
+            if (target->find_own_var_id(name_id) == nullptr) {
+                if (const RValue* inherited = target->find_var_id(name_id); inherited != nullptr) {
+                    RValue copy = *inherited;
+                    target->set_var_id(name_id, std::move(copy));
+                } else if (explicit_obj == nullptr &&
+                           (inst_type == kScopeBuiltin || inst_type == kScopeSelf) &&
+                           global_.find_own_var_id(name_id) != nullptr) {
+                    slot = &global_.get_or_create_var_id(name_id);
+                }
+            }
+            if (slot == nullptr) {
+                slot = &target->get_or_create_var_id(name_id);
+            }
+        }
+    }
+
+    if (slot == nullptr) {
+        return RValue::make_undefined();
+    }
+
+    RefArray* outer = prepare_array_for_write(*slot);
+    const std::size_t idx = static_cast<std::size_t>(array_index);
+    if (idx >= outer->elements.size()) {
+        outer->resize(idx + 1u);
+    }
+    RefArray* inner = prepare_array_for_write(outer->elements[idx]);
+    current_array_container_ = outer;
+    return RValue::make_array(inner);
 }
 
 void Vm::write_to_target(
@@ -2853,7 +2979,8 @@ RValue Vm::read_var_op(const VmInstruction& insn, CallFrame& frame) {
 
     const std::uint8_t ref_type = insn.extra;
     // Fast path for non-indexed local push via PushVar
-    if (insn.inst_type == kScopeLocal && ref_type != kRefArray && ref_type != kRefStackTop &&
+    if (insn.inst_type == kScopeLocal && ref_type != kRefArray && ref_type != kRefArrayPushAF &&
+        ref_type != kRefArrayPopAF && ref_type != kRefStackTop &&
         ref_type != kRefRoomInstance && insn.aux < frame.local_count) {
         return locals_stack_[frame.local_base + insn.aux];
     }
@@ -2864,7 +2991,7 @@ RValue Vm::read_var_op(const VmInstruction& insn, CallFrame& frame) {
     RValue target;
     YYObjectBase* explicit_obj = nullptr;
 
-    if (ref_type == kRefArray) {
+    if (ref_type == kRefArray || ref_type == kRefArrayPushAF || ref_type == kRefArrayPopAF) {
         has_array_idx = true;
         array_idx = pop().as_int32();
         target = pop();
@@ -2881,6 +3008,9 @@ RValue Vm::read_var_op(const VmInstruction& insn, CallFrame& frame) {
                     return RValue::make_undefined();
                 }
             }
+        }
+        if (ref_type == kRefArrayPopAF) {
+            return prepare_array_popaf_target(inst_type, explicit_obj, sym, insn.aux, array_idx, frame);
         }
     } else if (ref_type == kRefStackTop) {
         target = pop();
@@ -2922,7 +3052,8 @@ RValue Vm::read_var_op(const VmInstruction& insn, CallFrame& frame) {
 void Vm::write_var_op(const VmInstruction& insn, CallFrame& frame) {
     const std::uint8_t ref_type = insn.extra;
     // Fast path for non-indexed local pop
-    if (insn.inst_type == kScopeLocal && ref_type != kRefArray && ref_type != kRefStackTop &&
+    if (insn.inst_type == kScopeLocal && ref_type != kRefArray && ref_type != kRefArrayPushAF &&
+        ref_type != kRefArrayPopAF && ref_type != kRefStackTop &&
         ref_type != kRefRoomInstance && insn.aux < frame.local_count) {
         locals_stack_[frame.local_base + insn.aux] = box_variable(pop(), insn.type2, data_->profile);
         return;
@@ -2945,7 +3076,7 @@ void Vm::write_var_op(const VmInstruction& insn, CallFrame& frame) {
         value = pop();
     }
 
-    if (ref_type == kRefArray) {
+    if (ref_type == kRefArray || ref_type == kRefArrayPushAF || ref_type == kRefArrayPopAF) {
         has_array_idx = true;
         array_idx = pop().as_int32();
         target = pop();
@@ -3409,6 +3540,15 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 push(RValue::make_ref(AssetRefType::Function, static_cast<std::int32_t>(insn.imm.u32)), operand_width(insn.type1));
                 break;
 
+            case VmOp::PushVarHash: {
+                const std::uint32_t vid = insn.imm.u32;
+                const std::uint32_t hid = (vid < program_.var_symbols.size())
+                    ? program_.var_symbols[vid].name_id
+                    : kInvalidVarNameId;
+                push(RValue::make_int32(static_cast<std::int32_t>(hid)), operand_width(insn.type1));
+                break;
+            }
+
             case VmOp::PushRef: {
                 const auto rtype = static_cast<AssetRefType>((insn.imm.u32 >> 24u) & 0xFFu);
                 const std::int32_t ridx = static_cast<std::int32_t>(insn.imm.u32 & 0x00FFFFFFu);
@@ -3501,6 +3641,9 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
 
             case VmOp::PushEnv: {
                 RValue target_val = pop();
+                if (target_val.is_numeric() && target_val.as_int32() == kScopeStackTop) {
+                    target_val = pop();
+                }
                 std::vector<YYObjectBase*> targets;
 
                 if (target_val.kind == ValueKind::Object || target_val.kind == ValueKind::Method) {
@@ -3520,7 +3663,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                             return true;
                         });
                     }
-                } else {
+                } else if (target_val.is_numeric()) {
                     const std::int32_t id = target_val.as_int32();
                     if (id == kScopeSelf) {
                         if (frame.self != nullptr) targets.push_back(frame.self);
@@ -3827,12 +3970,9 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 if (static_cast<std::size_t>(idx) >= arr->elements.size()) {
                     arr->resize(static_cast<std::size_t>(idx) + 1u);
                 }
-                if (!arr->elements[static_cast<std::size_t>(idx)].is_array()) {
-                    RefArray* sub = heap_.alloc_array(0u, current_array_owner_);
-                    arr->elements[static_cast<std::size_t>(idx)] = RValue::make_array(sub);
-                }
+                RefArray* sub = prepare_array_for_write(arr->elements[static_cast<std::size_t>(idx)]);
                 current_array_container_ = arr;
-                push(arr->elements[static_cast<std::size_t>(idx)]);
+                push(RValue::make_array(sub));
                 break;
             }
 
@@ -3842,7 +3982,12 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
 
             case VmOp::IsStaticOK: {
                 StaticObject* st = get_or_create_static_scope(frame.code_id);
-                push(RValue::make_bool(st != nullptr && st->initialized), operand_width(VmDataType::Bool));
+                const bool ok = (st != nullptr && st->initialized);
+                if (ok && frame.is_constructor && frame.self != nullptr && frame.self != st &&
+                    frame.self->prototype() == nullptr) {
+                    frame.self->set_prototype(st);
+                }
+                push(RValue::make_bool(ok), operand_width(VmDataType::Bool));
                 break;
             }
 
@@ -3850,6 +3995,15 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                 StaticObject* st = get_or_create_static_scope(frame.code_id);
                 if (st != nullptr) {
                     st->initialized = true;
+                    if (st->constructor_name.empty() && frame.code_id < program_.code_entries.size()) {
+                        std::string_view raw = program_.code_entries[frame.code_id].name;
+                        if (raw.starts_with("gml_Script_")) raw.remove_prefix(11u);
+                        else if (raw.starts_with("gml_GlobalScript_")) raw.remove_prefix(17u);
+                        st->constructor_name = std::string(raw);
+                    }
+                    if (frame.is_constructor && frame.self != nullptr && frame.self != st) {
+                        frame.self->set_prototype(st);
+                    }
                 }
                 break;
             }

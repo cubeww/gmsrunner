@@ -3,6 +3,7 @@
 #include "platform/vfs.h"
 #include "runtime/file_ini_manager.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -156,15 +157,22 @@ std::string_view secure_save_prefix() {
 
 } // namespace
 
-bool DsManager::map_secure_save(std::int32_t id, const VirtualFileSystem* vfs, std::string_view filename) const {
-    if (vfs == nullptr || !exists(id, DsType::Map)) return false;
+std::string DsManager::encode_secure_map(std::int32_t id) const {
+    if (!exists(id, DsType::Map)) return {};
     std::string file(secure_save_prefix());
-    if (file.empty()) return false;
+    if (file.empty()) return {};
     std::string json = json_encode(id);
 #if !defined(__EMSCRIPTEN__)
     json.push_back('\0');
 #endif
     file += FileIniManager::base64_encode_bytes(reinterpret_cast<const std::uint8_t*>(json.data()), json.size());
+    return file;
+}
+
+bool DsManager::map_secure_save(std::int32_t id, const VirtualFileSystem* vfs, std::string_view filename) const {
+    if (vfs == nullptr) return false;
+    const std::string file = encode_secure_map(id);
+    if (file.empty()) return false;
     return static_cast<bool>(vfs->write_save_file(filename, {reinterpret_cast<const std::uint8_t*>(file.data()), file.size()}));
 }
 
@@ -172,9 +180,15 @@ std::int32_t DsManager::map_secure_load(const VirtualFileSystem* vfs, std::strin
     if (vfs == nullptr) return -1;
     const auto bytes = vfs->read_save_file(filename);
     if (!bytes || bytes.value().empty()) return -1;
-    const std::string_view file(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
+    return decode_secure_map({reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size()});
+}
+
+std::int32_t DsManager::decode_secure_map(std::string_view file, std::size_t* consumed) {
     const std::string_view prefix = secure_save_prefix();
+    if (consumed) *consumed = std::min(file.size(), prefix.size());
     if (prefix.empty() || !file.starts_with(prefix)) return -1;
+    if (consumed) *consumed = file.size();
+    file = file.substr(0, file.find('\0'));
     auto json = FileIniManager::base64_decode_bytes(file.substr(prefix.size()));
     if (!json.empty() && json.back() == 0) json.pop_back();
     if (json.empty()) return -1;

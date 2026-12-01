@@ -227,7 +227,7 @@ void save_global_variables(SaveArchive& ar, Vm& vm, GlobalScope& scope) {
 void save_instance(SaveArchive& ar, Vm& vm, InstanceObject& inst) {
     const bool old_file = ar.version == 540;
     bool deactivated = !inst.active;
-    auto real = [&ar, old_file](double& v) {
+    auto real = [&ar, old_file](auto& v) {
         if (old_file) ar.f64(v);
         else ar.f32(v);
     };

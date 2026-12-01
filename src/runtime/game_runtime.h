@@ -4,14 +4,19 @@
 #include "core/result.h"
 #include "gfx/d3d_model.h"
 #include "gfx/renderer_2d.h"
+#include "gfx/vertex_buffer.h"
 #include "runtime/asset_manager.h"
+#include "runtime/camera_manager.h"
 #include "runtime/collision.h"
 #include "runtime/ds_manager.h"
 #include "runtime/file_ini_manager.h"
 #include "runtime/input_state.h"
+#include "runtime/layer_manager.h"
 #include "runtime/motion_planning.h"
 #include "runtime/particle_system.h"
 #include "runtime/path_manager.h"
+#include "runtime/tag_manager.h"
+#include "runtime/time_source_manager.h"
 #include "runtime/timeline_manager.h"
 #include "vm/vm.h"
 #include "wad/game_data.h"
@@ -170,6 +175,32 @@ public:
     [[nodiscard]] FileIniManager& files() noexcept { return files_; }
     [[nodiscard]] ParticleManager& particles() noexcept { return particles_; }
     [[nodiscard]] D3DModelManager& d3d_models() noexcept { return d3d_models_; }
+    [[nodiscard]] VertexBufferManager& vertex_buffers() noexcept { return vertex_buffers_; }
+    [[nodiscard]] CameraManager& cameras() noexcept { return cameras_; }
+    [[nodiscard]] LayerManager& layers() noexcept { return layers_; }
+    [[nodiscard]] LayerManager& target_layers();
+    void set_layer_target_room(std::int32_t id) noexcept { layer_target_room_ = id; }
+    std::int32_t layer_target_room() const noexcept { return layer_target_room_; }
+    void destroy_layer_contents(LayerManager& manager, std::int32_t lid, bool remove_layer);
+    [[nodiscard]] TimeSourceManager& time_sources() noexcept { return time_sources_; }
+    [[nodiscard]] TagManager& tags() noexcept { return tags_; }
+
+    // Async event queueing (72 = Save/Load, 75 = System, etc.)
+    void queue_async_event(std::int32_t ev_subtype, std::vector<std::pair<std::string, RValue>> entries);
+
+    // Date timezone mode (0 = timezone_local, 1 = timezone_utc)
+    [[nodiscard]] std::int32_t timezone_mode() const noexcept { return timezone_mode_; }
+    void set_timezone_mode(std::int32_t tz) noexcept { timezone_mode_ = (tz == 1) ? 1 : 0; }
+
+    // Room viewport overrides (room_set_viewport / room_get_viewport)
+    void room_set_viewport(std::int32_t room_id, int vind, bool vis, double x, double y, double w, double h);
+    bool room_get_viewport(std::int32_t room_id, int vind, bool& out_vis, double& out_x, double& out_y, double& out_w, double& out_h) const noexcept;
+    void room_set_dimensions(std::int32_t room_id, double w, double h);
+    void room_set_persistent_flag(std::int32_t room_id, bool persistent);
+
+    // Save/load to memory buffer (game_save_buffer / game_load_buffer)
+    std::vector<std::uint8_t> capture_save_bytes();
+    Status queue_game_load_bytes(std::vector<std::uint8_t> bytes);
 
     [[nodiscard]] bool is_game_ended() const noexcept { return vm_.is_game_ended(); }
     [[nodiscard]] double target_fps() const noexcept {
@@ -313,7 +344,8 @@ private:
     Status dispatch_keyboard_events();
     Status dispatch_step_collisions();
     void render_room_pass(float vx, float vy, float vw, float vh);
-    void render_gms2_layer(const RoomLayer& layer, float vx, float vy, float vw, float vh);
+    Status dispatch_async_events();
+    void invoke_optional_callback(const RValue& fn, YYObjectBase* self = nullptr);
 
     void register_runtime_builtin_vars();
 
@@ -336,6 +368,23 @@ private:
     FileIniManager files_{};
     ParticleManager particles_{};
     D3DModelManager d3d_models_{};
+
+    // Phase 5 Subsystems
+    VertexBufferManager vertex_buffers_{};
+    CameraManager cameras_{};
+    LayerManager layers_{};
+    InstanceHandle layer_script_instance_;
+    std::unordered_map<std::int32_t, LayerManager> inactive_layers_;
+    std::int32_t layer_target_room_ = -1;
+    TimeSourceManager time_sources_{};
+    TagManager tags_{};
+    std::int32_t timezone_mode_ = 0;
+
+    struct PendingAsyncEvent {
+        std::int32_t subtype = 75;
+        std::vector<std::pair<std::string, RValue>> entries;
+    };
+    std::vector<PendingAsyncEvent> pending_async_events_;
 
     bool view_enabled_ = false;
     std::int32_t view_current_ = 0;
@@ -371,13 +420,6 @@ private:
     double start_time_seconds_ = 0.0;
     double last_dt_seconds_ = 1.0 / 60.0;
 
-    struct StaticDrawItem {
-        double depth = 0.0;
-        std::size_t order = 0;
-        const RoomLayer* layer = nullptr;
-    };
-    std::vector<StaticDrawItem> static_layers_;
-
     struct RoomOverride {
         bool has_view_enabled = false;
         bool view_enabled = false;
@@ -388,6 +430,11 @@ private:
         bool has_bg_color = false;
         std::uint32_t bg_color = 0;
         bool bg_show_color = true;
+        bool has_dims = false;
+        double width = 0.0;
+        double height = 0.0;
+        bool has_persistent = false;
+        bool persistent = false;
     };
     std::unordered_map<std::int32_t, RoomOverride> room_overrides_;
 

@@ -300,6 +300,23 @@ Status AudioEngine::init(const GameData& data, bool enable_device, const Virtual
     data_ = &data;
     vfs_ = vfs;
     sounds_.resize(data.sounds.size());
+    audio_groups_.clear();
+    const std::size_t group_count = std::max<std::size_t>(1u, data.audio_groups.size());
+    audio_groups_.resize(group_count);
+    for (std::size_t g = 0; g < group_count; ++g) {
+        AudioGroupRuntime& ag = audio_groups_[g];
+        if (g < data.audio_groups.size()) {
+            ag.name = data.audio_groups[g].name;
+            ag.loaded = (g == 0u);
+        } else {
+            ag.name = "audiogroup_default";
+            ag.loaded = true;
+        }
+        ag.gain = 1.0f;
+        ag.target_gain = 1.0f;
+        ag.gain_fade_rate = 0.0f;
+    }
+
     for (std::size_t i = 0; i < data.sounds.size(); ++i) {
         const SoundAsset& sa = data.sounds[i];
         DecodedSound& ds = sounds_[i];
@@ -308,9 +325,15 @@ Status AudioEngine::init(const GameData& data, bool enable_device, const Virtual
         ds.base_gain = sa.volume;
         ds.base_pitch = (sa.pitch > 0.0f) ? sa.pitch : 1.0f;
         ds.kind = (sa.flags & 0x01u) ? 0u : 1u;
+        ds.group_id = (sa.group_id >= 0 && static_cast<std::size_t>(sa.group_id) < audio_groups_.size())
+            ? sa.group_id : 0;
+        audio_groups_[static_cast<std::size_t>(ds.group_id)].sound_ids.push_back(static_cast<std::int32_t>(i));
     }
+    play_queues_.clear();
+    sync_groups_.clear();
     emitters_.clear();
     listener_ = AudioListenerState{};
+    default_listener_mask_ = 1u;
     falloff_model_ = AudioFalloffModel::InverseDistanceClamped;
     next_instance_handle_ = 100000;
     music_voice_handle_ = -1;
@@ -353,6 +376,9 @@ void AudioEngine::shutdown() {
     device_active_ = false;
     voices_.clear();
     sounds_.clear();
+    audio_groups_.clear();
+    play_queues_.clear();
+    sync_groups_.clear();
     emitters_.clear();
     data_ = nullptr;
     vfs_ = nullptr;
@@ -415,6 +441,7 @@ std::int32_t AudioEngine::play_sound(
     float offset_sec,
     float pitch,
     bool is_legacy) {
+    if (!sound_is_playable(sound_index)) return -1;
     const DecodedSound* ds = ensure_decoded(sound_index);
     if (ds == nullptr) {
         return -1;
@@ -955,6 +982,461 @@ void AudioEngine::emitter_pitch(std::int32_t emitter_id, float pitch) {
     }
 }
 
+float AudioEngine::emitter_get_gain(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive)
+        ? emitters_[static_cast<std::size_t>(emitter_id)].gain : 0.0f;
+}
+
+float AudioEngine::emitter_get_pitch(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive)
+        ? emitters_[static_cast<std::size_t>(emitter_id)].pitch : 1.0f;
+}
+
+float AudioEngine::emitter_get_x(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive)
+        ? emitters_[static_cast<std::size_t>(emitter_id)].x : 0.0f;
+}
+
+float AudioEngine::emitter_get_y(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive)
+        ? emitters_[static_cast<std::size_t>(emitter_id)].y : 0.0f;
+}
+
+float AudioEngine::emitter_get_z(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive)
+        ? emitters_[static_cast<std::size_t>(emitter_id)].z : 0.0f;
+}
+
+float AudioEngine::emitter_get_vx(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive)
+        ? emitters_[static_cast<std::size_t>(emitter_id)].vx : 0.0f;
+}
+
+float AudioEngine::emitter_get_vy(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive)
+        ? emitters_[static_cast<std::size_t>(emitter_id)].vy : 0.0f;
+}
+
+float AudioEngine::emitter_get_vz(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive)
+        ? emitters_[static_cast<std::size_t>(emitter_id)].vz : 0.0f;
+}
+
+void AudioEngine::emitter_set_listener_mask(std::int32_t emitter_id, std::uint32_t mask) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+        emitters_[static_cast<std::size_t>(emitter_id)].alive) {
+        emitters_[static_cast<std::size_t>(emitter_id)].listener_mask = mask;
+    }
+}
+
+std::uint32_t AudioEngine::emitter_get_listener_mask(std::int32_t emitter_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (emitter_id >= 0 && static_cast<std::size_t>(emitter_id) < emitters_.size() &&
+            emitters_[static_cast<std::size_t>(emitter_id)].alive)
+        ? emitters_[static_cast<std::size_t>(emitter_id)].listener_mask : default_listener_mask_;
+}
+
+void AudioEngine::sound_set_listener_mask(std::int32_t sound_or_instance, std::uint32_t mask) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sound_or_instance >= 0 && static_cast<std::size_t>(sound_or_instance) < sounds_.size()) {
+        sounds_[static_cast<std::size_t>(sound_or_instance)].listener_mask = mask;
+    }
+}
+
+std::uint32_t AudioEngine::sound_get_listener_mask(std::int32_t sound_or_instance) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sound_or_instance >= 0 && static_cast<std::size_t>(sound_or_instance) < sounds_.size()) {
+        return sounds_[static_cast<std::size_t>(sound_or_instance)].listener_mask;
+    }
+    return default_listener_mask_;
+}
+
+void AudioEngine::set_default_listener_mask(std::uint32_t mask) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    default_listener_mask_ = mask;
+}
+
+std::uint32_t AudioEngine::get_default_listener_mask() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return default_listener_mask_;
+}
+
+AudioListenerState AudioEngine::get_listener_state() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return listener_;
+}
+
+bool AudioEngine::sound_is_playable(std::int32_t sound_index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sound_index < 0 || static_cast<std::size_t>(sound_index) >= sounds_.size()) return false;
+    const DecodedSound& ds = sounds_[static_cast<std::size_t>(sound_index)];
+    if (!ds.valid_slot) return false;
+    if (ds.group_id >= 0 && static_cast<std::size_t>(ds.group_id) < audio_groups_.size()) {
+        return audio_groups_[static_cast<std::size_t>(ds.group_id)].loaded;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Audio Groups (AGRP / audiogroup*.dat)
+// ---------------------------------------------------------------------------
+
+bool AudioEngine::audio_group_load(std::int32_t group_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= audio_groups_.size()) return false;
+    auto& group = audio_groups_[static_cast<std::size_t>(group_id)];
+    if (group.loaded || group.sound_ids.empty()) return false;
+    group.loaded = true;
+    return true;
+}
+
+bool AudioEngine::audio_group_unload(std::int32_t group_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id <= 0 || static_cast<std::size_t>(group_id) >= audio_groups_.size()) return false;
+    AudioGroupRuntime& ag = audio_groups_[static_cast<std::size_t>(group_id)];
+    for (std::int32_t sid : ag.sound_ids) {
+        stop_sound_locked(sid);
+        if (sid >= 0 && static_cast<std::size_t>(sid) < sounds_.size()) {
+            sounds_[static_cast<std::size_t>(sid)].pcm_stereo.clear();
+            sounds_[static_cast<std::size_t>(sid)].loaded = false;
+        }
+    }
+    ag.loaded = false;
+    return true;
+}
+
+bool AudioEngine::audio_group_is_loaded(std::int32_t group_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= audio_groups_.size()) return false;
+    return audio_groups_[static_cast<std::size_t>(group_id)].loaded;
+}
+
+int AudioEngine::audio_group_load_progress(std::int32_t group_id) const {
+    return audio_group_is_loaded(group_id) ? 100 : 0;
+}
+
+std::string AudioEngine::audio_group_name(std::int32_t group_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= audio_groups_.size()) return {};
+    return audio_groups_[static_cast<std::size_t>(group_id)].name;
+}
+
+void AudioEngine::audio_group_set_gain(std::int32_t group_id, float gain, double time_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= audio_groups_.size()) return;
+    AudioGroupRuntime& ag = audio_groups_[static_cast<std::size_t>(group_id)];
+    const float clamped = std::max(0.0f, gain);
+    if (time_ms <= 0.0) {
+        ag.gain = clamped;
+        ag.target_gain = clamped;
+        ag.gain_fade_rate = 0.0f;
+    } else {
+        ag.target_gain = clamped;
+        ag.gain_fade_rate = (clamped - ag.gain) / static_cast<float>(time_ms / 1000.0);
+    }
+}
+
+float AudioEngine::audio_group_get_gain(std::int32_t group_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= audio_groups_.size()) return 1.0f;
+    return audio_groups_[static_cast<std::size_t>(group_id)].gain;
+}
+
+void AudioEngine::audio_group_stop_all(std::int32_t group_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= audio_groups_.size()) return;
+    for (std::int32_t sid : audio_groups_[static_cast<std::size_t>(group_id)].sound_ids) {
+        stop_sound_locked(sid);
+    }
+}
+
+std::vector<std::int32_t> AudioEngine::audio_group_get_assets(std::int32_t group_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= audio_groups_.size()) return {};
+    return audio_groups_[static_cast<std::size_t>(group_id)].sound_ids;
+}
+
+// ---------------------------------------------------------------------------
+// Audio Buffers & Play Queues
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool decode_raw_pcm_buffer(
+    const std::uint8_t* bytes, std::size_t byte_len, int format, int sample_rate, int gm_channels,
+    std::vector<float>& out_stereo) {
+    if (bytes == nullptr || byte_len == 0u || sample_rate <= 0) return false;
+    const int ch = (gm_channels == 1) ? 2 : 1; // audio_mono=0, audio_stereo=1, audio_3d=2
+    std::vector<float> raw;
+    if (format == 1) { // buffer_u8
+        const std::size_t samples = byte_len;
+        raw.resize(samples);
+        for (std::size_t i = 0; i < samples; ++i) {
+            raw[i] = (static_cast<float>(bytes[i]) - 128.0f) / 128.0f;
+        }
+    } else if (format == 4) { // buffer_s16
+        const std::size_t samples = byte_len / 2u;
+        raw.resize(samples);
+        for (std::size_t i = 0; i < samples; ++i) {
+            std::int16_t s = 0;
+            std::memcpy(&s, bytes + i * 2u, 2u);
+            raw[i] = static_cast<float>(s) / 32768.0f;
+        }
+    } else if (format == 8) { // buffer_f32
+        const std::size_t samples = byte_len / 4u;
+        raw.resize(samples);
+        std::memcpy(raw.data(), bytes, samples * 4u);
+    } else {
+        return false;
+    }
+    const std::size_t frames = raw.size() / static_cast<std::size_t>(ch);
+    if (frames == 0u) return false;
+    resample_to_stereo_44100(raw.data(), frames, ch, sample_rate, out_stereo);
+    return !out_stereo.empty();
+}
+
+} // namespace
+
+std::int32_t AudioEngine::create_buffer_sound(
+    const std::uint8_t* bytes, std::size_t byte_len, int format, int sample_rate, int channels) {
+    DecodedSound ds{};
+    ds.valid_slot = true;
+    ds.loaded = true;
+    ds.is_buffer_sound = true;
+    ds.name = "buffer_sound";
+    if (decode_raw_pcm_buffer(bytes, byte_len, format, sample_rate, channels, ds.pcm_stereo)) {
+        ds.duration_seconds = static_cast<double>(ds.pcm_stereo.size() / 2u) / static_cast<double>(kOutputSampleRate);
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::size_t base = data_ ? data_->sounds.size() : 0u;
+    for (std::size_t i = base; i < sounds_.size(); ++i) {
+        if (!sounds_[i].valid_slot) {
+            sounds_[i] = std::move(ds);
+            return static_cast<std::int32_t>(i);
+        }
+    }
+    const std::int32_t id = static_cast<std::int32_t>(sounds_.size());
+    sounds_.push_back(std::move(ds));
+    return id;
+}
+
+void AudioEngine::free_buffer_sound(std::int32_t sound_index) {
+    (void)delete_sound(sound_index);
+}
+
+std::int32_t AudioEngine::create_play_queue(int format, int sample_rate, int channels) {
+    DecodedSound ds{};
+    ds.valid_slot = true;
+    ds.loaded = true;
+    ds.is_play_queue = true;
+    ds.name = "audio_play_queue";
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::int32_t sid = static_cast<std::int32_t>(sounds_.size());
+    sounds_.push_back(std::move(ds));
+
+    AudioPlayQueueState pq{};
+    pq.alive = true;
+    pq.sound_index = sid;
+    pq.format = format;
+    pq.sample_rate = sample_rate > 0 ? sample_rate : kOutputSampleRate;
+    pq.channels = channels;
+    play_queues_.push_back(pq);
+    // In GameMaker, the play queue ID can be passed directly to audio_play_sound(queue_id, ...).
+    return sid;
+}
+
+void AudioEngine::free_play_queue(std::int32_t queue_id) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (AudioPlayQueueState& pq : play_queues_) {
+            if (pq.alive && pq.sound_index == queue_id) {
+                pq.alive = false;
+                break;
+            }
+        }
+    }
+    (void)delete_sound(queue_id);
+}
+
+bool AudioEngine::queue_sound(std::int32_t queue_id, const std::uint8_t* bytes, std::size_t byte_len) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const AudioPlayQueueState& pq : play_queues_) {
+        if (pq.alive && pq.sound_index == queue_id &&
+            queue_id >= 0 && static_cast<std::size_t>(queue_id) < sounds_.size()) {
+            std::vector<float> chunk;
+            if (!decode_raw_pcm_buffer(bytes, byte_len, pq.format, pq.sample_rate, pq.channels, chunk)) {
+                return false;
+            }
+            DecodedSound& ds = sounds_[static_cast<std::size_t>(queue_id)];
+            ds.pcm_stereo.insert(ds.pcm_stereo.end(), chunk.begin(), chunk.end());
+            ds.duration_seconds = static_cast<double>(ds.pcm_stereo.size() / 2u) / static_cast<double>(kOutputSampleRate);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Audio Sync Groups
+// ---------------------------------------------------------------------------
+
+std::int32_t AudioEngine::create_sync_group(bool loop) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (std::size_t i = 0; i < sync_groups_.size(); ++i) {
+        if (!sync_groups_[i].alive) {
+            sync_groups_[i] = AudioSyncGroupState{};
+            sync_groups_[i].alive = true;
+            sync_groups_[i].looping = loop;
+            return static_cast<std::int32_t>(i);
+        }
+    }
+    AudioSyncGroupState sg{};
+    sg.alive = true;
+    sg.looping = loop;
+    sync_groups_.push_back(std::move(sg));
+    return static_cast<std::int32_t>(sync_groups_.size() - 1u);
+}
+
+void AudioEngine::destroy_sync_group(std::int32_t group_id) {
+    stop_sync_group(group_id);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id >= 0 && static_cast<std::size_t>(group_id) < sync_groups_.size()) {
+        sync_groups_[static_cast<std::size_t>(group_id)].alive = false;
+        sync_groups_[static_cast<std::size_t>(group_id)].sound_ids.clear();
+        sync_groups_[static_cast<std::size_t>(group_id)].voice_handles.clear();
+    }
+}
+
+std::int32_t AudioEngine::play_in_sync_group(std::int32_t group_id, std::int32_t sound_index) {
+    if (ensure_decoded(sound_index) == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= sync_groups_.size() ||
+        !sync_groups_[static_cast<std::size_t>(group_id)].alive) {
+        return -1;
+    }
+    AudioSyncGroupState& sg = sync_groups_[static_cast<std::size_t>(group_id)];
+    sg.sound_ids.push_back(sound_index);
+    return static_cast<std::int32_t>(sg.sound_ids.size() - 1u);
+}
+
+void AudioEngine::start_sync_group(std::int32_t group_id) {
+    std::vector<std::int32_t> sids;
+    bool looping = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (group_id < 0 || static_cast<std::size_t>(group_id) >= sync_groups_.size() ||
+            !sync_groups_[static_cast<std::size_t>(group_id)].alive) return;
+        AudioSyncGroupState& sg = sync_groups_[static_cast<std::size_t>(group_id)];
+        for (std::int32_t vh : sg.voice_handles) stop_sound_locked(vh);
+        sg.voice_handles.clear();
+        sids = sg.sound_ids;
+        looping = sg.looping;
+    }
+    std::vector<std::int32_t> handles;
+    handles.reserve(sids.size());
+    for (std::int32_t sid : sids) {
+        const std::int32_t vh = play_sound(sid, 0.0, looping);
+        if (vh >= 0) handles.push_back(vh);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id >= 0 && static_cast<std::size_t>(group_id) < sync_groups_.size()) {
+        sync_groups_[static_cast<std::size_t>(group_id)].voice_handles = std::move(handles);
+        sync_groups_[static_cast<std::size_t>(group_id)].playing = true;
+        sync_groups_[static_cast<std::size_t>(group_id)].paused = false;
+    }
+}
+
+void AudioEngine::stop_sync_group(std::int32_t group_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= sync_groups_.size() ||
+        !sync_groups_[static_cast<std::size_t>(group_id)].alive) return;
+    AudioSyncGroupState& sg = sync_groups_[static_cast<std::size_t>(group_id)];
+    for (std::int32_t vh : sg.voice_handles) stop_sound_locked(vh);
+    sg.voice_handles.clear();
+    sg.playing = false;
+    sg.paused = false;
+}
+
+void AudioEngine::pause_sync_group(std::int32_t group_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= sync_groups_.size() ||
+        !sync_groups_[static_cast<std::size_t>(group_id)].alive) return;
+    AudioSyncGroupState& sg = sync_groups_[static_cast<std::size_t>(group_id)];
+    for (std::int32_t vh : sg.voice_handles) {
+        for (ActiveVoice& v : voices_) {
+            if (v.instance_handle == vh) v.paused = true;
+        }
+    }
+    sg.paused = true;
+}
+
+void AudioEngine::resume_sync_group(std::int32_t group_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= sync_groups_.size() ||
+        !sync_groups_[static_cast<std::size_t>(group_id)].alive) return;
+    AudioSyncGroupState& sg = sync_groups_[static_cast<std::size_t>(group_id)];
+    for (std::int32_t vh : sg.voice_handles) {
+        for (ActiveVoice& v : voices_) {
+            if (v.instance_handle == vh) v.paused = false;
+        }
+    }
+    sg.paused = false;
+}
+
+double AudioEngine::sync_group_get_track_pos(std::int32_t group_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= sync_groups_.size() ||
+        !sync_groups_[static_cast<std::size_t>(group_id)].alive) return 0.0;
+    const AudioSyncGroupState& sg = sync_groups_[static_cast<std::size_t>(group_id)];
+    for (std::int32_t vh : sg.voice_handles) {
+        for (const ActiveVoice& v : voices_) {
+            if (v.active && v.instance_handle == vh) {
+                return v.sample_pos / static_cast<double>(kOutputSampleRate);
+            }
+        }
+    }
+    return 0.0;
+}
+
+bool AudioEngine::sync_group_is_playing(std::int32_t group_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= sync_groups_.size() ||
+        !sync_groups_[static_cast<std::size_t>(group_id)].alive) return false;
+    const AudioSyncGroupState& sg = sync_groups_[static_cast<std::size_t>(group_id)];
+    for (std::int32_t vh : sg.voice_handles) {
+        for (const ActiveVoice& v : voices_) {
+            if (v.active && !v.paused && v.instance_handle == vh) return true;
+        }
+    }
+    return false;
+}
+
+bool AudioEngine::sync_group_is_paused(std::int32_t group_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (group_id < 0 || static_cast<std::size_t>(group_id) >= sync_groups_.size() ||
+        !sync_groups_[static_cast<std::size_t>(group_id)].alive) return false;
+    return sync_groups_[static_cast<std::size_t>(group_id)].paused;
+}
+
 void AudioEngine::compute_spatial_gains(const ActiveVoice& v, float& out_left, float& out_right) const noexcept {
     out_left = 1.0f;
     out_right = 1.0f;
@@ -1033,6 +1515,16 @@ void AudioEngine::compute_spatial_gains(const ActiveVoice& v, float& out_left, f
 
 void AudioEngine::update(double dt_seconds) {
     std::lock_guard<std::mutex> lock(mutex_);
+    for (AudioGroupRuntime& ag : audio_groups_) {
+        if (ag.gain_fade_rate != 0.0f) {
+            ag.gain += ag.gain_fade_rate * static_cast<float>(dt_seconds);
+            if ((ag.gain_fade_rate > 0.0f && ag.gain >= ag.target_gain) ||
+                (ag.gain_fade_rate < 0.0f && ag.gain <= ag.target_gain)) {
+                ag.gain = ag.target_gain;
+                ag.gain_fade_rate = 0.0f;
+            }
+        }
+    }
     for (ActiveVoice& v : voices_) {
         if (!v.active || v.paused) continue;
         if (v.gain_fade_rate != 0.0f) {
@@ -1085,7 +1577,11 @@ void AudioEngine::mix_samples(float* out_stereo, int frame_count) {
 
         float sl = 1.0f, sr = 1.0f;
         compute_spatial_gains(v, sl, sr);
-        const float g_base = v.gain * master * (v.is_legacy ? legacy_global_volume_ : 1.0f);
+        float group_gain = 1.0f;
+        if (ds.group_id >= 0 && static_cast<std::size_t>(ds.group_id) < audio_groups_.size()) {
+            group_gain = audio_groups_[static_cast<std::size_t>(ds.group_id)].gain;
+        }
+        const float g_base = v.gain * group_gain * master * (v.is_legacy ? legacy_global_volume_ : 1.0f);
         const float gl = g_base * sl;
         const float gr = g_base * sr;
         float pitch = v.pitch;

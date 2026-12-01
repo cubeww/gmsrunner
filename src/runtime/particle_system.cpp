@@ -520,7 +520,7 @@ void ParticleManager::step_all_auto(RunnerRandom& rng) {
 
 void ParticleManager::collect_auto_draw_systems(std::vector<AutoDrawRef>& out) const {
     for (const auto& [id, sys] : systems_) {
-        if (sys.auto_draw && !sys.particles.empty()) {
+        if (sys.auto_draw && !sys.managed_by_layer && !sys.particles.empty()) {
             out.push_back(AutoDrawRef{id, sys.depth});
         }
     }

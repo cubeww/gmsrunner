@@ -180,6 +180,13 @@ public:
         extra_read_fn_ = read_fn;
         extra_write_fn_ = write_fn;
     }
+    void set_instance_layer_callbacks(std::function<bool(InstanceObject&, bool)> bind,
+                                      std::function<void(InstanceObject&, double)> depth,
+                                      std::function<void(std::int32_t)> remove) {
+        bind_layer_cb_ = std::move(bind);
+        layer_depth_cb_ = std::move(depth);
+        remove_layer_cb_ = std::move(remove);
+    }
     void set_room_loaded_callback(RoomLoadedCallback cb) { room_loaded_cb_ = std::move(cb); }
     void set_persistent_room_callbacks(
         std::function<void(std::int32_t, std::vector<InstanceHandle>)> suspend,
@@ -187,6 +194,16 @@ public:
         suspend_room_cb_ = std::move(suspend);
         resume_room_cb_ = std::move(resume);
     }
+    // A builtin may re-enter GML (and the collector) while constructing its result.
+    class ScopedRoot {
+    public:
+        ScopedRoot(Vm& vm, const RValue& value) : vm_(vm) { vm_.builtin_roots_.push_back(&value); }
+        ~ScopedRoot() { vm_.builtin_roots_.pop_back(); }
+        ScopedRoot(const ScopedRoot&) = delete;
+        ScopedRoot& operator=(const ScopedRoot&) = delete;
+    private:
+        Vm& vm_;
+    };
     void set_gc_roots_callback(GcRootsCallback cb) { gc_roots_cb_ = std::move(cb); }
     void set_sprite_lookup_hook(SpriteLookupFn fn) noexcept { sprite_lookup_fn_ = fn; }
     [[nodiscard]] const SpriteAsset* lookup_sprite(std::int32_t sprite_index) const noexcept;
@@ -227,7 +244,9 @@ public:
         std::int32_t creation_code_id = -1,
         std::int32_t pre_create_code_id = -1,
         bool override_depth = false,
-        double initial_depth = 0.0);
+        double initial_depth = 0.0,
+        std::int32_t layer_id = -1,
+        const RValue* initial_vars = nullptr);
     Status destroy_instance(InstanceObject* inst, bool run_destroy_event = true);
     Status change_instance(InstanceObject* inst, std::int32_t new_object_index, bool perform_events = true);
     void set_instance_depth(InstanceObject* inst, double new_depth);
@@ -317,6 +336,7 @@ public:
         std::int32_t subtype);
     Status perform_event_all(std::int32_t event_type, std::int32_t subtype);
     Status perform_inherited_event();
+    Status dispatch_alarms();
     void flush_destroyed_instances();
     void advance_frame_counter() noexcept { ++frame_counter_; }
     [[nodiscard]] std::uint64_t frame_counter() const noexcept { return frame_counter_; }
@@ -368,6 +388,10 @@ public:
     double room_height() const noexcept { return room_height_; }
     double room_speed() const noexcept { return room_speed_; }
     bool room_persistent() const noexcept { return room_persistent_; }
+    void set_room_width(double w) noexcept { room_width_ = w; }
+    void set_room_height(double h) noexcept { room_height_ = h; }
+    void set_room_speed(double s) noexcept { room_speed_ = s; }
+    void set_room_persistent(bool p) noexcept { room_persistent_ = p; }
     void request_room_goto(std::int32_t room_index) noexcept { pending_room_goto_ = room_index; }
     void request_game_restart() noexcept { game_restart_requested_ = true; }
     bool consume_game_restart() noexcept {
@@ -409,6 +433,8 @@ private:
     void gather_gc_roots(GcHeap::GcRoots& roots) const;
     Status leave_room(bool ending_game);
     Status run_step_events();
+    Status dispatch_object_event(const std::vector<std::int32_t>& objects, std::int32_t event_type,
+                                 std::int32_t subtype, std::uint64_t cutoff);
     Status run_loop(std::size_t target_frame_depth);
     void finish_frame(RValue result);
     void register_core_builtin_vars();
@@ -460,6 +486,13 @@ private:
         const LinkedVarSymbol* sym,
         std::uint16_t local_slot,
         bool has_array_index,
+        std::int32_t array_index,
+        CallFrame& frame);
+    RValue prepare_array_popaf_target(
+        std::int32_t inst_type,
+        YYObjectBase* explicit_obj,
+        const LinkedVarSymbol* sym,
+        std::uint16_t local_slot,
         std::int32_t array_index,
         CallFrame& frame);
     void write_to_target(
@@ -557,9 +590,13 @@ private:
     ExtraBuiltinReadFn extra_read_fn_ = nullptr;
     ExtraBuiltinWriteFn extra_write_fn_ = nullptr;
     RoomLoadedCallback room_loaded_cb_;
+    std::function<bool(InstanceObject&, bool)> bind_layer_cb_;
+    std::function<void(InstanceObject&, double)> layer_depth_cb_;
+    std::function<void(std::int32_t)> remove_layer_cb_;
     std::function<void(std::int32_t, std::vector<InstanceHandle>)> suspend_room_cb_;
     std::function<bool(std::int32_t)> resume_room_cb_;
     GcRootsCallback gc_roots_cb_;
+    std::vector<const RValue*> builtin_roots_;
     SpriteLookupFn sprite_lookup_fn_ = nullptr;
 
     double math_epsilon_ = kDefaultMathEpsilon;

@@ -149,6 +149,8 @@ public:
     [[nodiscard]] bool map_is_map(std::int32_t id, const RValue& key) const;
     [[nodiscard]] std::string map_write(std::int32_t id) const;
     bool map_read(std::int32_t id, std::string_view hex, bool legacy = false);
+    std::string encode_secure_map(std::int32_t id) const;
+    std::int32_t decode_secure_map(std::string_view bytes, std::size_t* consumed = nullptr);
     bool map_secure_save(std::int32_t id, const VirtualFileSystem* vfs, std::string_view filename) const;
     std::int32_t map_secure_load(const VirtualFileSystem* vfs, std::string_view filename);
 

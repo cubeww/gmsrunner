@@ -430,7 +430,7 @@ void register_dnd_builtins(GameRuntime& runtime) {
     auto fn_spr_col = [](Vm&, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
         if (auto* inst = as_inst(self); inst && n >= 2u) {
             inst->image_blend = static_cast<std::uint32_t>(a[0].as_int32()) & 0xFFFFFFu;
-            inst->image_alpha = a[1].as_real();
+            inst->image_alpha = static_cast<float>(a[1].as_real());
         }
         return RValue::make_undefined();
     };

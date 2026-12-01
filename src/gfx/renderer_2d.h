@@ -4,6 +4,8 @@
 #include "gfx/d3d_model.h"
 #include "gfx/gl_state.h"
 #include "gfx/mat4.h"
+#include "gfx/shader_manager.h"
+#include "gfx/vertex_buffer.h"
 #include "wad/game_data.h"
 
 #include <array>
@@ -63,6 +65,30 @@ struct TextureGroupRuntime {
     bool fetched = false;
 };
 
+struct GpuStateSnapshot {
+    bool blend_enable = true;
+    int blend_src = 5;   // bm_src_alpha
+    int blend_dst = 6;   // bm_inv_src_alpha
+    int blend_src_a = 5;
+    int blend_dst_a = 6;
+    bool alpha_test_enable = false;
+    int alpha_test_ref = 0;
+    bool ztest_enable = false;
+    bool zwrite_enable = true;
+    int zfunc = 4;       // cmpfunc_lessequal
+    int cull_mode = 0;   // cull_noculling
+    bool color_write_r = true;
+    bool color_write_g = true;
+    bool color_write_b = true;
+    bool color_write_a = true;
+    bool tex_filter = false;
+    bool tex_repeat = false;
+    bool fog_enable = false;
+    std::uint32_t fog_color = 0u;
+    float fog_start = 0.0f;
+    float fog_end = 0.0f;
+};
+
 // Unified OpenGL 3.3 Core / WebGL 2.0 2D & legacy 3D batch renderer, FBO surface pool, and texture manager.
 class Renderer2D {
 public:
@@ -118,6 +144,14 @@ public:
         int port_h,
         float angle_deg = 0.0f,
         std::int32_t target_surface_id = 0);
+    void begin_view_matrices(
+        const Mat4& view_mat,
+        const Mat4& proj_mat,
+        int port_x,
+        int port_y,
+        int port_w,
+        int port_h,
+        std::int32_t target_surface_id = 0);
     void begin_gui(float gui_w, float gui_h);
     void flush();
     void end_frame_and_present(int window_width, int window_height, bool keep_aspect = true);
@@ -158,6 +192,7 @@ public:
     bool screen_save(const VirtualFileSystem& vfs, std::string_view filename);
     bool screen_save_part(const VirtualFileSystem& vfs, std::string_view filename, int x, int y, int w, int h);
     bool read_surface_rgba(std::int32_t id, int x, int y, int w, int h, std::vector<std::uint8_t>& out_rgba);
+    bool write_surface_rgba(std::int32_t id, int x, int y, int w, int h, const std::uint8_t* rgba);
 
     void set_application_surface_enable(bool enabled) noexcept { app_surface_enabled_ = enabled; }
     [[nodiscard]] bool application_surface_is_enabled() const noexcept { return app_surface_enabled_; }
@@ -198,6 +233,75 @@ public:
     [[nodiscard]] bool get_texture_interpolation() const noexcept { return tex_linear_; }
     void set_texture_repeat(bool repeat);
     [[nodiscard]] bool get_texture_repeat() const noexcept { return tex_repeat_; }
+    void set_tex_filter_ext(int stage, bool linear);
+    [[nodiscard]] bool get_tex_filter_ext(int stage) const noexcept;
+    void set_tex_repeat_ext(int stage, bool repeat);
+    [[nodiscard]] bool get_tex_repeat_ext(int stage) const noexcept;
+    void texture_set_stage(std::int32_t stage, std::int32_t tex_id);
+    [[nodiscard]] std::array<float, 4> get_texture_uvs(std::int32_t tex_id) const noexcept;
+
+    // -----------------------------------------------------------------------
+    // Shaders & Custom Vertex Buffers (Phase 5)
+    // -----------------------------------------------------------------------
+    [[nodiscard]] const ShaderManager& shaders() const noexcept { return shaders_; }
+    [[nodiscard]] bool shader_is_compiled(std::int32_t shader_index) const noexcept;
+    void shader_set(std::int32_t shader_index);
+    void shader_reset();
+    [[nodiscard]] std::int32_t shader_current() const noexcept { return active_shader_; }
+    [[nodiscard]] std::string shader_get_name(std::int32_t shader_index) const;
+    [[nodiscard]] std::int32_t shader_get_uniform(std::int32_t shader_index, std::string_view name) const;
+    [[nodiscard]] std::int32_t shader_get_sampler_index(std::int32_t shader_index, std::string_view name) const;
+    void shader_set_uniform_f(std::int32_t uniform_handle, const float* vals, std::size_t count);
+    void shader_set_uniform_i(std::int32_t uniform_handle, const std::int32_t* vals, std::size_t count);
+    void shader_set_uniform_matrix(std::int32_t uniform_handle);
+    void shader_set_uniform_matrix_array(std::int32_t uniform_handle, const float* vals, std::size_t count);
+    void shader_enable_corner_id(bool enable) noexcept { corner_id_enabled_ = enable; }
+    [[nodiscard]] bool shader_corner_id_enabled() const noexcept { return corner_id_enabled_; }
+
+    void submit_vertex_buffer(
+        const VertexBufferManager& vbm,
+        std::int32_t vb_id,
+        int prim_type,
+        std::int32_t tex_id,
+        std::int32_t offset = 0,
+        std::int32_t count = -1);
+    void release_vertex_buffer(std::int32_t vb_id);
+
+    // -----------------------------------------------------------------------
+    // GPU State Stack, Extended GPU State & Matrix Stack (Phase 5)
+    // -----------------------------------------------------------------------
+    void clear_depth(float depth = 1.0f);
+    void set_blend_enable(bool enable);
+    [[nodiscard]] bool get_blend_enable() const noexcept { return blend_enabled_; }
+    [[nodiscard]] std::array<int, 4> get_blend_mode_ext_sepalpha() const noexcept { return blend_ext_; }
+    void set_cull_mode(int mode);
+    [[nodiscard]] int get_cull_mode() const noexcept { return cull_mode_; }
+    void set_zfunc(int gm_cmpfunc);
+    [[nodiscard]] int get_zfunc() const noexcept { return zfunc_gm_; }
+    [[nodiscard]] bool get_ztest_enable() const noexcept { return d3d_hidden_; }
+    [[nodiscard]] bool get_zwrite_enable() const noexcept { return d3d_zwrite_; }
+    [[nodiscard]] std::array<bool, 4> get_color_write_enable() const noexcept { return color_write_; }
+    [[nodiscard]] bool get_fog_enable() const noexcept { return fog_enable_; }
+    [[nodiscard]] std::uint32_t get_fog_color() const noexcept { return fog_bgr_; }
+    [[nodiscard]] float get_fog_start() const noexcept { return fog_start_; }
+    [[nodiscard]] float get_fog_end() const noexcept { return fog_end_; }
+
+    void gpu_push_state();
+    void gpu_pop_state();
+    [[nodiscard]] GpuStateSnapshot gpu_get_state() const noexcept;
+    void gpu_set_state(const GpuStateSnapshot& s);
+
+    void matrix_stack_push(const Mat4& mat);
+    void matrix_stack_pop();
+    void matrix_stack_set(const Mat4& mat);
+    [[nodiscard]] Mat4 matrix_stack_top() const noexcept;
+    void matrix_stack_clear() noexcept { matrix_stack_.clear(); }
+    [[nodiscard]] bool matrix_stack_is_empty() const noexcept { return matrix_stack_.empty(); }
+
+    bool get_light_info(
+        int ind, bool& out_enabled, bool& out_is_point,
+        float& out_x, float& out_y, float& out_z, float& out_range,
+        std::uint32_t& out_bgr) const noexcept;
 
     // -----------------------------------------------------------------------
     // Draw & GPU State
@@ -337,6 +441,17 @@ public:
         float alpha);
 
     void draw_room_tile(const RoomTile& tile);
+    void draw_tile_transformed(
+        std::int32_t bg_index,
+        int src_x, int src_y, int w, int h,
+        float x, float y, float xscale, float yscale,
+        bool mirror, bool flip, bool rotate90,
+        std::uint32_t bgr, float alpha);
+    void draw_sprite_nineslice(
+        const SpriteAsset& spr,
+        std::int32_t frame,
+        float x, float y, float width, float height,
+        float angle_deg, std::uint32_t bgr, float alpha, bool use_origin);
 
     // Built-in procedural particle shape texture (0..13 = pt_shape_pixel..pt_shape_snow)
     void draw_particle_shape(
@@ -514,7 +629,7 @@ private:
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
         bool is_surface = false;
         std::int32_t surface_id = -1;
-        bool owns_gl_tex = false;
+        std::int32_t sheet_id = -1;
     };
 
     struct LightState {
@@ -551,15 +666,18 @@ private:
                                  float& out_u0, float& out_v0, float& out_u1, float& out_v1,
                                  float& out_tx, float& out_ty, float& out_tw, float& out_th,
                                  float& out_bw, float& out_bh);
-    bool resolve_texture_handle(std::int32_t tex_id, std::uint32_t& out_gl_tex,
-                                float& out_u0, float& out_v0, float& out_u1, float& out_v1,
-                                bool& out_is_surface) const noexcept;
-    std::int32_t register_tpag_as_standalone_texture(std::int32_t tpag_index);
+    std::uint32_t resolve_texture_handle(std::int32_t tex_id) const noexcept;
+    std::int32_t register_tpag_texture(std::int32_t tpag_index);
 
     void set_view_area(float x, float y, float w, float h, float angle_deg);
     void set_ortho_2d(float left, float right, float bottom, float top);
     void set_batch_state(std::uint32_t tex_handle, std::uint32_t prim_mode);
-    void apply_current_sampler_params(std::uint32_t tex_handle);
+    void apply_current_sampler_params(std::uint32_t tex_handle, int stage = 0);
+    [[nodiscard]] bool target_is_y_flipped() const noexcept { return current_target_surface_ >= 0; }
+    [[nodiscard]] Mat4 effective_proj_mat() const noexcept;
+    void bind_extra_texture_stages();
+    void fill_gm_light_arrays(float* dirs32, float* pos32, float* cols32) const noexcept;
+    void upload_default_shader_uniforms(const Mat4& eff_proj);
     void push_quad(
         std::uint32_t tex_handle,
         float x0, float y0, float u0, float v0, std::uint32_t c0,
@@ -700,6 +818,29 @@ private:
     bool lighting_enable_ = false;
     std::uint32_t ambient_bgr_ = 0u;
     std::array<LightState, 8> lights_{};
+
+    // Phase 5: Shaders, Multi-Stage Textures, Custom VBOs, GPU State Stack & Matrix Stack
+    ShaderManager shaders_{};
+    std::int32_t active_shader_ = -1;
+    bool sdf_auto_shader_active_ = false;
+    bool corner_id_enabled_ = false;
+    std::array<std::int32_t, ShaderManager::kMaxTextureStages> stage_tex_handles_{};
+    std::array<bool, ShaderManager::kMaxTextureStages> stage_filter_override_{};
+    std::array<bool, ShaderManager::kMaxTextureStages> stage_filter_val_{};
+    std::array<bool, ShaderManager::kMaxTextureStages> stage_repeat_override_{};
+    std::array<bool, ShaderManager::kMaxTextureStages> stage_repeat_val_{};
+
+    bool blend_enabled_ = true;
+    std::array<int, 4> blend_ext_{5, 6, 5, 6}; // bm_src_alpha, bm_inv_src_alpha
+    int cull_mode_ = 0;
+    int zfunc_gm_ = 4; // cmpfunc_lessequal
+    std::array<bool, 4> color_write_{true, true, true, true};
+    std::vector<GpuStateSnapshot> gpu_state_stack_;
+    std::vector<Mat4> matrix_stack_;
+
+    std::uint32_t custom_vao_ = 0;
+    std::uint32_t custom_dyn_vbo_ = 0;
+    std::unordered_map<std::int32_t, std::uint32_t> frozen_vbos_;
 };
 
 } // namespace gms

@@ -9,6 +9,7 @@
 #endif
 #define STB_TRUETYPE_IMPLEMENTATION
 #include <stb_truetype.h>
+#include <stb_image_write.h>
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -135,6 +136,8 @@ void AssetManager::init(const GameData& data, std::function<void(std::int32_t)> 
         RuntimeFont& rf = fonts_[i];
         rf.alive = true;
         rf.asset = data.fonts[i];
+        rf.sdf_spread = rf.asset.sdf_spread;
+        rf.sdf_enabled = (rf.asset.sdf_spread > 0u);
         rf.glyph_lookup.reserve(rf.asset.glyphs.size());
         for (std::size_t gi = 0; gi < rf.asset.glyphs.size(); ++gi) {
             rf.glyph_lookup[rf.asset.glyphs[gi].character] = gi;
@@ -399,6 +402,130 @@ void AssetManager::sprite_set_bbox(std::int32_t id, std::int32_t left, std::int3
     rs->asset.bbox_right = right;
     rs->asset.bbox_bottom = bottom;
     if (sprite_changed_) sprite_changed_(id);
+}
+
+void AssetManager::sprite_set_bbox_mode(std::int32_t id, std::uint32_t mode) {
+    RuntimeSprite* rs = get_runtime_sprite_mut(id);
+    if (rs == nullptr) return;
+    rs->asset.bbox_mode = std::min<std::uint32_t>(mode, 2u);
+    if (rs->asset.bbox_mode == 1u) {
+        rs->asset.bbox_left = 0;
+        rs->asset.bbox_top = 0;
+        rs->asset.bbox_right = std::max(0, static_cast<std::int32_t>(rs->asset.width) - 1);
+        rs->asset.bbox_bottom = std::max(0, static_cast<std::int32_t>(rs->asset.height) - 1);
+    }
+    if (sprite_changed_) sprite_changed_(id);
+}
+
+void AssetManager::sprite_set_speed(std::int32_t id, float speed, std::uint32_t speed_type) {
+    RuntimeSprite* rs = get_runtime_sprite_mut(id);
+    if (rs == nullptr) return;
+    rs->asset.playback_speed = speed;
+    rs->asset.playback_speed_type = speed_type;
+}
+
+void AssetManager::sprite_set_nineslice(std::int32_t id, const SpriteNineSlice& ns) {
+    RuntimeSprite* rs = get_runtime_sprite_mut(id);
+    if (rs == nullptr) return;
+    rs->asset.nine_slice = ns;
+}
+
+bool AssetManager::sprite_replace_from_file(
+    std::int32_t id, const VirtualFileSystem* vfs, std::string_view filename,
+    int imgnumb, bool removeback, int xorig, int yorig) {
+    RuntimeSprite* dst = get_runtime_sprite_mut(id);
+    if (dst == nullptr || vfs == nullptr) return false;
+    const std::int32_t tmp_id = sprite_add_from_file(vfs, filename, imgnumb, removeback, xorig, yorig);
+    if (tmp_id < 0) return false;
+    sprite_assign(id, tmp_id);
+    sprite_delete(tmp_id);
+    return true;
+}
+
+bool AssetManager::sprite_set_alpha_from_sprite(std::int32_t dst_id, std::int32_t src_id) {
+    RuntimeSprite* dst = get_runtime_sprite_mut(dst_id);
+    const RuntimeSprite* src = get_runtime_sprite(src_id);
+    if (dst == nullptr || src == nullptr || dst->asset.frame_tpag_indices.empty() ||
+        src->asset.frame_tpag_indices.empty()) {
+        return false;
+    }
+    const std::size_t n = dst->asset.frame_tpag_indices.size();
+    std::vector<std::int32_t> new_tpags;
+    new_tpags.reserve(n);
+    for (std::size_t f = 0; f < n; ++f) {
+        int dw = 0, dh = 0, sw = 0, sh = 0;
+        std::vector<std::uint8_t> drgba, srgba;
+        if (!read_sprite_frame_rgba(dst_id, static_cast<std::int32_t>(f), dw, dh, drgba) ||
+            !read_sprite_frame_rgba(src_id, static_cast<std::int32_t>(f % src->asset.frame_tpag_indices.size()), sw, sh, srgba)) {
+            for (std::int32_t tp : new_tpags) release_image_tpag(tp);
+            return false;
+        }
+        const int cw = std::min(dw, sw);
+        const int ch = std::min(dh, sh);
+        for (int y = 0; y < ch; ++y) {
+            for (int x = 0; x < cw; ++x) {
+                const std::size_t si = (static_cast<std::size_t>(y) * static_cast<std::size_t>(sw) + static_cast<std::size_t>(x)) * 4u;
+                const std::size_t di = (static_cast<std::size_t>(y) * static_cast<std::size_t>(dw) + static_cast<std::size_t>(x)) * 4u;
+                // GameMaker uses luminance (red channel / average RGB) of source sprite as destination alpha
+                const std::uint8_t lum = static_cast<std::uint8_t>(
+                    (static_cast<int>(srgba[si + 0]) + static_cast<int>(srgba[si + 1]) + static_cast<int>(srgba[si + 2])) / 3);
+                drgba[di + 3] = lum;
+            }
+        }
+        const std::int32_t dyn_id = add_dynamic_image(dw, dh, std::move(drgba));
+        new_tpags.push_back(encode_dynamic_image_tpag(dyn_id));
+    }
+    for (std::int32_t old_tp : dst->asset.frame_tpag_indices) release_image_tpag(old_tp);
+    dst->asset.frame_tpag_indices = std::move(new_tpags);
+    if (sprite_changed_) sprite_changed_(dst_id);
+    return true;
+}
+
+bool AssetManager::sprite_save_png(std::int32_t id, std::int32_t subimg, const VirtualFileSystem* vfs, std::string_view filename) const {
+    if (vfs == nullptr) return false;
+    int w = 0, h = 0;
+    std::vector<std::uint8_t> rgba;
+    if (!read_sprite_frame_rgba(id, subimg, w, h, rgba) || w <= 0 || h <= 0) return false;
+    std::vector<std::uint8_t> png;
+    const auto append = [](void* context, void* bytes, int size) {
+        auto& out = *static_cast<std::vector<std::uint8_t>*>(context);
+        const auto* p = static_cast<const std::uint8_t*>(bytes);
+        out.insert(out.end(), p, p + size);
+    };
+    return stbi_write_png_to_func(append, &png, w, h, 4, rgba.data(), w * 4) != 0 &&
+           vfs->write_save_file(filename, png);
+}
+
+bool AssetManager::sprite_save_strip_png(std::int32_t id, const VirtualFileSystem* vfs, std::string_view filename) const {
+    const RuntimeSprite* rs = get_runtime_sprite(id);
+    if (rs == nullptr || vfs == nullptr || rs->asset.frame_tpag_indices.empty()) return false;
+    const int frames = static_cast<int>(rs->asset.frame_tpag_indices.size());
+    const int fw = std::max<int>(1, static_cast<int>(rs->asset.width));
+    const int fh = std::max<int>(1, static_cast<int>(rs->asset.height));
+    const int strip_w = fw * frames;
+    std::vector<std::uint8_t> strip(static_cast<std::size_t>(strip_w) * static_cast<std::size_t>(fh) * 4u, 0u);
+    for (int f = 0; f < frames; ++f) {
+        int rw = 0, rh = 0;
+        std::vector<std::uint8_t> rgba;
+        if (!read_sprite_frame_rgba(id, f, rw, rh, rgba)) continue;
+        const int cw = std::min(fw, rw);
+        const int ch = std::min(fh, rh);
+        for (int y = 0; y < ch; ++y) {
+            std::memcpy(
+                strip.data() + (static_cast<std::size_t>(y) * static_cast<std::size_t>(strip_w) +
+                                static_cast<std::size_t>(f * fw)) * 4u,
+                rgba.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(rw) * 4u,
+                static_cast<std::size_t>(cw) * 4u);
+        }
+    }
+    std::vector<std::uint8_t> png;
+    const auto append = [](void* context, void* bytes, int size) {
+        auto& out = *static_cast<std::vector<std::uint8_t>*>(context);
+        const auto* p = static_cast<const std::uint8_t*>(bytes);
+        out.insert(out.end(), p, p + size);
+    };
+    return stbi_write_png_to_func(append, &png, strip_w, fh, 4, strip.data(), strip_w * 4) != 0 &&
+           vfs->write_save_file(filename, png);
 }
 
 bool AssetManager::read_sprite_frame_rgba(
@@ -960,6 +1087,40 @@ void AssetManager::font_delete(std::int32_t id) {
     release_image_tpag(font.asset.tpag_index);
     font = RuntimeFont{};
     font.alive = false;
+}
+
+RuntimeFont* AssetManager::get_font_mut(std::int32_t id) noexcept {
+    if (id < 0 || static_cast<std::size_t>(id) >= fonts_.size()) {
+        return nullptr;
+    }
+    RuntimeFont& rf = fonts_[static_cast<std::size_t>(id)];
+    return rf.alive ? &rf : nullptr;
+}
+
+bool AssetManager::font_replace_sprite(std::int32_t font_id, std::int32_t spr_id, std::uint32_t first, bool prop, std::int32_t sep) {
+    RuntimeFont* dst = get_font_mut(font_id);
+    if (dst == nullptr) return false;
+    const std::int32_t tmp = font_add_sprite(spr_id, first, prop, sep);
+    if (tmp < 0) return false;
+    const std::string orig_name = dst->asset.name;
+    release_image_tpag(dst->asset.tpag_index);
+    *dst = std::move(fonts_[static_cast<std::size_t>(tmp)]);
+    dst->asset.name = orig_name;
+    fonts_[static_cast<std::size_t>(tmp)].alive = false;
+    return true;
+}
+
+bool AssetManager::font_replace_sprite_ext(std::int32_t font_id, std::int32_t spr_id, std::string_view string_map, bool prop, std::int32_t sep) {
+    RuntimeFont* dst = get_font_mut(font_id);
+    if (dst == nullptr) return false;
+    const std::int32_t tmp = font_add_sprite_ext(spr_id, string_map, prop, sep);
+    if (tmp < 0) return false;
+    const std::string orig_name = dst->asset.name;
+    release_image_tpag(dst->asset.tpag_index);
+    *dst = std::move(fonts_[static_cast<std::size_t>(tmp)]);
+    dst->asset.name = orig_name;
+    fonts_[static_cast<std::size_t>(tmp)].alive = false;
+    return true;
 }
 
 std::int32_t AssetManager::find_sprite_by_name(std::string_view name) const noexcept {

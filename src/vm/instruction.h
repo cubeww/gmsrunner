@@ -35,10 +35,11 @@ enum class VmCmpOp : std::uint8_t {
 // High-byte reference flags stored in variable reference words (top 5 bits of u32 operand).
 enum class VmVarRefType : std::uint8_t {
     Array = 0x00,
+    ArrayPushAF = 0x10, // GMS 2.3+ multi-dim array read before PushAF
     StackTop = 0x80,
+    ArrayPopAF = 0x90,  // GMS 2.3+ multi-dim array write before PopAF / PushAC
     Normal = 0xA0,
     RoomInstance = 0xE0,
-    ArrayPushAF = 0x10, // compound / multi-dim pushaf marker if encountered
 };
 
 enum class VmOp : std::uint8_t {
@@ -70,6 +71,7 @@ enum class VmOp : std::uint8_t {
     PushImmBool,
     PushImmString,
     PushFuncRef,    // GMS 2.3+ PUSH.i patched by FUNC (pushes function/script reference)
+    PushVarHash,    // GMS 2.3+ PUSH.i patched by VARI (compile-time variable_get_hash)
     PushVar,        // Generic PUSH.v (self/other/global/object/stacktop/array)
     PushLocal,      // WAD 15+ PUSHLOC
     PushGlobal,     // WAD 15+ PUSHGLB

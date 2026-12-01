@@ -356,6 +356,8 @@ Status parse_chunk_bgnd(const IffContainer& iff, GameData& out) {
             }
             bg.tile_width = tw.value();
             bg.tile_height = th.value();
+            bg.tile_hsep = hsep.value();
+            bg.tile_vsep = vsep.value();
             bg.border_x = bx.value();
             bg.border_y = by.value();
             bg.tile_columns = cols.value();

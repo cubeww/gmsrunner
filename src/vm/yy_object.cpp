@@ -354,6 +354,7 @@ GcHeap::~GcHeap() {
     }
     objects_.clear();
     arrays_.clear();
+    weak_refs_by_target_.clear();
     gen_counts_.fill(0u);
 }
 
@@ -381,6 +382,25 @@ void GcHeap::track_array(RefArray* arr) {
 void GcHeap::untrack_object(YYObjectBase* obj) noexcept {
     if (shutting_down_ || obj == nullptr) {
         return;
+    }
+    // Invalidate any weak_ref pointing to obj
+    if (const auto wit = weak_refs_by_target_.find(obj); wit != weak_refs_by_target_.end()) {
+        for (StructObject* wr : wit->second) {
+            if (wr != nullptr) wr->weak_target = nullptr;
+        }
+        weak_refs_by_target_.erase(wit);
+    }
+    // If obj itself is a weak_ref, unlink it from its target's list
+    if (obj->object_kind() == ObjectKind::Struct) {
+        auto* so = static_cast<StructObject*>(obj);
+        if (so->is_weak_ref && so->weak_target != nullptr) {
+            if (const auto tit = weak_refs_by_target_.find(so->weak_target); tit != weak_refs_by_target_.end()) {
+                auto& vec = tit->second;
+                vec.erase(std::remove(vec.begin(), vec.end(), so), vec.end());
+                if (vec.empty()) weak_refs_by_target_.erase(tit);
+            }
+            so->weak_target = nullptr;
+        }
     }
     if (obj->gc_worklist_idx != YYObjectBase::kNotInWorklist) {
         if (obj->gc_worklist_idx < obj_worklist_.size() &&
@@ -431,6 +451,16 @@ void GcHeap::untrack_array(RefArray* arr) noexcept {
 StructObject* GcHeap::alloc_struct() {
     auto* obj = new StructObject(this);
     track_object(obj);
+    return obj;
+}
+
+StructObject* GcHeap::alloc_weak_ref(YYObjectBase* target) {
+    auto* obj = alloc_struct();
+    obj->is_weak_ref = true;
+    obj->weak_target = target;
+    if (target != nullptr) {
+        weak_refs_by_target_[target].push_back(obj);
+    }
     return obj;
 }
 

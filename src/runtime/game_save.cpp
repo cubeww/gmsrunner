@@ -143,6 +143,9 @@ void GameRuntime::apply_room_state(SavedRoom room) {
     bg_color_ = room.color;
     view_enabled_ = room.view_enabled;
     views_ = room.views;
+    for (int i = 0; i < static_cast<int>(views_.size()); ++i) {
+        cameras_.sync_view_to_camera(i, views_[i]);
+    }
     backgrounds_ = room.backgrounds;
     room_tiles_ = std::move(room.tiles);
     tile_id_to_slot_.clear();
@@ -263,6 +266,65 @@ Status GameRuntime::apply_game_load(std::span<const std::uint8_t> bytes) {
     cursor_sprite_ = header.cursor;
     game_display_ = std::move(header.display);
     if (ar.version >= 851) input_.restore_virtual_keys(std::move(keys));
+    return Status::ok_result();
+}
+
+std::vector<std::uint8_t> GameRuntime::capture_save_bytes() {
+    if (!data_ || data_->profile.is_gms2) return {};
+    SavedGameHeader header;
+    header.game_id = data_->gen8.game_id;
+    header.room = vm_.current_room();
+    header.pending_room = vm_.pending_room_goto();
+    header.transition = transition_kind_;
+    header.score = vm_.score();
+    header.lives = vm_.lives();
+    header.health = vm_.health();
+    header.cursor = cursor_sprite_;
+    header.display = game_display_;
+    header.last_instance = static_cast<std::int32_t>(vm_.next_instance_id() - 1);
+    header.last_tile = next_tile_id_ - 1;
+    std::vector<std::uint8_t> bytes;
+    SaveArchive ar(bytes);
+    save_header(ar, header, *data_);
+    save_global_variables(ar, vm_, vm_.global_scope());
+    SavedRoom current = capture_room();
+    std::unordered_set<InstanceObject*> written;
+    const auto& active = vm_.depth_ordered_instances();
+    for (auto it = active.rbegin(); it != active.rend(); ++it) {
+        InstanceObject* inst = *it;
+        if (!inst->active || inst->destroyed) continue;
+        inst->add_ref();
+        current.instances.emplace_back(inst);
+        written.insert(inst);
+    }
+    for (const auto& inst : vm_.instances()) {
+        if (inst->destroyed || written.contains(inst.get())) continue;
+        inst->add_ref();
+        current.instances.emplace_back(inst.get());
+    }
+    const auto rooms = ar.count(data_->rooms.size(), 4);
+    if (ar.version != 540) { ar.i32(header.last_instance); ar.i32(header.last_tile); }
+    for (std::int32_t i = 0; i < rooms && ar.good(); ++i) {
+        auto stored = suspended_rooms_.find(i);
+        bool present = i == header.room || stored != suspended_rooms_.end();
+        ar.i32(present);
+        if (present) {
+            room_data(ar, vm_, i == header.room ? current : stored->second);
+        }
+    }
+    if (ar.version == 540) { ar.i32(header.last_instance); ar.i32(header.last_tile); }
+    if (ar.version >= 851) {
+        auto keys = input_.virtual_keys();
+        save_virtual_keys(ar, keys);
+    }
+    return ar.good() ? bytes : std::vector<std::uint8_t>{};
+}
+
+Status GameRuntime::queue_game_load_bytes(std::vector<std::uint8_t> bytes) {
+    if (!data_ || data_->profile.is_gms2 || bytes.empty()) {
+        return Error::make(ErrorCode::VmError, "Invalid game load buffer");
+    }
+    pending_game_load_ = std::move(bytes);
     return Status::ok_result();
 }
 

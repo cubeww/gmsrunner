@@ -219,6 +219,8 @@ struct BackgroundAsset {
     bool is_tileset = false;
     std::uint32_t tile_width = 0;
     std::uint32_t tile_height = 0;
+    std::uint32_t tile_hsep = 0;
+    std::uint32_t tile_vsep = 0;
     std::uint32_t border_x = 0;
     std::uint32_t border_y = 0;
     std::uint32_t tile_columns = 0;
@@ -592,6 +594,8 @@ struct GameData {
     std::vector<std::int32_t> global_init_scripts;
     std::vector<std::int32_t> game_end_scripts;
     std::vector<std::string> tags;
+    // Keyed by ((asset_type & 0xFF) << 24) | (asset_id & 0xFFFFFF) matching GMAssetCompiler eAssetType.
+    std::unordered_map<std::uint32_t, std::vector<std::string>> asset_tags;
 
     // Media assets
     std::vector<TexturePageItem> tpag_items;
@@ -632,6 +636,7 @@ struct GameData {
     std::vector<RawCodeLocals> code_locals;
 
     [[nodiscard]] std::span<const std::uint8_t> slice(ByteSpanRef ref) const noexcept;
+    [[nodiscard]] std::array<float, 8> tpag_uvs(std::int32_t index) const noexcept;
     [[nodiscard]] std::string resolve_string(std::uint32_t offset) const;
     [[nodiscard]] std::int32_t resolve_tpag(std::uint32_t offset) const noexcept;
 };

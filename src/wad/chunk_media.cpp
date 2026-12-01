@@ -233,7 +233,22 @@ Status parse_chunk_txtr(const IffContainer& iff, GameData& out) {
             }
             pt.sheet.blob = ByteSpanRef{pt.blob_offset, blob_len};
             if (pt.blob_offset + blob_len <= iff.raw().size()) {
-                pt.sheet.format = detect_texture_format(iff.raw().subspan(pt.blob_offset, blob_len));
+                const auto bytes = iff.raw().subspan(pt.blob_offset, blob_len);
+                pt.sheet.format = detect_texture_format(bytes);
+                if (pt.sheet.width == 0 || pt.sheet.height == 0) {
+                    if (pt.sheet.format == TextureFormat::Png && bytes.size() >= 24) {
+                        const auto be32 = [&](std::size_t i) {
+                            return (std::uint32_t{bytes[i]} << 24) | (std::uint32_t{bytes[i + 1]} << 16) |
+                                   (std::uint32_t{bytes[i + 2]} << 8) | bytes[i + 3];
+                        };
+                        pt.sheet.width = be32(16);
+                        pt.sheet.height = be32(20);
+                    } else if ((pt.sheet.format == TextureFormat::GmQoi || pt.sheet.format == TextureFormat::GmBz2Qoi) &&
+                               bytes.size() >= 8) {
+                        pt.sheet.width = bytes[4] | (bytes[5] << 8);
+                        pt.sheet.height = bytes[6] | (bytes[7] << 8);
+                    }
+                }
             }
         }
         out.textures.push_back(pt.sheet);
@@ -435,6 +450,10 @@ Status parse_chunk_shdr(const IffContainer& iff, GameData& out) {
     out.shaders.reserve(bounds.value().pointers.size());
 
     for (std::uint32_t ptr : bounds.value().pointers) {
+        if (ptr == 0u) {
+            out.shaders.emplace_back();
+            continue;
+        }
         if (const Status s = reader.seek(ptr); !s) return s;
         const std::size_t entry_end = bounds.value().entry_end(ptr);
 
@@ -540,6 +559,10 @@ Status parse_chunk_font(const IffContainer& iff, GameData& out) {
     out.fonts.reserve(bounds.value().pointers.size());
 
     for (std::uint32_t ptr : bounds.value().pointers) {
+        if (ptr == 0u) {
+            out.fonts.emplace_back();
+            continue;
+        }
         if (const Status s = reader.seek(ptr); !s) return s;
         const std::size_t entry_end = bounds.value().entry_end(ptr);
 

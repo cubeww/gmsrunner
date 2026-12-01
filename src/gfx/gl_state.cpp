@@ -34,6 +34,21 @@ std::uint32_t GLStateCache::gm_blend_factor_to_gl(int gm_factor) noexcept {
     }
 }
 
+std::uint32_t GLStateCache::gm_cmp_func_to_gl(int gm_cmp) noexcept {
+    // GM cmpfunc_* constants (1-based)
+    switch (gm_cmp) {
+        case 1: return GL_NEVER;
+        case 2: return GL_LESS;
+        case 3: return GL_EQUAL;
+        case 4: return GL_LEQUAL;
+        case 5: return GL_GREATER;
+        case 6: return GL_NOTEQUAL;
+        case 7: return GL_GEQUAL;
+        case 8: return GL_ALWAYS;
+        default: return GL_LEQUAL;
+    }
+}
+
 GLContextInfo GLStateCache::query_context_info() const {
     GLContextInfo info{};
     info.vendor = safe_gl_string(GL_VENDOR);
@@ -89,17 +104,10 @@ void GLStateCache::set_clear_color(float r, float g, float b, float a) {
 
 void GLStateCache::clear(bool color, bool depth, bool stencil) {
     GLbitfield mask = 0;
-    if (color) {
-        mask |= GL_COLOR_BUFFER_BIT;
-    }
-    if (depth) {
-        mask |= GL_DEPTH_BUFFER_BIT;
-    }
-    if (stencil) {
-        mask |= GL_STENCIL_BUFFER_BIT;
-    }
+    if (color) mask |= GL_COLOR_BUFFER_BIT;
+    if (depth) mask |= GL_DEPTH_BUFFER_BIT;
+    if (stencil) mask |= GL_STENCIL_BUFFER_BIT;
     if (mask != 0) {
-        // Ensure depth/color writes aren't masked out during clear
         if (depth && depth_write_valid_ && !depth_write_) {
             glDepthMask(GL_TRUE);
             glClear(mask);
@@ -108,6 +116,26 @@ void GLStateCache::clear(bool color, bool depth, bool stencil) {
             glClear(mask);
         }
     }
+}
+
+void GLStateCache::clear_depth(float depth_val) {
+#if defined(__EMSCRIPTEN__)
+    glClearDepthf(depth_val);
+#else
+    glClearDepth(static_cast<double>(depth_val));
+#endif
+    if (depth_write_valid_ && !depth_write_) {
+        glDepthMask(GL_TRUE);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glDepthMask(GL_FALSE);
+    } else {
+        glClear(GL_DEPTH_BUFFER_BIT);
+    }
+#if defined(__EMSCRIPTEN__)
+    glClearDepthf(1.0f);
+#else
+    glClearDepth(1.0);
+#endif
 }
 
 void GLStateCache::set_blend_enabled(bool enabled) {
@@ -124,8 +152,6 @@ void GLStateCache::set_blend_enabled(bool enabled) {
 }
 
 void GLStateCache::set_blend_mode(BlendMode mode) {
-    // The runner applies the same factor pair to RGB and alpha for each preset.
-    // In bm_subtract this lets an opaque sprite cut a hole in a surface's alpha.
     switch (mode) {
         case BlendMode::Normal:
             set_blend_func_ext(5, 6); // src_alpha, inv_src_alpha
@@ -151,6 +177,10 @@ void GLStateCache::set_blend_func_ext_sepalpha(int gm_src, int gm_dst, int gm_sr
     const std::uint32_t dr = gm_blend_factor_to_gl(gm_dst);
     const std::uint32_t sa = gm_blend_factor_to_gl(gm_src_alpha);
     const std::uint32_t da = gm_blend_factor_to_gl(gm_dst_alpha);
+    gm_blend_src_ = gm_src;
+    gm_blend_dst_ = gm_dst;
+    gm_blend_src_a_ = gm_src_alpha;
+    gm_blend_dst_a_ = gm_dst_alpha;
     if (blend_func_valid_ &&
         blend_src_rgb_ == sr && blend_dst_rgb_ == dr &&
         blend_src_a_ == sa && blend_dst_a_ == da) {
@@ -172,7 +202,8 @@ void GLStateCache::set_depth_test(bool enabled) {
     depth_test_ = enabled;
     if (enabled) {
         glEnable(GL_DEPTH_TEST);
-        glDepthFunc(GL_LEQUAL);
+        glDepthFunc(gm_cmp_func_to_gl(gm_depth_func_));
+        depth_func_valid_ = true;
     } else {
         glDisable(GL_DEPTH_TEST);
     }
@@ -187,19 +218,30 @@ void GLStateCache::set_depth_write(bool enabled) {
     glDepthMask(enabled ? GL_TRUE : GL_FALSE);
 }
 
-void GLStateCache::set_cull_mode(int mode) {
-    if (cull_valid_ && cull_mode_ == mode) {
+void GLStateCache::set_depth_func(int gm_cmpfunc) {
+    if (depth_func_valid_ && gm_depth_func_ == gm_cmpfunc) {
+        return;
+    }
+    depth_func_valid_ = true;
+    gm_depth_func_ = gm_cmpfunc;
+    glDepthFunc(gm_cmp_func_to_gl(gm_cmpfunc));
+}
+
+void GLStateCache::set_cull_mode(int mode, bool flip_winding) {
+    if (cull_valid_ && cull_mode_ == mode && cull_flip_winding_ == flip_winding) {
         return;
     }
     cull_valid_ = true;
     cull_mode_ = mode;
+    cull_flip_winding_ = flip_winding;
     if (mode == 0) {
         glDisable(GL_CULL_FACE);
     } else {
         glEnable(GL_CULL_FACE);
         glCullFace(GL_BACK);
         // mode == 1: cull clockwise (CCW front); mode == 2: cull counter-clockwise (CW front)
-        glFrontFace(mode == 1 ? GL_CCW : GL_CW);
+        const bool ccw_front = (mode == 1) ^ flip_winding;
+        glFrontFace(ccw_front ? GL_CCW : GL_CW);
     }
 }
 
@@ -241,13 +283,22 @@ void GLStateCache::bind_framebuffer(std::uint32_t fbo) {
 }
 
 void GLStateCache::bind_texture_2d(std::uint32_t texture, int unit) {
-    if (unit == 0 && current_tex0_ == texture) {
+    if (unit < 0 || unit >= kMaxTextureUnits) return;
+    if (current_tex_[static_cast<std::size_t>(unit)] == texture) {
         return;
     }
     glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
     glBindTexture(GL_TEXTURE_2D, texture);
-    if (unit == 0) {
-        current_tex0_ = texture;
+    current_tex_[static_cast<std::size_t>(unit)] = texture;
+    if (unit != 0) {
+        glActiveTexture(GL_TEXTURE0);
+    }
+}
+
+void GLStateCache::invalidate_texture_binding(std::uint32_t texture) noexcept {
+    if (texture == 0u) return;
+    for (auto& t : current_tex_) {
+        if (t == texture) t = 0xFFFFFFFFu;
     }
 }
 
@@ -261,12 +312,13 @@ void GLStateCache::reset_cache() {
     blend_func_valid_ = false;
     depth_test_valid_ = false;
     depth_write_valid_ = false;
+    depth_func_valid_ = false;
     cull_valid_ = false;
     color_mask_valid_ = false;
     current_program_ = 0xFFFFFFFFu;
     current_vao_ = 0xFFFFFFFFu;
     current_fbo_ = 0xFFFFFFFFu;
-    current_tex0_ = 0xFFFFFFFFu;
+    current_tex_.fill(0xFFFFFFFFu);
 }
 
 } // namespace gms

@@ -2109,25 +2109,6 @@ void register_phase4_gfx_builtins(GameRuntime& runtime) {
     vm.register_builtin("effect_clear", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
         if (auto* r = rt(v)) r->particles().effect_clear(); return RValue::make_undefined();
     });
-
-    // Safe Phase 5 Shader & Camera Stubs (clean fallback so WAD 16 games skip shaders gracefully)
-    vm.register_builtin("shaders_are_supported", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_bool(false); });
-    vm.register_builtin("shader_is_compiled", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_bool(false); });
-    vm.register_builtin("shader_get_uniform", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_real(-1.0); });
-    vm.register_builtin("shader_get_sampler_index", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_real(-1.0); });
-    auto noop_undef = [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_undefined(); };
-    vm.register_builtin("shader_set", noop_undef);
-    vm.register_builtin("shader_reset", noop_undef);
-    vm.register_builtin("shader_set_uniform_f", noop_undef);
-    vm.register_builtin("shader_set_uniform_f_array", noop_undef);
-    vm.register_builtin("shader_set_uniform_i", noop_undef);
-    vm.register_builtin("shader_set_uniform_i_array", noop_undef);
-    vm.register_builtin("shader_set_uniform_matrix", noop_undef);
-    vm.register_builtin("shader_set_uniform_matrix_array", noop_undef);
-    vm.register_builtin("camera_create", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_real(0.0); });
-    vm.register_builtin("camera_destroy", noop_undef);
-    vm.register_builtin("camera_set_view_mat", noop_undef);
-    vm.register_builtin("camera_set_proj_mat", noop_undef);
 }
 
 } // namespace gms

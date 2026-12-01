@@ -63,22 +63,17 @@ void Renderer2D::submit_d3d_vertices(
     D3DPrimKind kind, const std::vector<D3DVertex>& verts, std::int32_t tex_id) {
     if (!initialized_ || verts.empty()) return;
 
-    std::uint32_t gl_tex = white_tex_;
-    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
-    bool is_surf = false;
-    const bool has_tex = resolve_texture_handle(tex_id, gl_tex, u0, v0, u1, v1, is_surf);
+    const auto gl_tex = resolve_texture_handle(tex_id);
     const std::uint32_t default_col = pack_bgr_alpha(draw_color_, draw_alpha_);
 
     auto to_bv = [&](const D3DVertex& dv) -> BatchVertex {
-        const float tu = has_tex ? (u0 + dv.u * (u1 - u0)) : dv.u;
-        const float tv = has_tex ? (v0 + dv.v * (v1 - v0)) : dv.v;
         const std::uint32_t col = dv.has_color ? pack_bgr_alpha(dv.bgr, dv.alpha) : default_col;
         return BatchVertex{
             dv.x, dv.y, dv.z,
             dv.has_normal ? dv.nx : 0.0f,
             dv.has_normal ? dv.ny : 0.0f,
             dv.has_normal ? dv.nz : 1.0f,
-            tu, tv, col,
+            dv.u, dv.v, col,
         };
     };
 
@@ -169,10 +164,12 @@ bool Renderer2D::d3d_end() {
         d3d_mode_ = false;
         d3d_perspective_ = false;
         d3d_hidden_ = false;
+        d3d_culling_ = false;
+        cull_mode_ = 0;
         d3d_depth_ = 0.0f;
         if (initialized_) {
             gl_.set_depth_test(false);
-            gl_.set_cull_mode(0);
+            gl_.set_cull_mode(0, target_is_y_flipped());
         }
     }
     return true;
@@ -200,11 +197,13 @@ void Renderer2D::d3d_set_perspective(bool enable) {
 }
 
 void Renderer2D::d3d_set_culling(bool enable) {
-    if (d3d_culling_ == enable) return;
+    const int new_mode = enable ? 1 : 0;
+    if (d3d_culling_ == enable && cull_mode_ == new_mode) return;
     flush();
     d3d_culling_ = enable;
+    cull_mode_ = new_mode;
     if (initialized_) {
-        gl_.set_cull_mode(enable ? 1 : 0);
+        gl_.set_cull_mode(cull_mode_, target_is_y_flipped());
     }
 }
 
@@ -218,7 +217,8 @@ void Renderer2D::d3d_set_zwriteenable(bool enable) {
 }
 
 void Renderer2D::d3d_set_depth(float depth) noexcept {
-    d3d_depth_ = d3d_mode_ ? std::clamp(depth, -16000.0f, 16000.0f) : 0.0f;
+    d3d_depth_ = (d3d_mode_ || (data_ && data_->profile.is_gms2))
+        ? std::clamp(depth, -16000.0f, 16000.0f) : 0.0f;
 }
 
 void Renderer2D::d3d_set_fog(bool enable, std::uint32_t bgr, float start, float end) {

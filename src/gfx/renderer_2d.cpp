@@ -697,6 +697,28 @@ Status Renderer2D::init(const GameData& data) {
     requested_app_h_ = 0;
     surface_stack_.clear();
 
+    // Phase 5: Compile WAD shaders + fallback SDF shader & create custom VAO/VBO
+    active_shader_ = -1;
+    sdf_auto_shader_active_ = false;
+    corner_id_enabled_ = false;
+    stage_tex_handles_.fill(0);
+    stage_filter_override_.fill(false);
+    stage_filter_val_.fill(false);
+    stage_repeat_override_.fill(false);
+    stage_repeat_val_.fill(false);
+    blend_enabled_ = true;
+    blend_ext_ = {5, 6, 5, 6};
+    cull_mode_ = 0;
+    zfunc_gm_ = 4;
+    color_write_ = {true, true, true, true};
+    gpu_state_stack_.clear();
+    matrix_stack_.clear();
+
+    glGenVertexArrays(1, &custom_vao_);
+    glGenBuffers(1, &custom_dyn_vbo_);
+    shaders_.init(data);
+    gl_.reset_cache();
+
     vertices_.reserve(4096u);
     current_prim_mode_ = GL_TRIANGLES;
     initialized_ = true;
@@ -780,6 +802,7 @@ void Renderer2D::delete_texture_sheet(std::uint32_t sheet_id) {
     if (!vertices_.empty()) flush();
     if (current_batch_tex_ == tex.handle) current_batch_tex_ = 0u;
     gl_.bind_texture_2d(0u, 0);
+    gl_.invalidate_texture_binding(tex.handle);
     glDeleteTextures(1, &tex.handle);
     const std::size_t bytes =
         static_cast<std::size_t>(std::max(0, tex.width)) *
@@ -1064,11 +1087,6 @@ void Renderer2D::shutdown() {
     surface_stack_.clear();
     current_target_surface_ = -1;
 
-    for (auto& e : texture_handles_) {
-        if (e.owns_gl_tex && e.gl_tex != 0u) {
-            glDeleteTextures(1, &e.gl_tex);
-        }
-    }
     texture_handles_.clear();
     tpag_to_tex_handle_.clear();
     surface_to_tex_handle_.clear();
@@ -1103,6 +1121,15 @@ void Renderer2D::shutdown() {
     }
     font_glyph_maps_.clear();
     if (white_tex_ != 0u) { glDeleteTextures(1, &white_tex_); white_tex_ = 0u; }
+    for (auto& [vb_id, vbo] : frozen_vbos_) {
+        if (vbo != 0u) glDeleteBuffers(1, &vbo);
+    }
+    frozen_vbos_.clear();
+    if (custom_dyn_vbo_ != 0u) { glDeleteBuffers(1, &custom_dyn_vbo_); custom_dyn_vbo_ = 0u; }
+    if (custom_vao_ != 0u) { glDeleteVertexArrays(1, &custom_vao_); custom_vao_ = 0u; }
+    shaders_.shutdown();
+    active_shader_ = -1;
+    sdf_auto_shader_active_ = false;
     if (vbo_ != 0u) { glDeleteBuffers(1, &vbo_); vbo_ = 0u; }
     if (vao_ != 0u) { glDeleteVertexArrays(1, &vao_); vao_ = 0u; }
     if (program_ != 0u) { glDeleteProgram(program_); program_ = 0u; }
@@ -1216,10 +1243,10 @@ bool Renderer2D::surface_set_target(std::int32_t id) {
     gl_.bind_framebuffer(surf->fbo);
     gl_.set_scissor(false);
     gl_.set_viewport(0, 0, surf->width, surf->height);
-    gl_.set_blend_enabled(true);
+    gl_.set_blend_enabled(blend_enabled_);
     gl_.set_depth_test(d3d_hidden_);
     gl_.set_depth_write(d3d_zwrite_);
-    gl_.set_cull_mode(d3d_culling_ ? 1 : 0);
+    gl_.set_cull_mode(cull_mode_, target_is_y_flipped());
     set_view_area(0.0f, 0.0f, static_cast<float>(surf->width), static_cast<float>(surf->height), 0.0f);
     return true;
 }
@@ -1240,6 +1267,7 @@ bool Renderer2D::surface_reset_target() {
         gl_.set_viewport(0, 0, surf->width, surf->height);
     }
     gl_.set_scissor(saved.scissor_en, saved.sc_x, saved.sc_y, saved.sc_w, saved.sc_h);
+    gl_.set_cull_mode(cull_mode_, target_is_y_flipped());
     view_mat_ = saved.view_mat;
     proj_mat_ = saved.proj_mat;
     proj_is_ortho_ = saved.proj_is_ortho;
@@ -1266,10 +1294,10 @@ std::int32_t Renderer2D::surface_get_texture(std::int32_t id) {
     e.gl_tex = s->color_tex;
     e.width = s->width;
     e.height = s->height;
-    e.u0 = 0.0f; e.v0 = 1.0f; e.u1 = 1.0f; e.v1 = 0.0f; // FBO top is v=1, bottom is v=0
+    // Offscreen surfaces (app_surface_ and user_surfaces_) are rendered top-down (v=0 is top, v=1 is bottom).
+    e.u0 = 0.0f; e.v0 = 0.0f; e.u1 = 1.0f; e.v1 = 1.0f;
     e.is_surface = true;
     e.surface_id = id;
-    e.owns_gl_tex = false;
     const std::int32_t hid = static_cast<std::int32_t>(texture_handles_.size());
     texture_handles_.push_back(e);
     surface_to_tex_handle_[id] = hid;
@@ -1293,7 +1321,8 @@ std::uint32_t Renderer2D::read_pixel(const GpuSurface* s, int x, int y) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
     std::uint8_t px[4]{0, 0, 0, 0};
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(x, s->height - 1 - y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    const int gl_y = (s == &display_surface_) ? (s->height - 1 - y) : y;
+    glReadPixels(x, gl_y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(saved_read_fbo));
     return static_cast<std::uint32_t>(px[0]) |
            (static_cast<std::uint32_t>(px[1]) << 8u) |
@@ -1321,20 +1350,23 @@ void Renderer2D::surface_copy_part(
     const bool prev_light = lighting_enable_;
     const bool prev_at = alpha_test_enable_;
     const bool prev_depth = d3d_hidden_;
+    const std::int32_t prev_shader = active_shader_;
     const Mat4 prev_world = world_mat_;
     fog_enable_ = false;
     lighting_enable_ = false;
     alpha_test_enable_ = false;
+    active_shader_ = -1;
     world_mat_ = Mat4::identity();
     gl_.set_depth_test(false);
     gl_.set_blend_enabled(false);
     draw_surface_part_ext(src_id, xs, ys, ws, hs, x, y, 1.0f, 1.0f, 0xFFFFFFu, 1.0f);
     flush();
-    gl_.set_blend_enabled(true);
+    gl_.set_blend_enabled(blend_enabled_);
     gl_.set_depth_test(prev_depth);
     fog_enable_ = prev_fog;
     lighting_enable_ = prev_light;
     alpha_test_enable_ = prev_at;
+    active_shader_ = prev_shader;
     world_mat_ = prev_world;
     surface_reset_target();
 }
@@ -1356,21 +1388,27 @@ bool Renderer2D::read_surface_rgba(
 void Renderer2D::read_surface_pixels(const GpuSurface& surface, int rx, int ry, int rw, int rh,
                                      std::vector<std::uint8_t>& out_rgba) {
     flush();
-    std::vector<std::uint8_t> raw(static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh) * 4u);
+    const std::size_t total = static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh) * 4u;
     GLint saved_read_fbo = 0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &saved_read_fbo);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, surface.fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(rx, surface.height - (ry + rh), rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(saved_read_fbo));
-
-    const std::size_t row_bytes = static_cast<std::size_t>(rw) * 4u;
-    out_rgba.resize(raw.size());
-    for (int row = 0; row < rh; ++row) {
-        std::memcpy(
-            out_rgba.data() + static_cast<std::size_t>(row) * row_bytes,
-            raw.data() + static_cast<std::size_t>(rh - 1 - row) * row_bytes,
-            row_bytes);
+    if (&surface == &display_surface_) {
+        std::vector<std::uint8_t> raw(total);
+        glReadPixels(rx, surface.height - (ry + rh), rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(saved_read_fbo));
+        const std::size_t row_bytes = static_cast<std::size_t>(rw) * 4u;
+        out_rgba.resize(total);
+        for (int row = 0; row < rh; ++row) {
+            std::memcpy(
+                out_rgba.data() + static_cast<std::size_t>(row) * row_bytes,
+                raw.data() + static_cast<std::size_t>(rh - 1 - row) * row_bytes,
+                row_bytes);
+        }
+    } else {
+        out_rgba.resize(total);
+        glReadPixels(rx, ry, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, out_rgba.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(saved_read_fbo));
     }
 }
 
@@ -1434,9 +1472,9 @@ void Renderer2D::draw_surface_general(
     const float inv_h = 1.0f / static_cast<float>(s->height);
     const float u0 = left * inv_w;
     const float u1 = (left + width) * inv_w;
-    // FBO v=1 is top (y=0), v=0 is bottom (y=height)
-    const float v0 = 1.0f - top * inv_h;
-    const float v1 = 1.0f - (top + height) * inv_h;
+    // Offscreen FBO surfaces are stored top-down (v=0 is top y=0, v=1 is bottom y=height).
+    const float v0 = top * inv_h;
+    const float v1 = (top + height) * inv_h;
 
     const float w_s = width * xscale;
     const float h_s = height * yscale;
@@ -1514,10 +1552,12 @@ void Renderer2D::draw_surface_tiled_ext(
 // Unified Texture Handles (for d3d_draw_*, draw_primitive_begin_texture, etc.)
 // ---------------------------------------------------------------------------
 
-std::int32_t Renderer2D::register_tpag_as_standalone_texture(std::int32_t tpag_index) {
+std::int32_t Renderer2D::register_tpag_texture(std::int32_t tpag_index) {
     if (!initialized_ || tpag_index == -1) return 0;
     auto it = tpag_to_tex_handle_.find(tpag_index);
     if (it != tpag_to_tex_handle_.end()) {
+        const auto sheet = texture_handles_[it->second].sheet_id;
+        if (sheet >= 0 && !ensure_texture_loaded(sheet)) return 0;
         return it->second;
     }
 
@@ -1528,7 +1568,6 @@ std::int32_t Renderer2D::register_tpag_as_standalone_texture(std::int32_t tpag_i
         e.gl_tex = gt->handle;
         e.width = gt->width;
         e.height = gt->height;
-        e.owns_gl_tex = false;
         const std::int32_t hid = static_cast<std::int32_t>(texture_handles_.size());
         texture_handles_.push_back(e);
         tpag_to_tex_handle_[tpag_index] = hid;
@@ -1542,43 +1581,15 @@ std::int32_t Renderer2D::register_tpag_as_standalone_texture(std::int32_t tpag_i
     const GpuTexture* sheet_tex = ensure_texture_loaded(tp.sheet_id);
     if (sheet_tex == nullptr) return 0;
 
-    // If the TPAG fills the whole sheet, reference the sheet directly; otherwise crop a standalone texture
-    // so GL_REPEAT / hrepeat / vrepeat work accurately without bleeding into atlas neighbors!
-    if (tp.src_x == 0 && tp.src_y == 0 && tp.src_w == sheet_tex->width && tp.src_h == sheet_tex->height) {
-        TextureHandleEntry e{};
-        e.gl_tex = sheet_tex->handle;
-        e.width = sheet_tex->width;
-        e.height = sheet_tex->height;
-        e.owns_gl_tex = false;
-        const std::int32_t hid = static_cast<std::int32_t>(texture_handles_.size());
-        texture_handles_.push_back(e);
-        tpag_to_tex_handle_[tpag_index] = hid;
-        return hid;
-    }
-
-    const TextureSheet& sheet = data_->textures[tp.sheet_id];
-    auto decoded = decode_texture_image(data_->slice(sheet.blob));
-    if (!decoded) return 0;
-    const auto& src = decoded.value();
-    const int cw = std::max<int>(1, tp.src_w);
-    const int ch = std::max<int>(1, tp.src_h);
-    std::vector<std::uint8_t> cropped(static_cast<std::size_t>(cw) * static_cast<std::size_t>(ch) * 4u, 0u);
-    const int copy_w = std::min(cw, std::max(0, src.width - static_cast<int>(tp.src_x)));
-    const int copy_h = std::min(ch, std::max(0, src.height - static_cast<int>(tp.src_y)));
-    for (int y = 0; y < copy_h; ++y) {
-        const std::size_t s_off = (static_cast<std::size_t>(tp.src_y + y) * static_cast<std::size_t>(src.width) +
-                                   static_cast<std::size_t>(tp.src_x)) * 4u;
-        const std::size_t d_off = static_cast<std::size_t>(y) * static_cast<std::size_t>(cw) * 4u;
-        std::memcpy(cropped.data() + d_off, src.rgba.data() + s_off, static_cast<std::size_t>(copy_w) * 4u);
-    }
-
-    if (!vertices_.empty()) flush();
-    const GpuTexture standalone = upload_rgba_texture(cw, ch, cropped.data(), texture_filter_, true);
+    const auto uvs = data_->tpag_uvs(tpag_index);
     TextureHandleEntry e{};
-    e.gl_tex = standalone.handle;
-    e.width = cw;
-    e.height = ch;
-    e.owns_gl_tex = true;
+    e.sheet_id = tp.sheet_id;
+    e.width = sheet_tex->width;
+    e.height = sheet_tex->height;
+    e.u0 = uvs[0];
+    e.v0 = uvs[1];
+    e.u1 = uvs[2];
+    e.v1 = uvs[3];
     const std::int32_t hid = static_cast<std::int32_t>(texture_handles_.size());
     texture_handles_.push_back(e);
     tpag_to_tex_handle_[tpag_index] = hid;
@@ -1594,7 +1605,7 @@ std::int32_t Renderer2D::get_sprite_texture(std::int32_t sprite_index, std::int3
     const std::int32_t n = static_cast<std::int32_t>(spr->frame_tpag_indices.size());
     std::int32_t f = subimg % n;
     if (f < 0) f += n;
-    return register_tpag_as_standalone_texture(spr->frame_tpag_indices[static_cast<std::size_t>(f)]);
+    return register_tpag_texture(spr->frame_tpag_indices[static_cast<std::size_t>(f)]);
 }
 
 std::int32_t Renderer2D::get_background_texture(std::int32_t bg_index) {
@@ -1605,7 +1616,7 @@ std::int32_t Renderer2D::get_background_texture(std::int32_t bg_index) {
     } else if (data_ != nullptr && bg_index >= 0 && static_cast<std::size_t>(bg_index) < data_->backgrounds.size()) {
         tpag = data_->backgrounds[static_cast<std::size_t>(bg_index)].tpag_index;
     }
-    return register_tpag_as_standalone_texture(tpag);
+    return register_tpag_texture(tpag);
 }
 
 std::int32_t Renderer2D::get_font_texture(std::int32_t font_index) {
@@ -1616,7 +1627,7 @@ std::int32_t Renderer2D::get_font_texture(std::int32_t font_index) {
     } else if (data_ != nullptr && font_index >= 0 && static_cast<std::size_t>(font_index) < data_->fonts.size()) {
         tpag = data_->fonts[static_cast<std::size_t>(font_index)].tpag_index;
     }
-    return register_tpag_as_standalone_texture(tpag);
+    return register_tpag_texture(tpag);
 }
 
 float Renderer2D::texture_get_width(std::int32_t tex_id) const noexcept {
@@ -1654,26 +1665,17 @@ void Renderer2D::set_texture_repeat(bool repeat) {
     tex_repeat_ = repeat;
 }
 
-bool Renderer2D::resolve_texture_handle(
-    std::int32_t tex_id, std::uint32_t& out_gl_tex,
-    float& out_u0, float& out_v0, float& out_u1, float& out_v1,
-    bool& out_is_surface) const noexcept {
-    if (tex_id <= 0 || static_cast<std::size_t>(tex_id) >= texture_handles_.size()) {
-        out_gl_tex = white_tex_;
-        out_u0 = 0.0f; out_v0 = 0.0f; out_u1 = 1.0f; out_v1 = 1.0f;
-        out_is_surface = false;
-        return false;
+std::uint32_t Renderer2D::resolve_texture_handle(std::int32_t tex_id) const noexcept {
+    if (tex_id <= 0 || static_cast<std::size_t>(tex_id) >= texture_handles_.size()) return white_tex_;
+    const auto& entry = texture_handles_[static_cast<std::size_t>(tex_id)];
+    auto texture = entry.gl_tex;
+    if (entry.is_surface) {
+        const auto* surface = find_surface(entry.surface_id);
+        texture = surface ? surface->color_tex : 0u;
+    } else if (entry.sheet_id >= 0) {
+        texture = textures_[static_cast<std::size_t>(entry.sheet_id)].handle;
     }
-    const TextureHandleEntry& e = texture_handles_[static_cast<std::size_t>(tex_id)];
-    if (e.is_surface) {
-        const GpuSurface* s = find_surface(e.surface_id);
-        out_gl_tex = (s != nullptr) ? s->color_tex : white_tex_;
-    } else {
-        out_gl_tex = (e.gl_tex != 0u) ? e.gl_tex : white_tex_;
-    }
-    out_u0 = e.u0; out_v0 = e.v0; out_u1 = e.u1; out_v1 = e.v1;
-    out_is_surface = e.is_surface;
-    return out_gl_tex != white_tex_;
+    return texture ? texture : white_tex_;
 }
 
 // ---------------------------------------------------------------------------
@@ -1738,7 +1740,7 @@ void Renderer2D::begin_room() {
     gl_.set_scissor(false);
     gl_.set_viewport(0, 0, app_w_, app_h_);
     gl_.set_depth_test(d3d_hidden_);
-    gl_.set_cull_mode(d3d_culling_ ? 1 : 0);
+    gl_.set_cull_mode(cull_mode_, target_is_y_flipped());
     world_mat_ = Mat4::identity();
     set_view_area(0.0f, 0.0f, static_cast<float>(app_w_), static_cast<float>(app_h_), 0.0f);
 }
@@ -1752,7 +1754,7 @@ void Renderer2D::begin_display() {
     gl_.set_scissor(false);
     gl_.set_viewport(0, 0, display_surface_.width, display_surface_.height);
     gl_.set_depth_test(false);
-    gl_.set_cull_mode(0);
+    gl_.set_cull_mode(0, false);
     world_mat_ = Mat4::identity();
     set_ortho_2d(0, static_cast<float>(display_surface_.width),
                  static_cast<float>(display_surface_.height), 0);
@@ -1762,13 +1764,62 @@ void Renderer2D::composite_application_surface() {
     if (!app_surface_.alive || !app_surface_draw_enabled_) return;
     flush();
     const PresentRect& pr = last_present_rect_;
-    const int y = display_surface_.height - pr.y - pr.height;
-    gl_.set_scissor(false);
+
+    const std::int32_t prev_target = current_target_surface_;
+    const std::int32_t prev_shader = active_shader_;
+    const bool prev_fog = fog_enable_;
+    const bool prev_light = lighting_enable_;
+    const bool prev_at = alpha_test_enable_;
+    const bool prev_rep = tex_repeat_;
+    const float prev_depth = d3d_depth_;
+    const Mat4 prev_world = world_mat_;
+    const Mat4 prev_view = view_mat_;
+    const Mat4 prev_proj = proj_mat_;
+
+    current_target_surface_ = -1;
+    active_shader_ = -1;
+    fog_enable_ = false;
+    lighting_enable_ = false;
+    alpha_test_enable_ = false;
+    tex_repeat_ = false;
+    d3d_depth_ = 0.0f;
+    world_mat_ = Mat4::identity();
+
     gl_.bind_framebuffer(display_surface_.fbo);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, app_surface_.fbo);
-    glBlitFramebuffer(0, 0, app_w_, app_h_, pr.x, y, pr.x + pr.width, y + pr.height,
-                      GL_COLOR_BUFFER_BIT, tex_linear_ ? GL_LINEAR : GL_NEAREST);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, display_surface_.fbo);
+    gl_.set_scissor(false);
+    gl_.set_viewport(0, 0, display_surface_.width, display_surface_.height);
+    gl_.set_depth_test(false);
+    gl_.set_cull_mode(0, false);
+    gl_.set_blend_enabled(false);
+    set_ortho_2d(0.0f, static_cast<float>(display_surface_.width),
+                 static_cast<float>(display_surface_.height), 0.0f);
+
+    const float x0 = static_cast<float>(pr.x);
+    const float y0 = static_cast<float>(pr.y);
+    const float x1 = static_cast<float>(pr.x + pr.width);
+    const float y1 = static_cast<float>(pr.y + pr.height);
+    // app_surface_ is top-down (v=0 top, v=1 bottom); display_surface_ ortho maps y0 to top.
+    push_quad(app_surface_.color_tex,
+              x0, y0, 0.0f, 0.0f, 0xFFFFFFFFu,
+              x1, y0, 1.0f, 0.0f, 0xFFFFFFFFu,
+              x1, y1, 1.0f, 1.0f, 0xFFFFFFFFu,
+              x0, y1, 0.0f, 1.0f, 0xFFFFFFFFu);
+    flush();
+
+    current_target_surface_ = prev_target;
+    active_shader_ = prev_shader;
+    fog_enable_ = prev_fog;
+    lighting_enable_ = prev_light;
+    alpha_test_enable_ = prev_at;
+    tex_repeat_ = prev_rep;
+    d3d_depth_ = prev_depth;
+    world_mat_ = prev_world;
+    view_mat_ = prev_view;
+    proj_mat_ = prev_proj;
+    gl_.set_blend_enabled(blend_enabled_);
+    gl_.set_blend_mode(blend_mode_);
+    gl_.set_depth_test(d3d_hidden_);
+    gl_.set_cull_mode(cull_mode_, target_is_y_flipped());
 }
 
 void Renderer2D::begin_view(
@@ -1787,17 +1838,50 @@ void Renderer2D::begin_view(
         gl_.set_scissor(false);
     } else {
         current_target_surface_ = app_surface_.alive ? 0 : -1;
-        const int gl_y = app_h_ - (port_y + port_h);
+        const int gl_y = target_is_y_flipped() ? port_y : (app_h_ - (port_y + port_h));
         gl_.bind_framebuffer(app_surface_.alive ? app_surface_.fbo : display_surface_.fbo);
         gl_.set_viewport(port_x, gl_y, std::max(1, port_w), std::max(1, port_h));
         gl_.set_scissor(true, port_x, gl_y, std::max(0, port_w), std::max(0, port_h));
     }
+    gl_.set_cull_mode(cull_mode_, target_is_y_flipped());
 
     if (d3d_mode_ || d3d_hidden_) {
         gl_.clear(false, true, true);
     }
     world_mat_ = Mat4::identity();
     set_view_area(view_x, view_y, view_w, view_h, angle_deg);
+}
+
+void Renderer2D::begin_view_matrices(
+    const Mat4& view_mat, const Mat4& proj_mat,
+    int port_x, int port_y, int port_w, int port_h,
+    std::int32_t target_surface_id) {
+    if (!initialized_) return;
+    flush();
+    in_gui_ = false;
+
+    const GpuSurface* custom_surf = (target_surface_id > 0) ? find_surface(target_surface_id) : nullptr;
+    if (custom_surf != nullptr) {
+        current_target_surface_ = target_surface_id;
+        gl_.bind_framebuffer(custom_surf->fbo);
+        gl_.set_viewport(0, 0, custom_surf->width, custom_surf->height);
+        gl_.set_scissor(false);
+    } else {
+        current_target_surface_ = app_surface_.alive ? 0 : -1;
+        const int gl_y = target_is_y_flipped() ? port_y : (app_h_ - (port_y + port_h));
+        gl_.bind_framebuffer(app_surface_.alive ? app_surface_.fbo : display_surface_.fbo);
+        gl_.set_viewport(port_x, gl_y, std::max(1, port_w), std::max(1, port_h));
+        gl_.set_scissor(true, port_x, gl_y, std::max(0, port_w), std::max(0, port_h));
+    }
+    gl_.set_cull_mode(cull_mode_, target_is_y_flipped());
+
+    if (d3d_mode_ || d3d_hidden_) {
+        gl_.clear(false, true, true);
+    }
+    world_mat_ = Mat4::identity();
+    view_mat_ = view_mat;
+    proj_mat_ = proj_mat;
+    proj_is_ortho_ = false;
 }
 
 void Renderer2D::begin_gui(float gui_w, float gui_h) {
@@ -1819,6 +1903,12 @@ void Renderer2D::begin_gui(float gui_w, float gui_h) {
 void Renderer2D::set_blend_mode(BlendMode mode) {
     flush();
     blend_mode_ = mode;
+    switch (mode) {
+        case BlendMode::Normal:   blend_ext_ = {5, 6, 5, 6}; break;
+        case BlendMode::Add:      blend_ext_ = {5, 2, 5, 2}; break;
+        case BlendMode::Max:      blend_ext_ = {5, 4, 5, 4}; break;
+        case BlendMode::Subtract: blend_ext_ = {1, 4, 1, 4}; break;
+    }
     if (initialized_) {
         gl_.set_blend_mode(mode);
     }
@@ -1826,6 +1916,7 @@ void Renderer2D::set_blend_mode(BlendMode mode) {
 
 void Renderer2D::set_blend_mode_ext(int gm_src, int gm_dst) {
     flush();
+    blend_ext_ = {gm_src, gm_dst, gm_src, gm_dst};
     if (initialized_) {
         gl_.set_blend_func_ext(gm_src, gm_dst);
     }
@@ -1833,6 +1924,7 @@ void Renderer2D::set_blend_mode_ext(int gm_src, int gm_dst) {
 
 void Renderer2D::set_blend_mode_ext_sepalpha(int gm_src, int gm_dst, int gm_src_a, int gm_dst_a) {
     flush();
+    blend_ext_ = {gm_src, gm_dst, gm_src_a, gm_dst_a};
     if (initialized_) {
         gl_.set_blend_func_ext_sepalpha(gm_src, gm_dst, gm_src_a, gm_dst_a);
     }
@@ -1853,6 +1945,7 @@ void Renderer2D::set_alpha_test_ref(int ref_0_255) {
 
 void Renderer2D::set_color_write_enable(bool r, bool g, bool b, bool a) {
     flush();
+    color_write_ = {r, g, b, a};
     if (initialized_) {
         gl_.set_color_write(r, g, b, a);
     }
@@ -1875,23 +1968,27 @@ void Renderer2D::clear_color(std::uint32_t bgr, float alpha) {
     gl_.clear(true, d3d_mode_ || d3d_hidden_, false);
 }
 
-void Renderer2D::apply_current_sampler_params(std::uint32_t tex_handle) {
+void Renderer2D::apply_current_sampler_params(std::uint32_t tex_handle, int stage) {
     if (tex_handle == 0u || tex_handle == white_tex_) return;
-    const GLint filter = tex_linear_ ? GL_LINEAR : GL_NEAREST;
-    const GLint wrap = tex_repeat_ ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+    const bool use_linear = (stage >= 0 && stage < ShaderManager::kMaxTextureStages && stage_filter_override_[static_cast<std::size_t>(stage)])
+        ? stage_filter_val_[static_cast<std::size_t>(stage)]
+        : tex_linear_;
+    const bool use_repeat = (stage >= 0 && stage < ShaderManager::kMaxTextureStages && stage_repeat_override_[static_cast<std::size_t>(stage)])
+        ? stage_repeat_val_[static_cast<std::size_t>(stage)]
+        : tex_repeat_;
+    const GLint filter = use_linear ? GL_LINEAR : GL_NEAREST;
+    const GLint wrap = use_repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
 }
 
-void Renderer2D::flush() {
-    if (!initialized_ || vertices_.empty()) return;
-
+void Renderer2D::upload_default_shader_uniforms(const Mat4& eff_proj) {
     gl_.bind_program(program_);
     glUniformMatrix4fv(u_world_loc_, 1, GL_FALSE, world_mat_.data());
     glUniformMatrix4fv(u_view_loc_, 1, GL_FALSE, view_mat_.data());
-    glUniformMatrix4fv(u_proj_loc_, 1, GL_FALSE, proj_mat_.data());
+    glUniformMatrix4fv(u_proj_loc_, 1, GL_FALSE, eff_proj.data());
     glUniform1i(u_tex_loc_, 0);
     glUniform1i(u_flat_shading_loc_, d3d_smooth_shading_ ? 0 : 1);
 
@@ -1930,10 +2027,42 @@ void Renderer2D::flush() {
         glUniform4fv(u_light_pos_dir_loc_, 8, pos_dir);
         glUniform4fv(u_light_col_type_loc_, 8, col_type);
     }
+}
+
+void Renderer2D::flush() {
+    if (!initialized_ || vertices_.empty()) return;
+
+    const Mat4 eff_proj = effective_proj_mat();
+    const CompiledShader* custom_sh = nullptr;
+    if (active_shader_ >= 0) {
+        custom_sh = shaders_.get_shader(active_shader_);
+    } else if (sdf_auto_shader_active_) {
+        custom_sh = shaders_.get_sdf_shader();
+    }
+
+    if (custom_sh != nullptr && custom_sh->compiled && custom_sh->program != 0u) {
+        gl_.bind_program(custom_sh->program);
+        float light_dirs[32]{};
+        float light_pos[32]{};
+        float light_cols[32]{};
+        if (lighting_enable_) {
+            fill_gm_light_arrays(light_dirs, light_pos, light_cols);
+        }
+        shaders_.upload_gm_builtins(
+            *custom_sh,
+            world_mat_, view_mat_, eff_proj,
+            alpha_test_enable_, (static_cast<float>(alpha_test_ref_) + 0.5f) / 255.0f,
+            fog_enable_, fog_start_, fog_end_, fog_bgr_,
+            lighting_enable_, ambient_bgr_,
+            light_dirs, light_pos, light_cols);
+        bind_extra_texture_stages();
+    } else {
+        upload_default_shader_uniforms(eff_proj);
+    }
 
     const std::uint32_t tex = (current_batch_tex_ != 0u) ? current_batch_tex_ : white_tex_;
     gl_.bind_texture_2d(tex, 0);
-    apply_current_sampler_params(tex);
+    apply_current_sampler_params(tex, 0);
 
     gl_.bind_vao(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
@@ -1981,7 +2110,9 @@ void Renderer2D::end_frame_and_present(int window_width, int window_height, bool
     PresentRect pr{0, 0, ww, wh};
     if (keep_aspect) pr = fit_to_window(display_surface_.width, display_surface_.height, ww, wh);
 
-    // Temporarily save and neutralize 3D/fog/lighting/alpha-test state for clean screen blit
+    // Temporarily save and neutralize 3D/fog/lighting/alpha-test/shader state for clean screen blit
+    const std::int32_t prev_target = current_target_surface_;
+    const std::int32_t prev_shader = active_shader_;
     const bool prev_fog = fog_enable_;
     const bool prev_light = lighting_enable_;
     const bool prev_at = alpha_test_enable_;
@@ -1991,6 +2122,8 @@ void Renderer2D::end_frame_and_present(int window_width, int window_height, bool
     const Mat4 prev_view = view_mat_;
     const Mat4 prev_proj = proj_mat_;
 
+    current_target_surface_ = -1;
+    active_shader_ = -1;
     fog_enable_ = false;
     lighting_enable_ = false;
     alpha_test_enable_ = false;
@@ -1998,7 +2131,7 @@ void Renderer2D::end_frame_and_present(int window_width, int window_height, bool
     d3d_depth_ = 0.0f;
     world_mat_ = Mat4::identity();
     gl_.set_depth_test(false);
-    gl_.set_cull_mode(0);
+    gl_.set_cull_mode(0, false);
     gl_.set_blend_enabled(false);
     set_ortho_2d(0.0f, static_cast<float>(ww), static_cast<float>(wh), 0.0f);
 
@@ -2014,6 +2147,8 @@ void Renderer2D::end_frame_and_present(int window_width, int window_height, bool
         x0, y1, 0.0f, 0.0f, 0xFFFFFFFFu);
     flush();
 
+    current_target_surface_ = prev_target;
+    active_shader_ = prev_shader;
     fog_enable_ = prev_fog;
     lighting_enable_ = prev_light;
     alpha_test_enable_ = prev_at;
@@ -2022,10 +2157,10 @@ void Renderer2D::end_frame_and_present(int window_width, int window_height, bool
     world_mat_ = prev_world;
     view_mat_ = prev_view;
     proj_mat_ = prev_proj;
-    gl_.set_blend_enabled(true);
+    gl_.set_blend_enabled(blend_enabled_);
     gl_.set_blend_mode(blend_mode_);
     gl_.set_depth_test(d3d_hidden_);
-    gl_.set_cull_mode(d3d_culling_ ? 1 : 0);
+    gl_.set_cull_mode(cull_mode_, target_is_y_flipped());
 }
 
 Status Renderer2D::save_app_surface_png(const std::filesystem::path& path) const {
@@ -2043,16 +2178,21 @@ Status Renderer2D::save_app_surface_png(const std::filesystem::path& path) const
     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(saved_read_fbo));
 
     const std::size_t row_bytes = static_cast<std::size_t>(app_w_) * 4u;
-    std::vector<std::uint8_t> flipped(pixels.size());
-    for (int y = 0; y < app_h_; ++y) {
-        std::memcpy(
-            flipped.data() + static_cast<std::size_t>(y) * row_bytes,
-            pixels.data() + static_cast<std::size_t>(app_h_ - 1 - y) * row_bytes,
-            row_bytes);
+    const std::uint8_t* png_src = pixels.data();
+    std::vector<std::uint8_t> flipped;
+    if (&surface == &display_surface_) {
+        flipped.resize(pixels.size());
+        for (int y = 0; y < app_h_; ++y) {
+            std::memcpy(
+                flipped.data() + static_cast<std::size_t>(y) * row_bytes,
+                pixels.data() + static_cast<std::size_t>(app_h_ - 1 - y) * row_bytes,
+                row_bytes);
+        }
+        png_src = flipped.data();
     }
 
     const std::string utf8 = path_to_utf8(path);
-    if (stbi_write_png(utf8.c_str(), app_w_, app_h_, 4, flipped.data(), static_cast<int>(row_bytes)) == 0) {
+    if (stbi_write_png(utf8.c_str(), app_w_, app_h_, 4, png_src, static_cast<int>(row_bytes)) == 0) {
         return Error::make(ErrorCode::IoError, log_format("Failed to write PNG '%s'", utf8.c_str()));
     }
     return Status::ok_result();
@@ -2205,6 +2345,16 @@ void Renderer2D::draw_sprite(
     std::int32_t frame = subimg % n;
     if (frame < 0) frame += n;
 
+    if (spr->nine_slice.has_value() && spr->nine_slice->enabled &&
+        (std::fabs(xscale - 1.0f) > 1e-4f || std::fabs(yscale - 1.0f) > 1e-4f)) {
+        draw_sprite_nineslice(
+            *spr, frame, x, y,
+            static_cast<float>(spr->width) * xscale,
+            static_cast<float>(spr->height) * yscale,
+            angle_deg, bgr, alpha, true);
+        return;
+    }
+
     draw_tpag(
         spr->frame_tpag_indices[static_cast<std::size_t>(frame)],
         x, y, xscale, yscale, angle_deg, bgr, alpha,
@@ -2323,11 +2473,15 @@ void Renderer2D::draw_sprite_stretched(
         : (data_ != nullptr && sprite_index >= 0 && static_cast<std::size_t>(sprite_index) < data_->sprites.size()
             ? &data_->sprites[static_cast<std::size_t>(sprite_index)] : nullptr);
     if (spr == nullptr || spr->width == 0u || spr->height == 0u || spr->frame_tpag_indices.empty()) return;
-    const float sx = width / static_cast<float>(spr->width);
-    const float sy = height / static_cast<float>(spr->height);
     const std::int32_t n = static_cast<std::int32_t>(spr->frame_tpag_indices.size());
     std::int32_t frame = subimg % n;
     if (frame < 0) frame += n;
+    if (spr->nine_slice.has_value() && spr->nine_slice->enabled) {
+        draw_sprite_nineslice(*spr, frame, x, y, width, height, 0.0f, bgr, alpha, false);
+        return;
+    }
+    const float sx = width / static_cast<float>(spr->width);
+    const float sy = height / static_cast<float>(spr->height);
     draw_tpag(spr->frame_tpag_indices[static_cast<std::size_t>(frame)], x, y, sx, sy, 0.0f, bgr, alpha, 0.0f, 0.0f);
 }
 
@@ -2773,6 +2927,19 @@ void Renderer2D::draw_text_color(
         return rotated ? (y - sx * sn + sy * cs) : (y + sy);
     };
 
+    const bool use_sdf = !builtin && (rf != nullptr ? rf->sdf_enabled : (font.sdf_spread > 0u));
+    const float sdf_spread = use_sdf
+        ? static_cast<float>(rf != nullptr ? rf->sdf_spread : font.sdf_spread)
+        : 0.0f;
+    const bool activate_auto_sdf = use_sdf && (active_shader_ < 0) && (shaders_.get_sdf_shader() != nullptr);
+    const bool prev_tex_linear = tex_linear_;
+    if (activate_auto_sdf) {
+        flush();
+        sdf_auto_shader_active_ = true;
+        // SDF rendering requires bilinear filtering to interpolate signed distances smoothly.
+        tex_linear_ = true;
+    }
+
     for (std::size_t li = 0; li < lines.size(); ++li) {
         const std::string& line = lines[li];
         const float lw = measure_single_line_width(font, builtin, line);
@@ -2804,8 +2971,8 @@ void Renderer2D::draw_text_color(
                 const float glyph_scale_x = builtin && !data_->profile.is_gms2
                     ? static_cast<float>(g->shift) / (g->character < 127u ? 9.0f : 8.0f)
                     : font.scale_x;
-                const float gx0 = pen_x + static_cast<float>(g->offset) * glyph_scale_x;
-                const float gy0 = pen_y;
+                const float gx0 = pen_x + (static_cast<float>(g->offset) - sdf_spread) * glyph_scale_x;
+                const float gy0 = pen_y - sdf_spread * font.scale_y;
                 const float gx1 = gx0 + static_cast<float>(g->w) * glyph_scale_x;
                 const float gy1 = gy0 + (builtin ? static_cast<float>(font.line_height)
                                                  : static_cast<float>(g->h) * font.scale_y);
@@ -2825,6 +2992,12 @@ void Renderer2D::draw_text_color(
 
             pen_x += static_cast<float>(g->shift) * font.scale_x;
         }
+    }
+
+    if (activate_auto_sdf) {
+        flush();
+        sdf_auto_shader_active_ = false;
+        tex_linear_ = prev_tex_linear;
     }
 }
 

@@ -28,6 +28,7 @@ const char* vm_op_name(VmOp op) noexcept {
         case VmOp::PushImmBool:   return "push.b";
         case VmOp::PushImmString: return "push.s";
         case VmOp::PushFuncRef:   return "pushfn";
+        case VmOp::PushVarHash:   return "pushvhash";
         case VmOp::PushVar:       return "push.v";
         case VmOp::PushLocal:     return "pushloc";
         case VmOp::PushGlobal:    return "pushglb";

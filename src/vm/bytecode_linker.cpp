@@ -542,6 +542,10 @@ Result<LinkedProgram> link_bytecode(const GameData& data) {
             const std::uint32_t raw_ref = read_u32_le(data.file_bytes.data() + addr + 4u);
             const std::uint32_t next_delta = raw_ref & 0x07FFFFFFu;
             insn.extra = static_cast<std::uint8_t>((raw_ref >> 24u) & 0xF8u);
+            if (insn.op == VmOp::PushImmInt32) {
+                // GMS 2.3+ / 2024+ compile-time variable_get_hash("field") emits a VARI-patched PUSH.i.
+                insn.op = VmOp::PushVarHash;
+            }
             insn.imm.u32 = static_cast<std::uint32_t>(vi);
             ++prog.vari_patches_applied;
 
@@ -762,9 +766,9 @@ Result<LinkedProgram> link_bytecode(const GameData& data) {
                 insn.aux = slot;
             }
 
-            if (data.profile.bytecode_era == BytecodeEra::Legacy_8_14 && !entry_slot_maps.empty()) {
-                // Legacy VARI has no scope. Indexed references get their scope from the stack,
-                // even when another instruction accesses the same local directly.
+            if (!entry_slot_maps.empty()) {
+                // Indexed references (including GMS 2.3+ ArrayPushAF/ArrayPopAF with inst_type=0)
+                // get their scope from the stack, even when another instruction accesses the same local directly.
                 for (std::size_t ip = 0; ip < n_insns; ++ip) {
                     VmInstruction& insn = insns[ip];
                     if ((insn.op != VmOp::PushVar && insn.op != VmOp::PopVar) ||

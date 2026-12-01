@@ -93,12 +93,17 @@ protected:
 class StructObject final : public YYObjectBase {
 public:
     explicit StructObject(GcHeap* heap) noexcept : YYObjectBase(ObjectKind::Struct, heap, false) {}
+
+    std::string constructor_name;
+    bool is_weak_ref = false;
+    YYObjectBase* weak_target = nullptr;
 };
 
 class StaticObject final : public YYObjectBase {
 public:
     explicit StaticObject(GcHeap* heap) noexcept : YYObjectBase(ObjectKind::Static, heap, true) {}
     bool initialized = false;
+    std::string constructor_name;
 };
 
 class GlobalScope final : public YYObjectBase {
@@ -141,12 +146,15 @@ struct InstanceBBox {
 
 class InstanceObject final : public YYObjectBase {
 public:
+    static constexpr std::int32_t kAlarmCount = 12;
+
     explicit InstanceObject(GcHeap* heap = nullptr) noexcept : YYObjectBase(ObjectKind::Instance, heap, true) {
-        alarm.fill(-1.0);
+        alarm.fill(-1);
     }
 
     std::int32_t instance_id = 0;
     std::int32_t object_index = -1;
+    std::int32_t layer_id = -1;
 
     double x = 0.0;
     double y = 0.0;
@@ -172,7 +180,7 @@ public:
     double image_xscale = 1.0;
     double image_yscale = 1.0;
     double image_angle = 0.0;
-    double image_alpha = 1.0;
+    float image_alpha = 1.0f;
     std::uint32_t image_blend = 0xFFFFFFu;
 
     bool visible = true;
@@ -184,7 +192,7 @@ public:
     bool destroyed = false;
     bool mouse_hovering = false;
 
-    std::array<double, 12> alarm{};
+    std::array<std::int32_t, kAlarmCount> alarm{};
 
     // Path following state (GMS 1.x / 2.x built-in instance variables)
     std::int32_t path_index = -1;
@@ -238,6 +246,7 @@ public:
     GcHeap& operator=(const GcHeap&) = delete;
 
     StructObject* alloc_struct();
+    StructObject* alloc_weak_ref(YYObjectBase* target);
     InstanceObject* alloc_instance();
     MethodObject* alloc_method();
     StaticObject* alloc_static();
@@ -333,6 +342,7 @@ private:
 
     std::vector<YYObjectBase*> objects_;
     std::vector<RefArray*> arrays_;
+    std::unordered_map<YYObjectBase*, std::vector<StructObject*>> weak_refs_by_target_;
     std::array<std::size_t, kNumGenerations> gen_counts_{};
     std::vector<std::string> var_names_;
     std::unordered_map<std::string, std::uint32_t, TransparentStringHash, std::equal_to<>> var_name_to_id_;

@@ -14,25 +14,44 @@ class GcHeap;
 class YYObjectBase;
 class MethodObject;
 
-// Typed asset reference kinds matching GameMaker 2023+ PushRef high-byte tags.
+// Typed asset & handle reference kinds matching GameMaker 2023+ PushRef high-byte tags (AT_*).
 enum class AssetRefType : std::uint8_t {
     Object = 0,
     Sprite = 1,
     Sound = 2,
     Room = 3,
-    Tileset = 4,
-    Path = 5,
-    Script = 6,
-    Font = 7,
-    Timeline = 8,
-    Shader = 10,
-    Sequence = 11,
-    AnimCurve = 12,
-    ParticleSystem = 13,
+    Path = 4,
+    Script = 5,
+    Font = 6,
+    Timeline = 7,
+    Shader = 8,
+    Sequence = 9,
+    AnimCurve = 10,
+    ParticleSystem = 11,
+    Tilemap = 12,
+    Tileset = 13,
     Instance = 14,
     RoomInstance = 15,
     Function = 16,
+    // Non-asset runtime handle types for handle_parse() / string() round-tripping
+    Buffer = 32,
+    VertexBuffer = 33,
+    VertexFormat = 34,
+    Surface = 35,
+    TimeSource = 36,
+    DsList = 37,
+    DsMap = 38,
+    DsGrid = 39,
+    DsQueue = 40,
+    DsStack = 41,
+    DsPriority = 42,
+    PartSystemInstance = 43,
+    PartEmitter = 44,
+    PartType = 45,
 };
+
+const char* asset_ref_name(AssetRefType type) noexcept;
+bool asset_ref_type_from_name(std::string_view name, AssetRefType& type) noexcept;
 
 enum class ValueKind : std::uint8_t {
     Real = 0,
@@ -139,6 +158,11 @@ struct RValue {
     bool is_object() const noexcept { return kind == ValueKind::Object && v.obj != nullptr; }
     bool is_method() const noexcept { return kind == ValueKind::Method && v.obj != nullptr; }
     bool is_ref() const noexcept { return kind == ValueKind::Ref; }
+    bool is_handle() const noexcept { return kind == ValueKind::Ref; }
+    bool is_ptr() const noexcept { return kind == ValueKind::Ptr; }
+    bool is_bool() const noexcept { return kind == ValueKind::Bool; }
+    bool is_int32() const noexcept { return kind == ValueKind::Int32; }
+    bool is_int64() const noexcept { return kind == ValueKind::Int64; }
 
     AssetRefType ref_type() const noexcept {
         return static_cast<AssetRefType>((v.u64 >> 32u) & 0xFFu);

@@ -76,13 +76,23 @@ public:
     static std::string filename_ext(std::string_view path);
     static std::string filename_change_ext(std::string_view path, std::string_view new_ext);
 
-    // Minimal Buffer API (buffer_create/load/save/read/write/seek/tell/delete/exists)
+    // Buffer API (buffer_create..buffer_decompress, sha1, crc32, async save/load)
     std::int32_t buffer_create(std::size_t size, int type, std::size_t alignment);
+    std::int32_t buffer_create_from_bytes(const std::uint8_t* bytes, std::size_t size, int type = 0, std::size_t alignment = 1);
     std::int32_t buffer_load(std::string_view filename);
+    bool buffer_load_ext(std::int32_t id, std::string_view filename, std::int64_t offset);
+    bool buffer_load_partial(std::int32_t id, std::string_view filename, std::int64_t src_offset, std::int64_t src_len, std::int64_t dest_offset);
     bool buffer_save(std::int32_t id, std::string_view filename) const;
+    bool buffer_save_ext(std::int32_t id, std::string_view filename, std::int64_t offset, std::int64_t size) const;
     void buffer_delete(std::int32_t id);
     [[nodiscard]] bool buffer_exists(std::int32_t id) const noexcept;
     [[nodiscard]] std::int64_t buffer_get_size(std::int32_t id) const noexcept;
+    [[nodiscard]] int buffer_get_type(std::int32_t id) const noexcept;
+    [[nodiscard]] std::int64_t buffer_get_alignment(std::int32_t id) const noexcept;
+    [[nodiscard]] std::int64_t buffer_get_used_size(std::int32_t id) const noexcept;
+    void buffer_set_used_size(std::int32_t id, std::int64_t used);
+    [[nodiscard]] void* buffer_get_address(std::int32_t id) noexcept;
+    [[nodiscard]] static int buffer_sizeof(int data_type) noexcept;
     void buffer_resize(std::int32_t id, std::size_t new_size);
     std::int64_t buffer_seek(std::int32_t id, int base, std::int64_t offset);
     [[nodiscard]] std::int64_t buffer_tell(std::int32_t id) const noexcept;
@@ -94,15 +104,36 @@ public:
     void buffer_fill(std::int32_t id, std::int64_t offset, int data_type, const RValue& val, std::int64_t size);
     std::string buffer_base64_encode(std::int32_t id, std::int64_t offset, std::int64_t size) const;
     std::int32_t buffer_base64_decode(std::string_view b64);
+    bool buffer_base64_decode_ext(std::int32_t id, std::string_view b64, std::int64_t offset);
     std::string buffer_md5(std::int32_t id, std::int64_t offset, std::int64_t size) const;
+    std::string buffer_sha1(std::int32_t id, std::int64_t offset, std::int64_t size) const;
+    std::uint32_t buffer_crc32(std::int32_t id, std::int64_t offset, std::int64_t size) const;
+    std::int32_t buffer_compress(std::int32_t id, std::int64_t offset, std::int64_t size);
+    std::int32_t buffer_decompress(std::int32_t id);
 
-    // Base64 & MD5 utilities
+    // Raw buffer byte access (for surface/vertex-buffer/audio/save interop)
+    [[nodiscard]] const std::vector<std::uint8_t>* buffer_raw_bytes(std::int32_t id) const noexcept;
+    [[nodiscard]] std::vector<std::uint8_t>* buffer_raw_bytes_mut(std::int32_t id) noexcept;
+    bool buffer_write_raw_bytes(std::int32_t id, std::size_t offset, const std::uint8_t* src, std::size_t len);
+
+    // Async save/load buffer groups
+    void buffer_async_group_begin(std::string_view groupname);
+    void buffer_async_group_option(std::string_view option, const RValue& val);
+    std::int32_t buffer_async_group_end(bool& out_status);
+    std::int32_t buffer_save_async(std::int32_t id, std::string_view filename, std::int64_t offset, std::int64_t size, bool& out_ok);
+    std::int32_t buffer_load_async(std::int32_t id, std::string_view filename, std::int64_t offset, std::int64_t size, bool& out_ok);
+
+    // Base64, MD5, SHA-1 utilities
     static std::string base64_encode_bytes(const std::uint8_t* data, std::size_t len);
     static std::vector<std::uint8_t> base64_decode_bytes(std::string_view b64);
     static std::string md5_bytes(const std::uint8_t* data, std::size_t len);
     static std::string md5_string_utf8(std::string_view str);
     static std::string md5_string_unicode(std::string_view str);
     [[nodiscard]] std::string md5_file(std::string_view filename) const;
+    static std::string sha1_bytes(const std::uint8_t* data, std::size_t len);
+    static std::string sha1_string_utf8(std::string_view str);
+    static std::string sha1_string_unicode(std::string_view str);
+    [[nodiscard]] std::string sha1_file(std::string_view filename) const;
 
 private:
     struct IniEntry {
@@ -130,6 +161,7 @@ private:
     struct BufferObj {
         std::vector<std::uint8_t> data;
         std::size_t pos = 0;
+        std::size_t used_size = 0;
         int type = 0; // 0=fixed, 1=grow, 2=wrap, 3=fast
         std::size_t alignment = 1;
         std::size_t alignment_offset = 0;
@@ -162,6 +194,10 @@ private:
 
     std::int32_t next_buffer_id_ = 0;
     std::unordered_map<std::int32_t, BufferObj> buffers_;
+    std::int32_t next_async_id_ = 1;
+    bool in_async_group_ = false;
+    std::string async_group_name_;
+    bool async_group_ok_ = true;
 };
 
 } // namespace gms

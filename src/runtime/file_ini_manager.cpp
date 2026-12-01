@@ -2,6 +2,14 @@
 
 #include "platform/vfs.h"
 
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
+#include <miniz.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <cctype>
@@ -672,11 +680,32 @@ std::int32_t FileIniManager::buffer_create(std::size_t size, int type, std::size
     return id;
 }
 
+std::int32_t FileIniManager::buffer_create_from_bytes(
+    const std::uint8_t* bytes, std::size_t size, int type, std::size_t alignment) {
+    if (size > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ||
+        alignment == 0u || alignment > 1024u) {
+        return -1;
+    }
+    BufferObj b{};
+    if (size > 0u) {
+        b.data.resize(size, 0u);
+        if (bytes != nullptr) std::memcpy(b.data.data(), bytes, size);
+    }
+    b.pos = 0;
+    b.used_size = size;
+    b.type = type;
+    b.alignment = std::bit_ceil(alignment & std::size_t{0x1ff});
+    const std::int32_t id = next_buffer_id_++;
+    buffers_[id] = std::move(b);
+    return id;
+}
+
 std::int32_t FileIniManager::buffer_load(std::string_view filename) {
     if (vfs_ == nullptr) return -1;
     auto bytes = vfs_->read_sandbox_file(filename);
     if (!bytes) return -1;
     BufferObj b{};
+    b.used_size = bytes.value().size();
     b.data = std::move(bytes.value());
     b.pos = 0;
     b.type = 0;
@@ -686,10 +715,39 @@ std::int32_t FileIniManager::buffer_load(std::string_view filename) {
     return id;
 }
 
+bool FileIniManager::buffer_load_ext(std::int32_t id, std::string_view filename, std::int64_t offset) {
+    if (vfs_ == nullptr || offset < 0) return false;
+    auto bytes = vfs_->read_sandbox_file(filename);
+    if (!bytes) return false;
+    return buffer_write_raw_bytes(id, static_cast<std::size_t>(offset), bytes.value().data(), bytes.value().size());
+}
+
+bool FileIniManager::buffer_load_partial(
+    std::int32_t id, std::string_view filename, std::int64_t src_offset, std::int64_t src_len, std::int64_t dest_offset) {
+    if (vfs_ == nullptr || src_offset < 0 || src_len < 0 || dest_offset < 0) return false;
+    auto bytes = vfs_->read_sandbox_file(filename);
+    if (!bytes) return false;
+    const std::size_t s0 = static_cast<std::size_t>(src_offset);
+    if (s0 >= bytes.value().size()) return false;
+    const std::size_t avail = bytes.value().size() - s0;
+    const std::size_t cnt = (src_len == 0) ? avail : std::min<std::size_t>(static_cast<std::size_t>(src_len), avail);
+    return buffer_write_raw_bytes(id, static_cast<std::size_t>(dest_offset), bytes.value().data() + s0, cnt);
+}
+
 bool FileIniManager::buffer_save(std::int32_t id, std::string_view filename) const {
     const auto it = buffers_.find(id);
     if (it == buffers_.end() || vfs_ == nullptr) return false;
     return static_cast<bool>(vfs_->write_save_file(filename, it->second.data));
+}
+
+bool FileIniManager::buffer_save_ext(std::int32_t id, std::string_view filename, std::int64_t offset, std::int64_t size) const {
+    const auto it = buffers_.find(id);
+    if (it == buffers_.end() || vfs_ == nullptr || offset < 0 || size < 0) return false;
+    const std::size_t s0 = static_cast<std::size_t>(offset);
+    if (s0 > it->second.data.size()) return false;
+    const std::size_t cnt = std::min<std::size_t>(static_cast<std::size_t>(size), it->second.data.size() - s0);
+    return static_cast<bool>(vfs_->write_save_file(
+        filename, std::span<const std::uint8_t>(it->second.data.data() + s0, cnt)));
 }
 
 void FileIniManager::buffer_delete(std::int32_t id) { buffers_.erase(id); }
@@ -698,6 +756,75 @@ bool FileIniManager::buffer_exists(std::int32_t id) const noexcept { return buff
 std::int64_t FileIniManager::buffer_get_size(std::int32_t id) const noexcept {
     const auto it = buffers_.find(id);
     return (it != buffers_.end()) ? static_cast<std::int64_t>(it->second.data.size()) : 0;
+}
+
+int FileIniManager::buffer_get_type(std::int32_t id) const noexcept {
+    const auto it = buffers_.find(id);
+    return (it != buffers_.end()) ? it->second.type : -1;
+}
+
+std::int64_t FileIniManager::buffer_get_alignment(std::int32_t id) const noexcept {
+    const auto it = buffers_.find(id);
+    return (it != buffers_.end()) ? static_cast<std::int64_t>(it->second.alignment) : 1;
+}
+
+std::int64_t FileIniManager::buffer_get_used_size(std::int32_t id) const noexcept {
+    const auto it = buffers_.find(id);
+    return (it != buffers_.end()) ? static_cast<std::int64_t>(it->second.used_size) : 0;
+}
+
+void FileIniManager::buffer_set_used_size(std::int32_t id, std::int64_t used) {
+    auto it = buffers_.find(id);
+    if (it == buffers_.end()) return;
+    it->second.used_size = static_cast<std::size_t>(
+        std::clamp<std::int64_t>(used, 0, static_cast<std::int64_t>(it->second.data.size())));
+}
+
+void* FileIniManager::buffer_get_address(std::int32_t id) noexcept {
+    auto it = buffers_.find(id);
+    return (it != buffers_.end() && !it->second.data.empty()) ? it->second.data.data() : nullptr;
+}
+
+int FileIniManager::buffer_sizeof(int data_type) noexcept {
+    switch (data_type) {
+        case 1: case 2: case 10: return 1; // u8, s8, bool
+        case 3: case 4: case 7:  return 2; // u16, s16, f16
+        case 5: case 6: case 8:  return 4; // u32, s32, f32
+        case 9: case 12:         return 8; // f64, u64
+        default: return 0;
+    }
+}
+
+const std::vector<std::uint8_t>* FileIniManager::buffer_raw_bytes(std::int32_t id) const noexcept {
+    const auto it = buffers_.find(id);
+    return (it != buffers_.end()) ? &it->second.data : nullptr;
+}
+
+std::vector<std::uint8_t>* FileIniManager::buffer_raw_bytes_mut(std::int32_t id) noexcept {
+    const auto it = buffers_.find(id);
+    return (it != buffers_.end()) ? &it->second.data : nullptr;
+}
+
+bool FileIniManager::buffer_write_raw_bytes(
+    std::int32_t id, std::size_t offset, const std::uint8_t* src, std::size_t len) {
+    auto it = buffers_.find(id);
+    if (it == buffers_.end()) return false;
+    BufferObj& b = it->second;
+    if (len == 0u) return true;
+    const std::size_t end = offset + len;
+    if (end > b.data.size()) {
+        if (b.type == 1) { // buffer_grow
+            b.data.resize(end, 0u);
+        } else {
+            if (offset >= b.data.size()) return false;
+            len = b.data.size() - offset;
+        }
+    }
+    if (src != nullptr && len > 0u) {
+        std::memcpy(b.data.data() + offset, src, len);
+    }
+    b.used_size = std::max(b.used_size, offset + len);
+    return true;
 }
 
 namespace {
@@ -763,6 +890,7 @@ void FileIniManager::buffer_resize(std::int32_t id, std::size_t new_size) {
     auto it = buffers_.find(id);
     if (it == buffers_.end() || new_size > kMaxBufferSize) return;
     it->second.data.resize(new_size, 0u);
+    if (it->second.used_size > new_size) it->second.used_size = new_size;
     if (it->second.pos >= new_size) {
         it->second.pos = 0;
         it->second.alignment_offset = 0;
@@ -877,6 +1005,7 @@ int FileIniManager::buffer_write(std::int32_t id, int data_type, const RValue& v
     }
     write_buffer_bytes(b.data, b.pos, bytes);
     b.pos = end;
+    b.used_size = std::max(b.used_size, std::min(end, b.data.size()));
     // The native u8/s8 fast path wraps at the beginning of the next operation.
     if (data_type != 1 && data_type != 2) b.wrap_cursor();
     return 0;
@@ -899,6 +1028,7 @@ void FileIniManager::buffer_poke(std::int32_t id, std::int64_t offset, int data_
     if (b.type == kBufferWrap) pos %= b.data.size();
     else if (pos >= b.data.size() || bytes.size() > b.data.size() - pos) return;
     write_buffer_bytes(b.data, pos, bytes);
+    b.used_size = std::max(b.used_size, std::min(pos + bytes.size(), b.data.size()));
 }
 
 void FileIniManager::buffer_copy(std::int32_t src_id, std::int64_t src_off, std::int64_t size, std::int32_t dst_id, std::int64_t dst_off) {
@@ -979,12 +1109,19 @@ std::string FileIniManager::buffer_base64_encode(std::int32_t id, std::int64_t o
 std::int32_t FileIniManager::buffer_base64_decode(std::string_view b64) {
     std::vector<std::uint8_t> raw = base64_decode_bytes(b64);
     BufferObj b{};
+    b.used_size = raw.size();
     b.data = std::move(raw);
     b.type = 0;
     b.alignment = 1;
     const std::int32_t id = next_buffer_id_++;
     buffers_[id] = std::move(b);
     return id;
+}
+
+bool FileIniManager::buffer_base64_decode_ext(std::int32_t id, std::string_view b64, std::int64_t offset) {
+    if (offset < 0) return false;
+    std::vector<std::uint8_t> raw = base64_decode_bytes(b64);
+    return buffer_write_raw_bytes(id, static_cast<std::size_t>(offset), raw.data(), raw.size());
 }
 
 std::string FileIniManager::buffer_md5(std::int32_t id, std::int64_t offset, std::int64_t size) const {
@@ -994,6 +1131,98 @@ std::string FileIniManager::buffer_md5(std::int32_t id, std::int64_t offset, std
     if (s0 >= it->second.data.size()) return {};
     const std::size_t cnt = std::min<std::size_t>(static_cast<std::size_t>(size), it->second.data.size() - s0);
     return md5_bytes(it->second.data.data() + s0, cnt);
+}
+
+std::string FileIniManager::buffer_sha1(std::int32_t id, std::int64_t offset, std::int64_t size) const {
+    const auto it = buffers_.find(id);
+    if (it == buffers_.end() || offset < 0 || size <= 0) return {};
+    const std::size_t s0 = static_cast<std::size_t>(offset);
+    if (s0 >= it->second.data.size()) return {};
+    const std::size_t cnt = std::min<std::size_t>(static_cast<std::size_t>(size), it->second.data.size() - s0);
+    return sha1_bytes(it->second.data.data() + s0, cnt);
+}
+
+std::uint32_t FileIniManager::buffer_crc32(std::int32_t id, std::int64_t offset, std::int64_t size) const {
+    const auto it = buffers_.find(id);
+    if (it == buffers_.end() || offset < 0 || size <= 0) return 0u;
+    const std::size_t s0 = static_cast<std::size_t>(offset);
+    if (s0 >= it->second.data.size()) return 0u;
+    const std::size_t cnt = std::min<std::size_t>(static_cast<std::size_t>(size), it->second.data.size() - s0);
+    return static_cast<std::uint32_t>(mz_crc32(MZ_CRC32_INIT, it->second.data.data() + s0, cnt));
+}
+
+std::int32_t FileIniManager::buffer_compress(std::int32_t id, std::int64_t offset, std::int64_t size) {
+    const auto it = buffers_.find(id);
+    if (it == buffers_.end() || offset < 0 || size < 0) return -1;
+    const std::size_t s0 = static_cast<std::size_t>(offset);
+    if (s0 > it->second.data.size()) return -1;
+    const std::size_t cnt = std::min<std::size_t>(static_cast<std::size_t>(size), it->second.data.size() - s0);
+    mz_ulong dst_len = mz_compressBound(static_cast<mz_ulong>(cnt));
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(dst_len));
+    const int rc = mz_compress2(
+        out.data(), &dst_len,
+        it->second.data.data() + s0, static_cast<mz_ulong>(cnt),
+        MZ_DEFAULT_COMPRESSION);
+    if (rc != MZ_OK) return -1;
+    out.resize(static_cast<std::size_t>(dst_len));
+    return buffer_create_from_bytes(out.data(), out.size(), 0, 1);
+}
+
+std::int32_t FileIniManager::buffer_decompress(std::int32_t id) {
+    const auto it = buffers_.find(id);
+    if (it == buffers_.end() || it->second.data.empty()) return -1;
+    const std::uint8_t* src = it->second.data.data();
+    const mz_ulong src_len = static_cast<mz_ulong>(it->second.data.size());
+    std::size_t cap = std::max<std::size_t>(256u, it->second.data.size() * 4u);
+    std::vector<std::uint8_t> out;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        out.resize(cap);
+        mz_ulong dst_len = static_cast<mz_ulong>(cap);
+        const int rc = mz_uncompress(out.data(), &dst_len, src, src_len);
+        if (rc == MZ_OK) {
+            out.resize(static_cast<std::size_t>(dst_len));
+            return buffer_create_from_bytes(out.data(), out.size(), 0, 1);
+        }
+        if (rc != MZ_BUF_ERROR || cap >= (256u * 1024u * 1024u)) {
+            return -1;
+        }
+        cap *= 2u;
+    }
+    return -1;
+}
+
+void FileIniManager::buffer_async_group_begin(std::string_view groupname) {
+    in_async_group_ = true;
+    async_group_name_ = std::string(groupname);
+    async_group_ok_ = true;
+}
+
+void FileIniManager::buffer_async_group_option(std::string_view, const RValue&) {}
+
+std::int32_t FileIniManager::buffer_async_group_end(bool& out_status) {
+    in_async_group_ = false;
+    out_status = async_group_ok_;
+    return next_async_id_++;
+}
+
+std::int32_t FileIniManager::buffer_save_async(
+    std::int32_t id, std::string_view filename, std::int64_t offset, std::int64_t size, bool& out_ok) {
+    const bool ok = (size <= 0 && offset == 0)
+        ? buffer_save(id, filename)
+        : buffer_save_ext(id, filename, offset, size);
+    if (in_async_group_) async_group_ok_ = async_group_ok_ && ok;
+    out_ok = ok;
+    return in_async_group_ ? 0 : next_async_id_++;
+}
+
+std::int32_t FileIniManager::buffer_load_async(
+    std::int32_t id, std::string_view filename, std::int64_t offset, std::int64_t size, bool& out_ok) {
+    const bool ok = (size > 0)
+        ? buffer_load_partial(id, filename, 0, size, offset)
+        : buffer_load_ext(id, filename, offset);
+    if (in_async_group_) async_group_ok_ = async_group_ok_ && ok;
+    out_ok = ok;
+    return in_async_group_ ? 0 : next_async_id_++;
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,6 +1298,86 @@ std::string FileIniManager::md5_file(std::string_view filename) const {
     auto bytes = vfs_->read_sandbox_file(filename);
     if (!bytes) return {};
     return md5_bytes(bytes.value().data(), bytes.value().size());
+}
+
+namespace {
+
+inline std::uint32_t sha1_rotl(std::uint32_t x, std::uint32_t n) noexcept {
+    return (x << n) | (x >> (32u - n));
+}
+
+} // namespace
+
+std::string FileIniManager::sha1_bytes(const std::uint8_t* data, std::size_t len) {
+    std::uint32_t h0 = 0x67452301u;
+    std::uint32_t h1 = 0xEFCDAB89u;
+    std::uint32_t h2 = 0x98BADCFEu;
+    std::uint32_t h3 = 0x10325476u;
+    std::uint32_t h4 = 0xC3D2E1F0u;
+
+    const std::uint64_t bit_len = static_cast<std::uint64_t>(len) * 8u;
+    std::vector<std::uint8_t> msg;
+    msg.reserve(((len + 9u + 63u) / 64u) * 64u);
+    if (data != nullptr && len > 0u) {
+        msg.insert(msg.end(), data, data + len);
+    }
+    msg.push_back(0x80u);
+    while ((msg.size() % 64u) != 56u) {
+        msg.push_back(0u);
+    }
+    for (int i = 7; i >= 0; --i) {
+        msg.push_back(static_cast<std::uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+    }
+
+    for (std::size_t chunk = 0; chunk < msg.size(); chunk += 64u) {
+        std::uint32_t w[80]{};
+        for (int i = 0; i < 16; ++i) {
+            const std::size_t o = chunk + static_cast<std::size_t>(i) * 4u;
+            w[i] = (static_cast<std::uint32_t>(msg[o]) << 24u) |
+                   (static_cast<std::uint32_t>(msg[o + 1u]) << 16u) |
+                   (static_cast<std::uint32_t>(msg[o + 2u]) << 8u) |
+                   static_cast<std::uint32_t>(msg[o + 3u]);
+        }
+        for (int i = 16; i < 80; ++i) {
+            w[i] = sha1_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1u);
+        }
+        std::uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; ++i) {
+            std::uint32_t f = 0, k = 0;
+            if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+            const std::uint32_t temp = sha1_rotl(a, 5u) + f + e + k + w[i];
+            e = d; d = c; c = sha1_rotl(b, 30u); b = a; a = temp;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+
+    char hex[41]{};
+    std::snprintf(hex, sizeof(hex), "%08x%08x%08x%08x%08x", h0, h1, h2, h3, h4);
+    return std::string(hex, 40u);
+}
+
+std::string FileIniManager::sha1_string_utf8(std::string_view str) {
+    return sha1_bytes(reinterpret_cast<const std::uint8_t*>(str.data()), str.size());
+}
+
+std::string FileIniManager::sha1_string_unicode(std::string_view str) {
+    std::vector<std::uint8_t> utf16;
+    utf16.reserve(str.size() * 2u);
+    for (char c : str) {
+        utf16.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(c)));
+        utf16.push_back(0u);
+    }
+    return sha1_bytes(utf16.data(), utf16.size());
+}
+
+std::string FileIniManager::sha1_file(std::string_view filename) const {
+    if (vfs_ == nullptr) return {};
+    auto bytes = vfs_->read_sandbox_file(filename);
+    if (!bytes) return {};
+    return sha1_bytes(bytes.value().data(), bytes.value().size());
 }
 
 } // namespace gms

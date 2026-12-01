@@ -1677,10 +1677,13 @@ RValue bi_action_set_alarm(Vm& vm, YYObjectBase* self, YYObjectBase*, const RVal
     GameRuntime* rt = get_rt(vm);
     InstanceObject* inst = as_inst(self);
     if (inst != nullptr && argc >= 2u) {
-        const std::int32_t slot = std::clamp(args[1].as_int32(), 0, 11);
-        const double val = args[0].as_real();
-        inst->alarm[static_cast<std::size_t>(slot)] =
-            (rt != nullptr && rt->action_relative()) ? (inst->alarm[static_cast<std::size_t>(slot)] + val) : val;
+        const std::int32_t slot = args[1].as_int32();
+        if (slot >= 0 && slot < InstanceObject::kAlarmCount) {
+            auto& timer = inst->alarm[static_cast<std::size_t>(slot)];
+            const auto increment = args[0].as_int32();
+            timer = (rt && rt->action_relative() && timer >= 0)
+                ? static_cast<std::int32_t>(static_cast<std::int64_t>(timer) + increment) : increment;
+        }
     }
     return RValue::make_undefined();
 }

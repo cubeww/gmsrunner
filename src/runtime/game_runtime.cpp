@@ -6,6 +6,7 @@
 #include "runtime/builtins_2d.h"
 #include "runtime/builtins_dnd.h"
 #include "runtime/builtins_phase4.h"
+#include "runtime/builtins_phase5.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +19,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-constexpr std::int32_t kEvAlarm = 2;
 constexpr std::int32_t kEvStep = 3;
 constexpr std::int32_t kEvKeyboard = 5;
 constexpr std::int32_t kEvMouse = 6;
@@ -113,11 +113,28 @@ Status GameRuntime::init(
     particles_.clear_all();
     d3d_models_.clear_all();
 
+    // Initialize Phase 5 subsystems
+    vertex_buffers_.clear_all();
+    vertex_buffers_.set_on_buffer_deleted([this](std::int32_t vb_id) {
+        if (renderer_ != nullptr) renderer_->release_vertex_buffer(vb_id);
+    });
+    cameras_.clear_all();
+    layers_.clear_all();
+    time_sources_.clear_all();
+    tags_.init(data);
+    pending_async_events_.clear();
+    timezone_mode_ = 0;
+
     vm_.set_user_data(this);
     vm_.set_sprite_lookup_hook(&GameRuntime::sprite_lookup_trampoline);
     vm_.set_extra_builtin_hooks(nullptr, nullptr);
     vm_.set_room_loaded_callback([this](std::int32_t room_idx) { on_room_loaded(room_idx); });
-    if (!data.profile.is_gms2) {
+    if (data.profile.is_gms2) {
+        vm_.set_instance_layer_callbacks(
+            [this](InstanceObject& inst, bool placed) { return layers_.bind_instance(inst, placed); },
+            [this](InstanceObject& inst, double depth) { layers_.update_instance_depth(inst, depth); },
+            [this](std::int32_t id) { layers_.remove_instance_from_layers(id); });
+    } else {
         vm_.set_persistent_room_callbacks(
             [this](std::int32_t id, std::vector<InstanceHandle> residents) {
                 SavedRoom room = capture_room();
@@ -134,6 +151,14 @@ Status GameRuntime::init(
     vm_.set_gc_roots_callback([this](GcHeap::GcRoots& roots) {
         ds_.gather_gc_roots(roots);
         timelines_.gather_gc_roots(roots);
+        cameras_.gather_gc_roots(roots);
+        layers_.gather_gc_roots(roots);
+        if (layer_script_instance_) roots.objects.push_back(layer_script_instance_.get());
+        for (const auto& [id, manager] : inactive_layers_) manager.gather_gc_roots(roots);
+        time_sources_.gather_gc_roots(roots);
+        for (const auto& ev : pending_async_events_) {
+            for (const auto& [k, v] : ev.entries) roots.values.push_back(&v);
+        }
         for (const auto& [id, room] : suspended_rooms_) {
             for (const auto& inst : room.instances) roots.objects.push_back(inst.get());
         }
@@ -143,6 +168,7 @@ Status GameRuntime::init(
     register_2d_builtins(*this);
     register_phase4_builtins(*this);
     register_dnd_builtins(*this);
+    register_phase5_builtins(*this);
 
     if (const Status s = audio_.init(data, !config.headless && config.enable_audio_device, vfs_); !s) {
         log_warn("runtime", s.error().message);
@@ -163,9 +189,18 @@ Status GameRuntime::init(
 void GameRuntime::shutdown() {
     vm_.set_gc_roots_callback({});
     vm_.set_persistent_room_callbacks({}, {});
+    vm_.set_instance_layer_callbacks({}, {}, {});
     pending_game_load_.reset();
     suspended_rooms_.clear();
-    static_layers_.clear();
+    inactive_layers_.clear();
+    layer_target_room_ = -1;
+    layer_script_instance_.reset();
+    pending_async_events_.clear();
+    time_sources_.clear_all();
+    layers_.clear_all();
+    cameras_.clear_all();
+    tags_.clear();
+    vertex_buffers_.clear_all();
     room_overrides_.clear();
     room_tiles_.clear();
     tile_id_to_slot_.clear();
@@ -192,9 +227,15 @@ Status GameRuntime::start_game() {
         return Error::make(ErrorCode::InvalidFormat, "GameRuntime not initialized");
     }
     input_.clear_all();
+    layers_.clear_all();
     action_relative_ = false;
     pending_game_load_.reset();
     suspended_rooms_.clear();
+    inactive_layers_.clear();
+    layer_target_room_ = -1;
+    layer_script_instance_.reset();
+    pending_async_events_.clear();
+    time_sources_.clear_all();
     reset_dnd_particles();
     legacy_load_name_.clear();
     game_display_ = {};
@@ -284,6 +325,13 @@ void GameRuntime::on_room_loaded(std::int32_t room_index) {
             bg_color_ = ov.bg_color & 0x00FFFFFFu;
             bg_show_color_ = ov.bg_show_color;
         }
+        if (ov.has_dims) {
+            vm_.set_room_width(ov.width);
+            vm_.set_room_height(ov.height);
+        }
+        if (ov.has_persistent) {
+            vm_.set_room_persistent(ov.persistent);
+        }
     }
 
     if (!room.caption.empty()) {
@@ -292,18 +340,33 @@ void GameRuntime::on_room_loaded(std::int32_t room_index) {
         set_room_caption(data_->gen8.display_name);
     }
 
-    // Pre-sort static GMS2 layers once on room load
-    static_layers_.clear();
-    std::size_t order = 0;
-    for (const RoomLayer& layer : room.layers) {
-        if (layer.visible && layer.type != RoomLayerType::Instance && layer.type != RoomLayerType::Path) {
-            static_layers_.push_back(StaticDrawItem{static_cast<double>(layer.depth), order++, &layer});
+    // Initialize GMS2 cameras for views[0..7]
+    cameras_.on_room_loaded(room_index, views_);
+    for (int i = 0; i < 8; ++i) {
+        cameras_.sync_camera_to_view(i, views_[static_cast<std::size_t>(i)]);
+    }
+
+    if (data_->profile.is_gms2) {
+        LayerManager previous = std::move(layers_);
+        if (auto stored = inactive_layers_.extract(room_index); !stored.empty()) {
+            layers_ = std::move(stored.mapped());
+        } else {
+            layers_.load_from_room(*data_, room_index);
+        }
+        layers_.set_tilemap_global_mask(previous.tilemap_global_mask());
+        layers_.set_force_draw_depth(previous.is_draw_depth_forced(), previous.forced_depth());
+        for (const auto& inst : vm_.instances()) {
+            if (!inst || inst->destroyed) continue;
+            const auto* old = previous.get_layer(inst->layer_id);
+            inst->layer_id = layers_.get_instance_layer(inst->instance_id);
+            if (inst->layer_id < 0 && old && !old->managed) {
+                inst->layer_id = layers_.layer_get_id(old->name);
+                if (inst->layer_id < 0) inst->layer_id = layers_.layer_create(inst->depth, old->name);
+            }
+            layers_.bind_instance(*inst, false);
+            vm_.set_instance_depth(inst.get(), inst->depth);
         }
     }
-    std::stable_sort(static_layers_.begin(), static_layers_.end(), [](const StaticDrawItem& a, const StaticDrawItem& b) {
-        if (a.depth != b.depth) return a.depth > b.depth;
-        return a.order < b.order;
-    });
 
     // Populate mutable GMS1 room tile list
     room_tiles_.clear();
@@ -315,6 +378,38 @@ void GameRuntime::on_room_loaded(std::int32_t room_index) {
         tile_id_to_slot_[tid] = room_tiles_.size();
         room_tiles_.push_back(RuntimeTile{tid, rt, true, true});
     }
+}
+
+LayerManager& GameRuntime::target_layers() {
+    if (layer_target_room_ < 0 || layer_target_room_ == vm_.current_room() ||
+        static_cast<std::size_t>(layer_target_room_) >= data_->rooms.size()) return layers_;
+    auto [it, created] = inactive_layers_.try_emplace(layer_target_room_);
+    if (created) it->second.load_from_room(*data_, layer_target_room_);
+    return it->second;
+}
+
+void GameRuntime::destroy_layer_contents(LayerManager& manager, std::int32_t lid, bool remove_layer) {
+    // Destroy/Clean Up can remove a sibling, move it, or create another instance on this layer.
+    do {
+        for (auto eid : manager.layer_get_all_elements(lid)) {
+            const auto* el = manager.get_element(eid);
+            if (!el || el->layer_id != lid) continue;
+            if (el->type == LayerElementType::Instance) {
+                if (&manager == &layers_) {
+                    if (auto* inst = vm_.find_instance_by_id(el->instance_id)) {
+                        (void)vm_.destroy_instance(inst, true);
+                    }
+                }
+                manager.element_destroy(eid);
+            } else if (remove_layer) {
+                manager.element_destroy(eid);
+            }
+        }
+        if (!remove_layer) return;
+        const auto* layer = manager.get_layer(lid);
+        if (!layer || layer->element_ids.empty()) break;
+    } while (true);
+    manager.layer_destroy(lid);
 }
 
 void GameRuntime::set_room_caption(std::string cap) {
@@ -540,6 +635,7 @@ void GameRuntime::room_set_view(std::int32_t room_id, int vind, const ActiveView
     ov.views[static_cast<std::size_t>(vind)] = v;
     if (room_id == vm_.current_room()) {
         views_[static_cast<std::size_t>(vind)] = v;
+        cameras_.sync_view_to_camera(vind, v);
     }
 }
 
@@ -562,6 +658,117 @@ void GameRuntime::room_set_background_colour(std::int32_t room_id, std::uint32_t
         bg_color_ = ov.bg_color;
         bg_show_color_ = show;
     }
+}
+
+void GameRuntime::room_set_viewport(std::int32_t room_id, int vind, bool vis, double x, double y, double w, double h) {
+    if (vind < 0 || vind >= 8) return;
+    RoomOverride& ov = room_overrides_[room_id];
+    const std::size_t idx = static_cast<std::size_t>(vind);
+    if (!ov.has_view[idx]) {
+        if (room_id == vm_.current_room()) {
+            ov.views[idx] = views_[idx];
+        } else if (data_ && room_id >= 0 && static_cast<std::size_t>(room_id) < data_->rooms.size() &&
+                   idx < data_->rooms[static_cast<std::size_t>(room_id)].views.size()) {
+            const RoomView& rv = data_->rooms[static_cast<std::size_t>(room_id)].views[idx];
+            ov.views[idx].view_x = rv.view_x;
+            ov.views[idx].view_y = rv.view_y;
+            ov.views[idx].view_w = rv.view_w;
+            ov.views[idx].view_h = rv.view_h;
+            ov.views[idx].hborder = rv.border_x;
+            ov.views[idx].vborder = rv.border_y;
+            ov.views[idx].hspeed = rv.speed_x;
+            ov.views[idx].vspeed = rv.speed_y;
+            ov.views[idx].follow_object = rv.object_id;
+        }
+        ov.has_view[idx] = true;
+    }
+    ov.views[idx].visible = vis;
+    ov.views[idx].port_x = x;
+    ov.views[idx].port_y = y;
+    ov.views[idx].port_w = w;
+    ov.views[idx].port_h = h;
+    if (room_id == vm_.current_room()) {
+        views_[idx].visible = vis;
+        views_[idx].port_x = x;
+        views_[idx].port_y = y;
+        views_[idx].port_w = w;
+        views_[idx].port_h = h;
+    }
+}
+
+bool GameRuntime::room_get_viewport(
+    std::int32_t room_id, int vind, bool& out_vis, double& out_x, double& out_y, double& out_w, double& out_h) const noexcept {
+    if (vind < 0 || vind >= 8) return false;
+    const std::size_t idx = static_cast<std::size_t>(vind);
+    if (room_id == vm_.current_room()) {
+        const ActiveView& av = views_[idx];
+        out_vis = av.visible; out_x = av.port_x; out_y = av.port_y; out_w = av.port_w; out_h = av.port_h;
+        return true;
+    }
+    if (const auto it = room_overrides_.find(room_id); it != room_overrides_.end() && it->second.has_view[idx]) {
+        const ActiveView& av = it->second.views[idx];
+        out_vis = av.visible; out_x = av.port_x; out_y = av.port_y; out_w = av.port_w; out_h = av.port_h;
+        return true;
+    }
+    if (data_ && room_id >= 0 && static_cast<std::size_t>(room_id) < data_->rooms.size() &&
+        idx < data_->rooms[static_cast<std::size_t>(room_id)].views.size()) {
+        const RoomView& rv = data_->rooms[static_cast<std::size_t>(room_id)].views[idx];
+        out_vis = rv.enabled; out_x = rv.port_x; out_y = rv.port_y; out_w = rv.port_w; out_h = rv.port_h;
+        return true;
+    }
+    return false;
+}
+
+void GameRuntime::room_set_dimensions(std::int32_t room_id, double w, double h) {
+    RoomOverride& ov = room_overrides_[room_id];
+    ov.has_dims = true;
+    ov.width = w;
+    ov.height = h;
+    if (room_id == vm_.current_room()) {
+        vm_.set_room_width(w);
+        vm_.set_room_height(h);
+    }
+}
+
+void GameRuntime::room_set_persistent_flag(std::int32_t room_id, bool persistent) {
+    RoomOverride& ov = room_overrides_[room_id];
+    ov.has_persistent = true;
+    ov.persistent = persistent;
+    if (room_id == vm_.current_room()) {
+        vm_.set_room_persistent(persistent);
+    }
+}
+
+void GameRuntime::queue_async_event(std::int32_t ev_subtype, std::vector<std::pair<std::string, RValue>> entries) {
+    pending_async_events_.push_back(PendingAsyncEvent{ev_subtype, std::move(entries)});
+}
+
+Status GameRuntime::dispatch_async_events() {
+    if (pending_async_events_.empty()) return Status::ok_result();
+    auto queue = std::move(pending_async_events_);
+    pending_async_events_.clear();
+    constexpr std::int32_t kEvAsync = 7;
+    for (const PendingAsyncEvent& ev : queue) {
+        const std::int32_t map_id = ds_.map_create();
+        for (const auto& [k, v] : ev.entries) {
+            ds_.map_set(map_id, RValue::make_string(k), v);
+        }
+        const std::int32_t prev_async = async_load_;
+        async_load_ = map_id;
+        const Status s = vm_.perform_event_all(kEvAsync, ev.subtype);
+        async_load_ = prev_async;
+        ds_.map_destroy(map_id);
+        if (!s) return s;
+        if (vm_.finish_event_phase()) return Status::ok_result();
+    }
+    return Status::ok_result();
+}
+
+void GameRuntime::invoke_optional_callback(const RValue& fn, YYObjectBase* self) {
+    if (fn.is_undefined() || fn.is_nullish()) return;
+    if (fn.is_numeric() && fn.as_int32() < 0) return;
+    if (!self) self = &vm_.global_scope();
+    (void)vm_.call_value(fn, self, self, nullptr, 0u);
 }
 
 void GameRuntime::compute_app_surface_size(int& out_w, int& out_h) const noexcept {
@@ -813,9 +1020,25 @@ void GameRuntime::update_views() {
     const double rw = vm_.room_width();
     const double rh = vm_.room_height();
 
-    for (ActiveView& v : views_) {
-        if (!v.visible || v.follow_object < 0) continue;
-        InstanceObject* target = vm_.find_first_instance_of(v.follow_object);
+    for (int vi = 0; vi < 8; ++vi) {
+        ActiveView& v = views_[static_cast<std::size_t>(vi)];
+        if (!v.visible) continue;
+        cameras_.sync_camera_to_view(vi, v);
+
+        const std::int32_t cid = cameras_.view_camera(vi);
+        if (const Camera* cam = cameras_.get(cid); cam != nullptr &&
+            !cam->update_script.is_undefined() && !(cam->update_script.is_numeric() && cam->update_script.as_int32() < 0)) {
+            const RValue fn = cam->update_script;
+            cameras_.set_active_camera(cid);
+            invoke_optional_callback(fn);
+            cameras_.sync_camera_to_view(vi, v);
+            continue;
+        }
+
+        if (v.follow_object < 0) continue;
+        InstanceObject* target = (v.follow_object >= 100000)
+            ? vm_.find_instance_by_id(v.follow_object)
+            : vm_.find_first_instance_of(v.follow_object);
         if (target == nullptr) continue;
 
         double dest_x = v.view_x;
@@ -832,6 +1055,8 @@ void GameRuntime::update_views() {
         else v.view_x = dest_x;
         if (v.vspeed >= 0.0) v.view_y += std::clamp(dest_y - v.view_y, -v.vspeed, v.vspeed);
         else v.view_y = dest_y;
+
+        cameras_.sync_view_to_camera(vi, v);
     }
 }
 
@@ -895,6 +1120,11 @@ Status GameRuntime::run_step_events() {
         }
     }
 
+    // 0. Drain pending Async events & tick GMS 2022+ Time Sources
+    if (const Status s = dispatch_async_events(); !s) return s;
+    time_sources_.step(vm_, last_dt_seconds_, target_fps());
+    if (vm_.finish_event_phase()) return Status::ok_result();
+
     // 1. Begin Step
     if (const Status s = vm_.perform_event_all(kEvStep, kEvStepBegin); !s) return s;
     if (vm_.finish_event_phase()) return Status::ok_result();
@@ -914,27 +1144,7 @@ Status GameRuntime::run_step_events() {
     if (vm_.finish_event_phase()) return Status::ok_result();
 
     // 2.5 Alarms
-    {
-        const std::uint64_t cutoff = vm_.advance_create_counter();
-        const std::size_t count = vm_.instances().size();
-        for (std::size_t i = 0; i < count && i < vm_.instances().size(); ++i) {
-            InstanceObject* inst = vm_.instances()[i].get();
-            if (inst == nullptr || !inst->active || inst->destroyed || inst->create_counter > cutoff) continue;
-            for (std::size_t a = 0; a < inst->alarm.size(); ++a) {
-                if (inst->alarm[a] >= 0.0) {
-                    inst->alarm[a] -= 1.0;
-                    if (inst->alarm[a] <= 0.0) {
-                        inst->alarm[a] = -1.0;
-                        if (const Status s = vm_.perform_event_on_instance(
-                                inst, inst, kEvAlarm, static_cast<std::int32_t>(a)); !s) {
-                            return s;
-                        }
-                        if (inst->destroyed) break;
-                    }
-                }
-            }
-        }
-    }
+    if (const Status s = vm_.dispatch_alarms(); !s) return s;
     if (vm_.finish_event_phase()) return Status::ok_result();
 
     // 3. Keyboard & Mouse events
@@ -1052,8 +1262,11 @@ Status GameRuntime::run_step_events() {
     }
     if (vm_.finish_event_phase()) return Status::ok_result();
 
-    // 9. Particles, Views, Backgrounds
+    // 9. Particles, Layers, Views, Backgrounds
     particles_.step_all_auto(rng_);
+    if (data_ != nullptr) {
+        layers_.step(*data_, assets_, last_dt_seconds_, target_fps());
+    }
     update_views();
     update_backgrounds();
     if (config_.headless || !renderer_ || !game_display_.draw_automatic) {
@@ -1080,90 +1293,6 @@ void GameRuntime::draw_instance_self(const InstanceObject& inst) {
         static_cast<float>(inst.image_alpha));
 }
 
-void GameRuntime::render_gms2_layer(const RoomLayer& layer, float vx, float vy, float vw, float vh) {
-    if (!layer.visible || renderer_ == nullptr) return;
-    switch (layer.type) {
-        case RoomLayerType::Background: {
-            const float alpha = static_cast<float>((layer.bg_color >> 24u) & 0xFFu) / 255.0f;
-            const std::uint32_t bgr = layer.bg_color & 0x00FFFFFFu;
-            if (layer.bg_sprite_index >= 0) {
-                if (layer.bg_stretch) {
-                    renderer_->draw_sprite_stretched(layer.bg_sprite_index, static_cast<std::int32_t>(layer.bg_first_frame),
-                                                     vx, vy, vw, vh, bgr, alpha);
-                } else if (layer.bg_h_tiled || layer.bg_v_tiled) {
-                    renderer_->draw_sprite_tiled(layer.bg_sprite_index, static_cast<std::int32_t>(layer.bg_first_frame),
-                                                 layer.x_offset, layer.y_offset, 1.0f, 1.0f, bgr, alpha, vx, vy, vw, vh);
-                } else {
-                    renderer_->draw_sprite(layer.bg_sprite_index, static_cast<std::int32_t>(layer.bg_first_frame),
-                                           layer.x_offset, layer.y_offset, 1.0f, 1.0f, 0.0f, bgr, alpha);
-                }
-            } else {
-                renderer_->draw_rectangle(vx, vy, vx + vw, vy + vh, false, bgr, bgr, bgr, bgr, alpha);
-            }
-            break;
-        }
-        case RoomLayerType::Asset: {
-            for (const RoomTile& rt : layer.asset_tiles) renderer_->draw_room_tile(rt);
-            for (const LayerSpriteAsset& ls : layer.asset_sprites) {
-                const float alpha = static_cast<float>((ls.color >> 24u) & 0xFFu) / 255.0f;
-                renderer_->draw_sprite(ls.sprite_index, static_cast<std::int32_t>(ls.frame_index),
-                                       static_cast<float>(ls.x) + layer.x_offset,
-                                       static_cast<float>(ls.y) + layer.y_offset,
-                                       ls.scale_x, ls.scale_y, ls.rotation, ls.color & 0x00FFFFFFu, alpha);
-            }
-            break;
-        }
-        case RoomLayerType::Tile: {
-            if (layer.tile_background_id < 0 || static_cast<std::size_t>(layer.tile_background_id) >= data_->backgrounds.size()) break;
-            const BackgroundAsset& bg = data_->backgrounds[static_cast<std::size_t>(layer.tile_background_id)];
-            if (bg.tile_width == 0u || bg.tile_height == 0u || bg.tile_columns == 0u ||
-                layer.tile_map_width == 0u || layer.tile_map_height == 0u || vw <= 0.0f || vh <= 0.0f) break;
-
-            const double tw = static_cast<double>(bg.tile_width);
-            const double th = static_cast<double>(bg.tile_height);
-            const double left = static_cast<double>(vx) - static_cast<double>(layer.x_offset);
-            const double right = static_cast<double>(vx + vw) - static_cast<double>(layer.x_offset);
-            const double top = static_cast<double>(vy) - static_cast<double>(layer.y_offset);
-            const double bottom = static_cast<double>(vy + vh) - static_cast<double>(layer.y_offset);
-
-            const std::int64_t map_w = static_cast<std::int64_t>(layer.tile_map_width);
-            const std::int64_t map_h = static_cast<std::int64_t>(layer.tile_map_height);
-            const std::int64_t min_tx = std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor(left / tw)), 0, map_w);
-            const std::int64_t max_tx = std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor((right + tw) / tw)), 0, map_w);
-            const std::int64_t min_ty = std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor(top / th)), 0, map_h);
-            const std::int64_t max_ty = std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor((bottom + th) / th)), 0, map_h);
-            if (min_tx >= max_tx || min_ty >= max_ty) break;
-
-            const std::int32_t x_off_i = static_cast<std::int32_t>(layer.x_offset);
-            const std::int32_t y_off_i = static_cast<std::int32_t>(layer.y_offset);
-            for (std::uint32_t ty = static_cast<std::uint32_t>(min_ty); ty < static_cast<std::uint32_t>(max_ty); ++ty) {
-                const std::size_t row_base = static_cast<std::size_t>(ty) * layer.tile_map_width;
-                if (row_base >= layer.tile_data.size()) break;
-                for (std::uint32_t tx = static_cast<std::uint32_t>(min_tx); tx < static_cast<std::uint32_t>(max_tx); ++tx) {
-                    const std::size_t idx = row_base + tx;
-                    if (idx >= layer.tile_data.size()) break;
-                    const std::uint32_t tile_id = layer.tile_data[idx] & 0x0007FFFFu;
-                    if (tile_id == 0u) continue;
-                    const std::uint32_t col = tile_id % bg.tile_columns;
-                    const std::uint32_t row = tile_id / bg.tile_columns;
-                    RoomTile rt{};
-                    rt.asset_id = layer.tile_background_id;
-                    rt.x = static_cast<std::int32_t>(tx * bg.tile_width) + x_off_i;
-                    rt.y = static_cast<std::int32_t>(ty * bg.tile_height) + y_off_i;
-                    rt.src_x = static_cast<std::int32_t>(bg.border_x + col * (bg.tile_width + 2u * bg.border_x));
-                    rt.src_y = static_cast<std::int32_t>(bg.border_y + row * (bg.tile_height + 2u * bg.border_y));
-                    rt.width = static_cast<std::int32_t>(bg.tile_width);
-                    rt.height = static_cast<std::int32_t>(bg.tile_height);
-                    rt.scale_x = 1.0f; rt.scale_y = 1.0f; rt.color = 0xFFFFFFFFu;
-                    renderer_->draw_room_tile(rt);
-                }
-            }
-            break;
-        }
-        default: break;
-    }
-}
-
 void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
     if (renderer_ == nullptr || data_ == nullptr) return;
 
@@ -1187,18 +1316,19 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
     // 3. Draw Begin
     (void)vm_.perform_event_all(kEvDraw, kEvDrawBegin);
 
-    // 4. Depth-sorted merge of static layers, mutable legacy tiles, particle systems, and instances
+    // 4. Depth-sorted merge of mutable GMS2 layers, legacy tiles, particle systems, and instances
     enum class DrawKind { Layer, Tile, ParticleSystem };
     struct AuxDrawItem {
         double depth = 0.0;
         DrawKind kind;
         std::int32_t id = -1;
-        const RoomLayer* layer = nullptr;
     };
     std::vector<AuxDrawItem> aux;
-    aux.reserve(static_layers_.size() + room_tiles_.size() + 8u);
-    for (const StaticDrawItem& sl : static_layers_) {
-        aux.push_back(AuxDrawItem{sl.depth, DrawKind::Layer, -1, sl.layer});
+    aux.reserve(layers_.layers().size() + room_tiles_.size() + 8u);
+    for (std::int32_t lid : layers_.draw_order()) {
+        if (const RuntimeLayer* rl = layers_.get_layer(lid); rl && rl->alive && rl->visible) {
+            aux.push_back(AuxDrawItem{rl->depth, DrawKind::Layer, lid});
+        }
     }
     for (const RuntimeTile& rt : room_tiles_) {
         if (rt.alive) {
@@ -1215,6 +1345,17 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
     });
 
     const std::uint64_t draw_cutoff = vm_.advance_create_counter();
+    auto draw_instance = [&](InstanceObject* inst) {
+        if (!inst || !inst->active || inst->destroyed || !inst->visible || inst->create_counter > draw_cutoff) return;
+        if (inst->layer_id < 0 && renderer_->is_d3d_active()) {
+            renderer_->d3d_set_depth(static_cast<float>(inst->current_depth));
+        }
+        if (const auto* handler = vm_.find_event_handler(inst->object_index, kEvDraw, kEvDrawNormal)) {
+            (void)vm_.execute_event_handler(inst, inst, kEvDraw, kEvDrawNormal, *handler);
+        } else {
+            draw_instance_self(*inst);
+        }
+    };
     const auto& depth_insts = vm_.depth_ordered_instances();
     std::size_t ai = 0;
     auto ii = depth_insts.begin();
@@ -1223,7 +1364,7 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
         while (ii != depth_insts.end()) {
             InstanceObject* inst = *ii;
             if (inst != nullptr && inst->active && !inst->destroyed && inst->visible &&
-                inst->create_counter <= draw_cutoff) {
+                inst->create_counter <= draw_cutoff && inst->layer_id < 0) {
                 break;
             }
             ++ii;
@@ -1237,9 +1378,42 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
         if (draw_aux) {
             const AuxDrawItem& it = aux[ai++];
             if (it.kind == DrawKind::Layer) {
-                render_gms2_layer(*it.layer, vx, vy, vw, vh);
+                if (const RuntimeLayer* rl = layers_.get_layer(it.id); rl && rl->alive && rl->visible) {
+                    // Forced depth changes the vertex Z for this layer, not its place in the draw order.
+                    renderer_->d3d_set_depth(static_cast<float>(
+                        layers_.is_draw_depth_forced() ? layers_.forced_depth() : rl->depth));
+                    const RValue begin_fn = rl->begin_script;
+                    const RValue end_fn = rl->end_script;
+                    const std::int32_t layer_shader = rl->shader_id;
+                    const std::int32_t prev_shader = renderer_->shader_current();
+                    if (layer_shader >= 0) renderer_->shader_set(layer_shader);
+                    if (!layer_script_instance_) {
+                        layer_script_instance_.reset(vm_.heap().alloc_instance());
+                        layer_script_instance_->add_ref();
+                    }
+                    layer_script_instance_->layer_id = it.id;
+                    invoke_optional_callback(begin_fn, layer_script_instance_.get());
+                    // Draw callbacks may move or destroy any remaining element.
+                    for (auto eid : layers_.layer_get_all_elements(it.id)) {
+                        const auto* layer = layers_.get_layer(it.id);
+                        if (!layer || !layer->visible) break;
+                        const auto* el = layers_.get_element(eid);
+                        if (!el || el->layer_id != it.id) continue;
+                        if (el->type == LayerElementType::Instance) {
+                            auto* inst = vm_.find_instance_by_id(el->instance_id);
+                            if (inst && inst->layer_id == it.id) draw_instance(inst);
+                        } else {
+                            layers_.render_element(*layer, *el, *data_, *renderer_, particles_, vx, vy, vw, vh);
+                        }
+                    }
+                    layer_script_instance_->layer_id = it.id;
+                    invoke_optional_callback(end_fn, layer_script_instance_.get());
+                    if (layer_shader >= 0) {
+                        if (prev_shader >= 0) renderer_->shader_set(prev_shader);
+                        else renderer_->shader_reset();
+                    }
+                }
             } else if (it.kind == DrawKind::Tile) {
-                // A Draw event can add, hide or delete tiles before this depth is reached.
                 if (const RuntimeTile* tile = get_tile(it.id); tile && tile->visible) {
                     renderer_->draw_room_tile(tile->tile);
                 }
@@ -1249,17 +1423,7 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
         } else {
             InstanceObject* inst = *ii;
             ++ii;
-            if (inst != nullptr && inst->active && !inst->destroyed && inst->visible) {
-                if (renderer_->is_d3d_active()) {
-                    renderer_->d3d_set_depth(static_cast<float>(inst->current_depth));
-                }
-                const EffectiveEventHandler* draw_h = vm_.find_event_handler(inst->object_index, kEvDraw, kEvDrawNormal);
-                if (draw_h != nullptr) {
-                    (void)vm_.execute_event_handler(inst, inst, kEvDraw, kEvDrawNormal, *draw_h);
-                } else {
-                    draw_instance_self(*inst);
-                }
-            }
+            if (inst && inst->layer_id < 0) draw_instance(inst);
             advance_instance();
         }
     }
@@ -1301,19 +1465,37 @@ void GameRuntime::render_frame(int window_width, int window_height) {
         if ((room_flags & 2u) != 0) renderer_->clear_color(0, 1.0f);
         bool any_view = false;
         for (std::size_t i = 0; i < views_.size(); ++i) {
-            const ActiveView& v = views_[i];
+            ActiveView& v = views_[i];
             if (!v.visible) continue;
             any_view = true;
             view_current_ = static_cast<std::int32_t>(i);
-            renderer_->begin_view(
-                static_cast<float>(v.view_x), static_cast<float>(v.view_y),
-                static_cast<float>(v.view_w), static_cast<float>(v.view_h),
-                static_cast<int>(std::lround(v.port_x)), static_cast<int>(std::lround(v.port_y)),
-                static_cast<int>(std::lround(v.port_w)), static_cast<int>(std::lround(v.port_h)),
-                static_cast<float>(v.angle),
-                v.surface_id >= 0 ? v.surface_id : 0);
+            const std::int32_t cam_id = cameras_.view_camera(static_cast<int>(i));
+            cameras_.set_active_camera(cam_id);
+            cameras_.sync_camera_to_view(static_cast<int>(i), v);
+
+            const Camera* cam = cameras_.get(cam_id);
+            const RValue begin_fn = cam ? cam->begin_script : RValue::make_real(-1.0);
+            const RValue end_fn = cam ? cam->end_script : RValue::make_real(-1.0);
+
+            if (cam != nullptr && !cam->is_2d) {
+                renderer_->begin_view_matrices(
+                    cam->view_mat, cam->proj_mat,
+                    static_cast<int>(std::lround(v.port_x)), static_cast<int>(std::lround(v.port_y)),
+                    static_cast<int>(std::lround(v.port_w)), static_cast<int>(std::lround(v.port_h)),
+                    v.surface_id >= 0 ? v.surface_id : 0);
+            } else {
+                renderer_->begin_view(
+                    static_cast<float>(v.view_x), static_cast<float>(v.view_y),
+                    static_cast<float>(v.view_w), static_cast<float>(v.view_h),
+                    static_cast<int>(std::lround(v.port_x)), static_cast<int>(std::lround(v.port_y)),
+                    static_cast<int>(std::lround(v.port_w)), static_cast<int>(std::lround(v.port_h)),
+                    static_cast<float>(v.angle),
+                    v.surface_id >= 0 ? v.surface_id : 0);
+            }
+            invoke_optional_callback(begin_fn);
             render_room_pass(static_cast<float>(v.view_x), static_cast<float>(v.view_y),
                              static_cast<float>(v.view_w), static_cast<float>(v.view_h));
+            invoke_optional_callback(end_fn);
         }
         view_current_ = 0;
         if (!any_view) {
@@ -1325,12 +1507,14 @@ void GameRuntime::render_frame(int window_width, int window_height) {
     } else {
         const float rw = static_cast<float>(vm_.room_width());
         const float rh = static_cast<float>(vm_.room_height());
+        cameras_.set_active_camera(cameras_.default_camera());
         renderer_->begin_view(0.0f, 0.0f, rw, rh, 0, 0, app_w, app_h);
         render_room_pass(0.0f, 0.0f, rw, rh);
     }
 
     renderer_->begin_display();
     (void)vm_.perform_event_all(kEvDraw, kEvDrawPost);
+    if (data_->profile.is_gms2) renderer_->d3d_set_depth(0.0f);
     renderer_->composite_application_surface();
     renderer_->begin_gui(static_cast<float>(gui_width()), static_cast<float>(gui_height()));
     (void)vm_.perform_event_all(kEvDraw, kEvDrawGuiBegin);
@@ -1418,12 +1602,57 @@ void GameRuntime::register_runtime_builtin_vars() {
     vm_.register_builtin_var(NAME, \
         [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) { \
             auto* rt = static_cast<GameRuntime*>(vm.user_data()); if (!rt) return false; \
-            out = RValue::make_real(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].FIELD); return true; \
+            const int vi = (idx >= 0 && idx < 8) ? idx : 0; \
+            rt->cameras_.sync_camera_to_view(vi, rt->views_[static_cast<std::size_t>(vi)]); \
+            out = RValue::make_real(rt->views_[static_cast<std::size_t>(vi)].FIELD); return true; \
         }, \
         [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) { \
             auto* rt = static_cast<GameRuntime*>(vm.user_data()); if (!rt) return false; \
-            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].FIELD = val.as_real(); return true; \
+            const int vi = (idx >= 0 && idx < 8) ? idx : 0; \
+            rt->cameras_.sync_camera_to_view(vi, rt->views_[static_cast<std::size_t>(vi)]); \
+            rt->views_[static_cast<std::size_t>(vi)].FIELD = val.as_real(); \
+            rt->cameras_.sync_view_to_camera(vi, rt->views_[static_cast<std::size_t>(vi)]); \
+            return true; \
         })
+
+    vm_.register_builtin_var("view_camera",
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data()); if (!rt) return false;
+            const int vi = (idx >= 0 && idx < 8) ? idx : 0;
+            out = RValue::make_real(static_cast<double>(rt->cameras_.view_camera(vi)));
+            return true;
+        },
+        [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data()); if (!rt) return false;
+            const int vi = (idx >= 0 && idx < 8) ? idx : 0;
+            rt->cameras_.set_view_camera(vi, val.as_int32());
+            rt->cameras_.sync_camera_to_view(vi, rt->views_[static_cast<std::size_t>(vi)]);
+            return true;
+        });
+
+    vm_.register_builtin_var("layer",
+        [](Vm&, YYObjectBase* target, std::int32_t, RValue& out) {
+            if (target == nullptr || target->object_kind() != ObjectKind::Instance) return false;
+            out = RValue::make_real(static_cast<double>(static_cast<InstanceObject*>(target)->layer_id));
+            return true;
+        },
+        [](Vm& vm, YYObjectBase* target, std::int32_t, const RValue& val) {
+            if (target == nullptr || target->object_kind() != ObjectKind::Instance) return false;
+            auto* rt = static_cast<GameRuntime*>(vm.user_data()); if (!rt) return false;
+            auto* inst = static_cast<InstanceObject*>(target);
+            const std::int32_t lid = rt->layers_.resolve_layer_arg(val);
+            if (lid >= 0) {
+                inst->layer_id = lid;
+                rt->layers_.add_instance_to_layer(lid, inst->instance_id);
+                if (const RuntimeLayer* rl = rt->layers_.get_layer(lid)) {
+                    vm.set_instance_depth(inst, rl->depth);
+                }
+            } else {
+                rt->layers_.remove_instance_from_layers(inst->instance_id);
+                inst->layer_id = -1;
+            }
+            return true;
+        }, true);
 
     vm_.register_builtin_var("view_visible",
         [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
@@ -1452,11 +1681,17 @@ void GameRuntime::register_runtime_builtin_vars() {
     vm_.register_builtin_var("view_object",
         [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {
             auto* rt = static_cast<GameRuntime*>(vm.user_data()); if (!rt) return false;
-            out = RValue::make_real(static_cast<double>(rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].follow_object)); return true;
+            const int vi = (idx >= 0 && idx < 8) ? idx : 0;
+            rt->cameras_.sync_camera_to_view(vi, rt->views_[vi]);
+            out = RValue::make_real(rt->views_[vi].follow_object);
+            return true;
         },
         [](Vm& vm, YYObjectBase*, std::int32_t idx, const RValue& val) {
             auto* rt = static_cast<GameRuntime*>(vm.user_data()); if (!rt) return false;
-            rt->views_[(idx >= 0 && idx < 8) ? static_cast<std::size_t>(idx) : 0u].follow_object = val.as_int32(); return true;
+            const int vi = (idx >= 0 && idx < 8) ? idx : 0;
+            rt->views_[vi].follow_object = val.as_int32();
+            rt->cameras_.set_view_target(rt->cameras_.view_camera(vi), val.as_int32());
+            return true;
         });
     vm_.register_builtin_var("view_surface_id",
         [](Vm& vm, YYObjectBase*, std::int32_t idx, RValue& out) {

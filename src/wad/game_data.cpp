@@ -27,6 +27,20 @@ std::string GameData::resolve_string(std::uint32_t offset) const {
     return {};
 }
 
+std::array<float, 8> GameData::tpag_uvs(std::int32_t index) const noexcept {
+    if (index < 0 || static_cast<std::size_t>(index) >= tpag_items.size()) return {0, 0, 1, 1, 0, 0, 1, 1};
+    const auto& tp = tpag_items[index];
+    if (tp.sheet_id >= textures.size()) return {0, 0, 1, 1, 0, 0, 1, 1};
+    const auto& sheet = textures[tp.sheet_id];
+    if (!sheet.width || !sheet.height) return {0, 0, 1, 1, 0, 0, 1, 1};
+    const float w = static_cast<float>(sheet.width);
+    const float h = static_cast<float>(sheet.height);
+    return {tp.src_x / w, tp.src_y / h, (tp.src_x + tp.src_w) / w, (tp.src_y + tp.src_h) / h,
+            static_cast<float>(tp.target_x), static_cast<float>(tp.target_y),
+            tp.bound_w ? static_cast<float>(tp.target_w) / tp.bound_w : 1.0f,
+            tp.bound_h ? static_cast<float>(tp.target_h) / tp.bound_h : 1.0f};
+}
+
 std::int32_t GameData::resolve_tpag(std::uint32_t offset) const noexcept {
     if (offset == 0u) {
         return -1;

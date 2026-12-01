@@ -74,6 +74,9 @@ struct RuntimeFont {
     std::unordered_map<std::uint32_t, SpriteGlyphInfo> sprite_glyphs;
     std::unordered_map<std::uint32_t, std::size_t> glyph_lookup;
     bool uses_builtin_atlas = false;
+    bool sdf_enabled = false;
+    std::uint32_t sdf_spread = 0;
+    bool effects_enabled = false;
 };
 
 // Runtime-mutable asset registry for sprites, backgrounds, fonts, and dynamic RGBA images.
@@ -114,6 +117,15 @@ public:
     void sprite_delete(std::int32_t id);
     void sprite_set_offset(std::int32_t id, std::int32_t xoff, std::int32_t yoff);
     void sprite_set_bbox(std::int32_t id, std::int32_t left, std::int32_t top, std::int32_t right, std::int32_t bottom);
+    void sprite_set_bbox_mode(std::int32_t id, std::uint32_t mode);
+    void sprite_set_speed(std::int32_t id, float speed, std::uint32_t speed_type);
+    void sprite_set_nineslice(std::int32_t id, const SpriteNineSlice& ns);
+    bool sprite_replace_from_file(
+        std::int32_t id, const VirtualFileSystem* vfs, std::string_view filename,
+        int imgnumb, bool removeback, int xorig, int yorig);
+    bool sprite_set_alpha_from_sprite(std::int32_t dst_id, std::int32_t src_id);
+    bool sprite_save_png(std::int32_t id, std::int32_t subimg, const VirtualFileSystem* vfs, std::string_view filename) const;
+    bool sprite_save_strip_png(std::int32_t id, const VirtualFileSystem* vfs, std::string_view filename) const;
     void sprite_collision_mask(
         std::int32_t id, bool sepmasks, int bboxmode,
         int bbleft, int bbtop, int bbright, int bbbottom,
@@ -135,12 +147,17 @@ public:
 
     // Fonts
     [[nodiscard]] const RuntimeFont* get_font(std::int32_t id) const noexcept;
+    [[nodiscard]] RuntimeFont* get_font_mut(std::int32_t id) noexcept;
     [[nodiscard]] bool font_exists(std::int32_t id) const noexcept;
+    [[nodiscard]] std::size_t font_count() const noexcept { return fonts_.size(); }
+    [[nodiscard]] std::size_t background_count() const noexcept { return backgrounds_.size(); }
     std::int32_t font_add_truetype(
         const VirtualFileSystem* vfs, std::string_view name, int size,
         bool bold, bool italic, std::uint32_t first, std::uint32_t last);
     std::int32_t font_add_sprite(std::int32_t spr_id, std::uint32_t first, bool prop, std::int32_t sep);
     std::int32_t font_add_sprite_ext(std::int32_t spr_id, std::string_view string_map, bool prop, std::int32_t sep);
+    bool font_replace_sprite(std::int32_t font_id, std::int32_t spr_id, std::uint32_t first, bool prop, std::int32_t sep);
+    bool font_replace_sprite_ext(std::int32_t font_id, std::int32_t spr_id, std::string_view string_map, bool prop, std::int32_t sep);
     void font_delete(std::int32_t id);
 
     // 1-bit collision mask query: (x, y) in sprite-local pixel coords [0, width) x [0, height).

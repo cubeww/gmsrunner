@@ -25,6 +25,36 @@ struct DecodedSound {
     float base_gain = 1.0f;
     float base_pitch = 1.0f;
     std::uint32_t kind = 0; // 0=normal, 1=background/music, 2=3D, 3=multimedia
+    std::int32_t group_id = 0;
+    std::uint32_t listener_mask = 1u;
+    bool is_buffer_sound = false;
+    bool is_play_queue = false;
+};
+
+struct AudioGroupRuntime {
+    std::string name;
+    bool loaded = false;
+    float gain = 1.0f;
+    float target_gain = 1.0f;
+    float gain_fade_rate = 0.0f;
+    std::vector<std::int32_t> sound_ids;
+};
+
+struct AudioPlayQueueState {
+    bool alive = false;
+    std::int32_t sound_index = -1;
+    int format = 4; // buffer_s16
+    int sample_rate = 44100;
+    int channels = 1;
+};
+
+struct AudioSyncGroupState {
+    bool alive = false;
+    bool looping = false;
+    bool playing = false;
+    bool paused = false;
+    std::vector<std::int32_t> sound_ids;
+    std::vector<std::int32_t> voice_handles;
 };
 
 // Decode every embedded audio resource and check the SOND references without opening a device.
@@ -68,6 +98,7 @@ struct AudioEmitterState {
     float falloff_factor = 1.0f;
     float gain = 1.0f;
     float pitch = 1.0f;
+    std::uint32_t listener_mask = 1u;
 };
 
 struct ActiveVoice {
@@ -182,6 +213,53 @@ public:
     void emitter_falloff(std::int32_t emitter_id, float ref, float max_dist, float factor);
     void emitter_gain(std::int32_t emitter_id, float gain);
     void emitter_pitch(std::int32_t emitter_id, float pitch);
+    float emitter_get_gain(std::int32_t emitter_id) const;
+    float emitter_get_pitch(std::int32_t emitter_id) const;
+    float emitter_get_x(std::int32_t emitter_id) const;
+    float emitter_get_y(std::int32_t emitter_id) const;
+    float emitter_get_z(std::int32_t emitter_id) const;
+    float emitter_get_vx(std::int32_t emitter_id) const;
+    float emitter_get_vy(std::int32_t emitter_id) const;
+    float emitter_get_vz(std::int32_t emitter_id) const;
+    void emitter_set_listener_mask(std::int32_t emitter_id, std::uint32_t mask);
+    std::uint32_t emitter_get_listener_mask(std::int32_t emitter_id) const;
+
+    void sound_set_listener_mask(std::int32_t sound_or_instance, std::uint32_t mask);
+    std::uint32_t sound_get_listener_mask(std::int32_t sound_or_instance) const;
+    void set_default_listener_mask(std::uint32_t mask);
+    std::uint32_t get_default_listener_mask() const;
+    AudioListenerState get_listener_state() const;
+    bool sound_is_playable(std::int32_t sound_index) const;
+
+    // Audio Groups (AGRP / audiogroup*.dat)
+    bool audio_group_load(std::int32_t group_id);
+    bool audio_group_unload(std::int32_t group_id);
+    bool audio_group_is_loaded(std::int32_t group_id) const;
+    int audio_group_load_progress(std::int32_t group_id) const;
+    std::string audio_group_name(std::int32_t group_id) const;
+    void audio_group_set_gain(std::int32_t group_id, float gain, double time_ms);
+    float audio_group_get_gain(std::int32_t group_id) const;
+    void audio_group_stop_all(std::int32_t group_id);
+    std::vector<std::int32_t> audio_group_get_assets(std::int32_t group_id) const;
+
+    // Audio Buffers & Play Queues
+    std::int32_t create_buffer_sound(const std::uint8_t* bytes, std::size_t byte_len, int format, int sample_rate, int channels);
+    void free_buffer_sound(std::int32_t sound_index);
+    std::int32_t create_play_queue(int format, int sample_rate, int channels);
+    void free_play_queue(std::int32_t queue_id);
+    bool queue_sound(std::int32_t queue_id, const std::uint8_t* bytes, std::size_t byte_len);
+
+    // Audio Sync Groups
+    std::int32_t create_sync_group(bool loop);
+    void destroy_sync_group(std::int32_t group_id);
+    std::int32_t play_in_sync_group(std::int32_t group_id, std::int32_t sound_index);
+    void start_sync_group(std::int32_t group_id);
+    void stop_sync_group(std::int32_t group_id);
+    void pause_sync_group(std::int32_t group_id);
+    void resume_sync_group(std::int32_t group_id);
+    double sync_group_get_track_pos(std::int32_t group_id) const;
+    bool sync_group_is_playing(std::int32_t group_id) const;
+    bool sync_group_is_paused(std::int32_t group_id) const;
 
 private:
     DecodedSound* ensure_decoded(std::int32_t sound_index);
@@ -195,9 +273,13 @@ private:
     const GameData* data_ = nullptr;
     const VirtualFileSystem* vfs_ = nullptr;
     std::vector<DecodedSound> sounds_;
+    std::vector<AudioGroupRuntime> audio_groups_;
+    std::vector<AudioPlayQueueState> play_queues_;
+    std::vector<AudioSyncGroupState> sync_groups_;
     std::vector<ActiveVoice> voices_;
     std::vector<AudioEmitterState> emitters_;
     AudioListenerState listener_{};
+    std::uint32_t default_listener_mask_ = 1u;
     AudioFalloffModel falloff_model_ = AudioFalloffModel::InverseDistanceClamped;
     std::vector<float> mix_scratch_;
     mutable std::mutex mutex_;

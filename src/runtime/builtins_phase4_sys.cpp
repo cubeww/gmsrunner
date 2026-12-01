@@ -196,10 +196,6 @@ void register_phase4_sys_builtins(GameRuntime& runtime) {
         "debug_mode",
         [](Vm&, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_bool(false); return true; },
         nullptr);
-    vm.register_builtin_var(
-        "view_camera",
-        [](Vm&, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(0.0); return true; },
-        [](Vm&, YYObjectBase*, std::int32_t, const RValue&) { return true; });
 
     // Safe Box2D built-in variable stubs (full physics deferred to Phase 5)
     vm.register_builtin_var(
@@ -2005,7 +2001,7 @@ void register_phase4_sys_builtins(GameRuntime& runtime) {
     vm.register_builtin("alarm_set", [](Vm&, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
         if (auto* inst = as_inst(self); inst && n >= 2u) {
             const int idx = a[0].as_int32();
-            if (idx >= 0 && idx < 12) inst->alarm[static_cast<std::size_t>(idx)] = a[1].as_real();
+            if (idx >= 0 && idx < 12) inst->alarm[static_cast<std::size_t>(idx)] = a[1].as_int32();
         }
         return RValue::make_undefined();
     });
@@ -2153,16 +2149,17 @@ void register_phase4_sys_builtins(GameRuntime& runtime) {
         if (n < 1u) return RValue::make_real(-1.0);
         const std::string_view name = a[0].as_string_view();
         const GameData& d = v.game_data();
+        const bool gms2 = d.profile.is_gms2;
         for (const auto& o : d.objects) if (o.name == name) return RValue::make_real(0.0);
         for (const auto& s : d.sprites) if (s.name == name) return RValue::make_real(1.0);
         for (const auto& s : d.sounds) if (s.name == name) return RValue::make_real(2.0);
         for (const auto& r : d.rooms) if (r.name == name) return RValue::make_real(3.0);
-        for (const auto& b : d.backgrounds) if (b.name == name) return RValue::make_real(4.0);
-        for (const auto& p : d.paths) if (p.name == name) return RValue::make_real(5.0);
-        for (const auto& s : d.scripts) if (s.name == name) return RValue::make_real(6.0);
-        for (const auto& f : d.fonts) if (f.name == name) return RValue::make_real(7.0);
-        for (const auto& t : d.timelines) if (t.name == name) return RValue::make_real(8.0);
-        for (const auto& sh : d.shaders) if (sh.name == name) return RValue::make_real(9.0);
+        for (const auto& b : d.backgrounds) if (b.name == name) return RValue::make_real(gms2 ? 13.0 : 4.0);
+        for (const auto& p : d.paths) if (p.name == name) return RValue::make_real(gms2 ? 4.0 : 5.0);
+        for (const auto& s : d.scripts) if (s.name == name) return RValue::make_real(gms2 ? 5.0 : 6.0);
+        for (const auto& f : d.fonts) if (f.name == name) return RValue::make_real(gms2 ? 6.0 : 7.0);
+        for (const auto& t : d.timelines) if (t.name == name) return RValue::make_real(gms2 ? 7.0 : 8.0);
+        for (const auto& sh : d.shaders) if (sh.name == name) return RValue::make_real(gms2 ? 8.0 : 9.0);
         return RValue::make_real(-1.0);
     });
 

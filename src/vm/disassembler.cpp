@@ -112,6 +112,14 @@ std::string disassemble_instruction(
             line += log_format(" fn:%s (#%u)", fname, fid);
             break;
         }
+        case VmOp::PushVarHash: {
+            const std::uint32_t vid = insn.imm.u32;
+            const char* vname = (vid < program.var_symbols.size())
+                ? program.var_symbols[vid].name.c_str()
+                : "<invalid>";
+            line += log_format(" varhash:%s (#%u)", vname, vid);
+            break;
+        }
         case VmOp::PushVar:
         case VmOp::PushLocal:
         case VmOp::PushGlobal:

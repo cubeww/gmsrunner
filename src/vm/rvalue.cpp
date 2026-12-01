@@ -415,6 +415,60 @@ std::string_view RValue::as_string_view() const noexcept {
 }
 
 namespace {
+struct RefName { AssetRefType type; const char* name; };
+constexpr RefName kRefNames[] = {
+    {AssetRefType::Object, "object"},
+    {AssetRefType::Sprite, "sprite"},
+    {AssetRefType::Sound, "sound"},
+    {AssetRefType::Room, "room"},
+    {AssetRefType::Path, "path"},
+    {AssetRefType::Script, "script"},
+    {AssetRefType::Font, "font"},
+    {AssetRefType::Timeline, "timeline"},
+    {AssetRefType::Shader, "shader"},
+    {AssetRefType::Sequence, "sequence"},
+    {AssetRefType::AnimCurve, "animcurve"},
+    {AssetRefType::ParticleSystem, "particle system resource"},
+    {AssetRefType::Tilemap, "tilemap"},
+    {AssetRefType::Tileset, "tileset"},
+    {AssetRefType::Instance, "instance"},
+    {AssetRefType::RoomInstance, "instance"},
+    {AssetRefType::Function, "function"},
+    {AssetRefType::Buffer, "buffer"},
+    {AssetRefType::VertexBuffer, "vertex buffer"},
+    {AssetRefType::VertexFormat, "vertex format"},
+    {AssetRefType::Surface, "surface"},
+    {AssetRefType::TimeSource, "time source"},
+    {AssetRefType::DsList, "ds_list"},
+    {AssetRefType::DsMap, "ds_map"},
+    {AssetRefType::DsGrid, "ds_grid"},
+    {AssetRefType::DsQueue, "ds_queue"},
+    {AssetRefType::DsStack, "ds_stack"},
+    {AssetRefType::DsPriority, "ds_priority"},
+    {AssetRefType::PartSystemInstance, "particle system instance"},
+    {AssetRefType::PartEmitter, "particle emitter"},
+    {AssetRefType::PartType, "particle type"},
+};
+} // namespace
+
+const char* asset_ref_name(AssetRefType type) noexcept {
+    for (const auto& entry : kRefNames) {
+        if (entry.type == type) return entry.name;
+    }
+    return "unknown";
+}
+
+bool asset_ref_type_from_name(std::string_view name, AssetRefType& type) noexcept {
+    for (const auto& entry : kRefNames) {
+        if (name == entry.name) {
+            type = entry.type;
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace {
 
 std::string format_real_gml(double val) {
     if (std::isnan(val)) {
@@ -487,9 +541,9 @@ std::string format_value_recursive(const RValue& rv, bool quote_strings, int dep
             return std::string(buf);
         }
         case ValueKind::Ref: {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "ref %u %d",
-                          static_cast<unsigned>(rv.ref_type()), rv.ref_index());
+            const char* tname = asset_ref_name(rv.ref_type());
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "ref %s %d", tname, rv.ref_index());
             return std::string(buf);
         }
         case ValueKind::Array: {

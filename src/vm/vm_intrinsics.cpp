@@ -26,6 +26,43 @@ RValue bi_new_gml_array(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args
     return RValue::make_array(arr);
 }
 
+std::string strip_script_prefix(std::string_view raw) {
+    constexpr std::string_view kGmlScript = "gml_Script_";
+    constexpr std::string_view kGmlGlobal = "gml_GlobalScript_";
+    if (raw.rfind(kGmlScript, 0) == 0) raw.remove_prefix(kGmlScript.size());
+    else if (raw.rfind(kGmlGlobal, 0) == 0) raw.remove_prefix(kGmlGlobal.size());
+    return std::string(raw);
+}
+
+std::string resolve_callable_name(const Vm& vm, const RValue& fn) {
+    if (fn.is_method()) {
+        const auto* m = static_cast<const MethodObject*>(fn.v.obj);
+        if (m->code_id >= 0 && static_cast<std::size_t>(m->code_id) < vm.program().code_entries.size()) {
+            return strip_script_prefix(vm.program().code_entries[static_cast<std::size_t>(m->code_id)].name);
+        }
+        if (m->func_id >= 0 && static_cast<std::size_t>(m->func_id) < vm.program().func_symbols.size()) {
+            return strip_script_prefix(vm.program().func_symbols[static_cast<std::size_t>(m->func_id)].name);
+        }
+    } else if (fn.is_ref()) {
+        const std::int32_t idx = fn.ref_index();
+        if (fn.ref_type() == AssetRefType::Function &&
+            idx >= 0 && static_cast<std::size_t>(idx) < vm.program().func_symbols.size()) {
+            return strip_script_prefix(vm.program().func_symbols[static_cast<std::size_t>(idx)].name);
+        }
+        if (fn.ref_type() == AssetRefType::Script &&
+            idx >= 0 && static_cast<std::size_t>(idx) < vm.game_data().scripts.size()) {
+            return strip_script_prefix(vm.game_data().scripts[static_cast<std::size_t>(idx)].name);
+        }
+    } else if (fn.is_numeric()) {
+        std::int32_t sid = fn.as_int32();
+        if (sid >= 100000) sid -= 100000;
+        if (sid >= 0 && static_cast<std::size_t>(sid) < vm.game_data().scripts.size()) {
+            return strip_script_prefix(vm.game_data().scripts[static_cast<std::size_t>(sid)].name);
+        }
+    }
+    return {};
+}
+
 RValue bi_new_gml_object(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
     StructObject* obj = vm.heap().alloc_struct();
     if (argc == 0u) {
@@ -33,6 +70,7 @@ RValue bi_new_gml_object(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue
     }
     // args[0] is the constructor method/function; args[1..argc-1] are constructor arguments.
     const RValue& ctor = args[0];
+    obj->constructor_name = resolve_callable_name(vm, ctor);
     const RValue* ctor_args = (argc > 1u) ? (args + 1u) : nullptr;
     const std::size_t ctor_argc = argc - 1u;
 
@@ -67,6 +105,12 @@ RValue bi_null_object(Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::siz
 
 RValue bi_set_static(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue*, std::size_t) {
     StaticObject* st = vm.current_static_scope();
+    if (st != nullptr && st->constructor_name.empty()) {
+        if (const CallFrame* cf = vm.current_frame(); cf != nullptr &&
+            cf->code_id < vm.program().code_entries.size()) {
+            st->constructor_name = strip_script_prefix(vm.program().code_entries[cf->code_id].name);
+        }
+    }
     if (self != nullptr && st != nullptr && self != st) {
         self->set_prototype(st);
     }
@@ -80,6 +124,12 @@ RValue bi_copy_static(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, 
     StaticObject* cur_static = vm.current_static_scope();
     if (cur_static == nullptr) {
         return RValue::make_undefined();
+    }
+    if (cur_static->constructor_name.empty()) {
+        if (const CallFrame* cf = vm.current_frame(); cf != nullptr &&
+            cf->code_id < vm.program().code_entries.size()) {
+            cur_static->constructor_name = strip_script_prefix(vm.program().code_entries[cf->code_id].name);
+        }
     }
 
     std::int32_t parent_code_id = -1;
@@ -101,6 +151,11 @@ RValue bi_copy_static(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, 
     if (parent_code_id >= 0) {
         StaticObject* parent_static = vm.get_or_create_static_scope(static_cast<std::uint32_t>(parent_code_id));
         if (parent_static != nullptr && parent_static != cur_static) {
+            if (parent_static->constructor_name.empty() &&
+                static_cast<std::size_t>(parent_code_id) < vm.program().code_entries.size()) {
+                parent_static->constructor_name = strip_script_prefix(
+                    vm.program().code_entries[static_cast<std::size_t>(parent_code_id)].name);
+            }
             cur_static->set_prototype(parent_static);
         }
     }
@@ -264,14 +319,30 @@ RValue bi_struct_exists(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue*
     if (argc < 2u) return RValue::make_bool(false);
     YYObjectBase* obj = vm.resolve_object_target(args[0], self);
     if (obj == nullptr) return RValue::make_bool(false);
-    return RValue::make_bool(obj->has_var(args[1].to_gml_string()));
+    const std::string key = args[1].to_gml_string();
+    if (obj->object_kind() == ObjectKind::Struct && static_cast<StructObject*>(obj)->is_weak_ref && key == "ref") {
+        return RValue::make_bool(true);
+    }
+    return RValue::make_bool(obj->has_var(key));
 }
 
 RValue bi_struct_get(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
     if (argc < 2u) return RValue::make_undefined();
     YYObjectBase* obj = vm.resolve_object_target(args[0], self);
     if (obj == nullptr) return RValue::make_undefined();
-    const RValue* v = obj->find_var(args[1].to_gml_string());
+    const std::string key = args[1].to_gml_string();
+    if (obj->object_kind() == ObjectKind::Struct) {
+        auto* so = static_cast<StructObject*>(obj);
+        if (so->is_weak_ref && key == "ref") {
+            if (so->weak_target != nullptr &&
+                (so->weak_target->object_kind() != ObjectKind::Instance ||
+                 !static_cast<InstanceObject*>(so->weak_target)->destroyed)) {
+                return RValue::make_object(so->weak_target);
+            }
+            return RValue::make_undefined();
+        }
+    }
+    const RValue* v = obj->find_var(key);
     return (v != nullptr) ? *v : RValue::make_undefined();
 }
 

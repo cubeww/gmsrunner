@@ -67,6 +67,7 @@ struct ParticleSystem {
     double x = 0.0, y = 0.0;
     bool auto_update = true;
     bool auto_draw = true;
+    bool managed_by_layer = false;
     bool old_to_new = true;
     std::int32_t next_emitter_id = 0;
     std::unordered_map<std::int32_t, ParticleEmitter> emitters;
