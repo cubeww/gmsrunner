@@ -130,13 +130,13 @@ struct FxPostParams {
 };
 
 // Unified OpenGL 3.3 Core / WebGL 2.0 2D & legacy 3D batch renderer, FBO surface pool, and texture manager.
-class Renderer2D {
+class Renderer {
 public:
-    Renderer2D() = default;
-    ~Renderer2D();
+    Renderer() = default;
+    ~Renderer();
 
-    Renderer2D(const Renderer2D&) = delete;
-    Renderer2D& operator=(const Renderer2D&) = delete;
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
 
     // Initializes GL shaders, batch buffers, built-in font & particle textures, and texture-group metadata.
     Status init(const GameData& data);
@@ -282,7 +282,7 @@ public:
     [[nodiscard]] std::array<float, 4> get_texture_uvs(std::int32_t tex_id) const noexcept;
 
     // -----------------------------------------------------------------------
-    // Shaders & Custom Vertex Buffers (Phase 5)
+    // Shaders & Custom Vertex Buffers
     // -----------------------------------------------------------------------
     [[nodiscard]] const ShaderManager& shaders() const noexcept { return shaders_; }
     [[nodiscard]] bool shader_is_compiled(std::int32_t shader_index) const noexcept;
@@ -309,7 +309,7 @@ public:
     void release_vertex_buffer(std::int32_t vb_id);
 
     // -----------------------------------------------------------------------
-    // GPU State Stack, Extended GPU State & Matrix Stack (Phase 5)
+    // GPU State Stack, Extended GPU State & Matrix Stack
     // -----------------------------------------------------------------------
     void clear_depth(float depth = 1.0f);
     void clear_stencil(int value);
@@ -347,7 +347,7 @@ public:
         float& out_x, float& out_y, float& out_z, float& out_range,
         std::uint32_t& out_bgr) const noexcept;
 
-    // Phase 6: Layer Filter & Effect Post-Processing (GL 3.3 Core / WebGL 2.0)
+    // Layer Filter & Effect Post-Processing (GL 3.3 Core / WebGL 2.0)
     bool begin_single_layer_fx();
     void apply_post_fx_on_current_target(const FxPostParams& fx, bool single_layer = false);
 
@@ -872,7 +872,7 @@ private:
     std::uint32_t ambient_bgr_ = 0u;
     std::array<LightState, 8> lights_{};
 
-    // Phase 5: Shaders, Multi-Stage Textures, Custom VBOs, GPU State Stack & Matrix Stack
+    // Shaders, Multi-Stage Textures, Custom VBOs, GPU State Stack & Matrix Stack
     ShaderManager shaders_{};
     std::int32_t active_shader_ = -1;
     bool sdf_auto_shader_active_ = false;
@@ -895,7 +895,7 @@ private:
     std::uint32_t custom_dyn_vbo_ = 0;
     std::unordered_map<std::int32_t, std::uint32_t> frozen_vbos_;
 
-    // Phase 6: Post-process FX shader & scratch FBO
+    // Post-process FX shader & scratch FBO
     std::int32_t fx_layer_surface_ = -1;
     std::array<int, 4> fx_saved_blend_{};
     GpuSurface fx_scratch_surf_{};

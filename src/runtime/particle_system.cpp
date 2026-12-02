@@ -1,6 +1,6 @@
 #include "runtime/particle_system.h"
 
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -500,7 +500,7 @@ void ParticleManager::system_update(std::int32_t id, RunnerRandom& rng) {
     }
 }
 
-void ParticleManager::system_drawit(std::int32_t id, Renderer2D& renderer) const {
+void ParticleManager::system_drawit(std::int32_t id, Renderer& renderer) const {
     const ParticleSystem* sys = get_system(id);
     if (sys == nullptr || sys->particles.empty() || !renderer.is_initialized()) return;
 

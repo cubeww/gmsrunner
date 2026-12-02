@@ -14,7 +14,7 @@
 namespace gms {
 
 class AudioEngine;
-class Renderer2D;
+class Renderer;
 class Vm;
 
 // GM seqtracktype_* constants (matching yySequence.js)
@@ -102,7 +102,7 @@ public:
 
     // Per-frame evaluation & rendering
     Status step_all(Vm& vm, AudioEngine& audio, double target_fps);
-    void render_instance(const RuntimeSequenceInstance& inst, Renderer2D& renderer, double layer_x, double layer_y) const;
+    void render_instance(const RuntimeSequenceInstance& inst, Renderer& renderer, double layer_x, double layer_y) const;
 
     // Helpers
     [[nodiscard]] double get_sequence_length(const RuntimeSequenceInstance& inst) const;
@@ -120,7 +120,7 @@ private:
         double parent_sx, double parent_sy,
         double parent_angle,
         float parent_r, float parent_g, float parent_b, float parent_a,
-        Renderer2D& renderer) const;
+        Renderer& renderer) const;
 
     struct FrameEvent {
         std::int32_t id;

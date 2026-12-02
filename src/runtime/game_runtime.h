@@ -4,7 +4,7 @@
 #include "core/result.h"
 #include "ext/extension_registry.h"
 #include "gfx/d3d_model.h"
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "gfx/vertex_buffer.h"
 #include "physics/physics_world.h"
 #include "platform/net.h"
@@ -147,7 +147,7 @@ public:
 
     Status init(
         const GameData& data,
-        Renderer2D* renderer,
+        Renderer* renderer,
         const RuntimeConfig& config = {},
         const VirtualFileSystem* vfs = nullptr);
     void shutdown();
@@ -163,7 +163,7 @@ public:
     // Subsystem accessors
     [[nodiscard]] Vm& vm() noexcept { return vm_; }
     [[nodiscard]] const Vm& vm() const noexcept { return vm_; }
-    [[nodiscard]] Renderer2D* renderer() noexcept { return renderer_; }
+    [[nodiscard]] Renderer* renderer() noexcept { return renderer_; }
     [[nodiscard]] AudioEngine& audio() noexcept { return audio_; }
     [[nodiscard]] InputState& input() noexcept { return input_; }
     [[nodiscard]] const GameData& game_data() const noexcept { return *data_; }
@@ -374,7 +374,7 @@ private:
     const GameData* data_ = nullptr;
     const VirtualFileSystem* vfs_ = nullptr;
     Vm vm_{};
-    Renderer2D* renderer_ = nullptr;
+    Renderer* renderer_ = nullptr;
     AudioEngine audio_{};
     InputState input_{};
     HostWindowBridge window_bridge_{};

@@ -1,7 +1,7 @@
 #include "apps/graphical_loop.h"
 #include "core/log.h"
 #include "gfx/gl_state.h"
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "platform/sdl_host.h"
 #include "platform/vfs.h"
 #include "runtime/game_runtime.h"
@@ -23,7 +23,7 @@ struct WasmRuntimeState {
     gms::GLStateCache gl;
     gms::VirtualFileSystem vfs;
     gms::GameData game_data;
-    gms::Renderer2D renderer;
+    gms::Renderer renderer;
     gms::GameRuntime runtime;
     bool game_loaded = false;
     double step_accumulator = 0.0;

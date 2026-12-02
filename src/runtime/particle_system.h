@@ -9,7 +9,7 @@
 
 namespace gms {
 
-class Renderer2D;
+class Renderer;
 
 struct ParticleType {
     int shape = 0; // pt_shape_pixel..pt_shape_snow (0..13)
@@ -114,7 +114,7 @@ public:
     void system_automatic_update(std::int32_t id, bool auto_u);
     void system_automatic_draw(std::int32_t id, bool auto_d);
     void system_update(std::int32_t id, RunnerRandom& rng);
-    void system_drawit(std::int32_t id, Renderer2D& renderer) const;
+    void system_drawit(std::int32_t id, Renderer& renderer) const;
 
     // Direct particle creation & queries
     void particles_create(std::int32_t sys_id, double x, double y, std::int32_t type_id, int count,

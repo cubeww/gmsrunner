@@ -19,7 +19,7 @@ class b2World;
 namespace gms {
 
 class InstanceObject;
-class Renderer2D;
+class Renderer;
 class Vm;
 
 // GM physics debug draw flags
@@ -212,8 +212,8 @@ public:
     [[nodiscard]] const PhysicsCollisionState* get_collision_state(std::int32_t id) const noexcept;
 
     // Debug drawing
-    void draw_world_debug(Renderer2D& renderer, std::uint32_t flags) const;
-    void draw_instance_debug(Renderer2D& renderer, std::int32_t instance_id) const;
+    void draw_world_debug(Renderer& renderer, std::uint32_t flags) const;
+    void draw_instance_debug(Renderer& renderer, std::int32_t instance_id) const;
 
     // Physics particles (LiquidFun-compatible lightweight simulation)
     void particle_set_radius(float r) noexcept { particle_radius_ = (r > 0.0f) ? r : 1.0f; }
@@ -246,7 +246,7 @@ public:
     void particle_group_join(std::int32_t grp_a, std::int32_t grp_b);
     [[nodiscard]] std::int32_t particle_group_count(std::int32_t grp_id) const noexcept;
     void particle_group_stats(std::int32_t grp_id, float& out_x, float& out_y, float& out_vx, float& out_vy, float& out_mass) const noexcept;
-    void particle_draw(Renderer2D& renderer, std::uint32_t flags, std::uint32_t category, std::int32_t sprite_id, std::int32_t subimg, float xscale, float yscale, float rot, std::uint32_t col, float alpha, bool use_ext) const;
+    void particle_draw(Renderer& renderer, std::uint32_t flags, std::uint32_t category, std::int32_t sprite_id, std::int32_t subimg, float xscale, float yscale, float rot, std::uint32_t col, float alpha, bool use_ext) const;
     [[nodiscard]] const std::vector<PhysicsParticle>& particles() const noexcept { return particles_; }
 
     // Internal helpers invoked by Box2D callbacks

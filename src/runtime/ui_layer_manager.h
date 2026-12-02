@@ -16,7 +16,7 @@ using YGNodeRef = YGNode*;
 
 namespace gms {
 
-class Renderer2D;
+class Renderer;
 class SequenceManager;
 class Vm;
 
@@ -79,7 +79,7 @@ public:
         std::int32_t draw_space,
         float viewport_x, float viewport_y,
         float viewport_w, float viewport_h,
-        Renderer2D& renderer,
+        Renderer& renderer,
         const SequenceManager* sequences = nullptr);
 
 private:
@@ -88,7 +88,7 @@ private:
     void render_node_recursive(
         const FlexPanelNode* node,
         float offset_x, float offset_y,
-        Renderer2D& renderer,
+        Renderer& renderer,
         const SequenceManager* sequences) const;
 
     std::unordered_map<std::int32_t, std::unique_ptr<FlexPanelNode>> nodes_;

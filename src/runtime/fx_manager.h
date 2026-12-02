@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "vm/rvalue.h"
 #include "vm/yy_object.h"
 #include "wad/game_data.h"

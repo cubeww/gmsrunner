@@ -10,7 +10,7 @@
 
 namespace gms {
 
-class Renderer2D;
+class Renderer;
 
 struct MpGrid {
     double left = 0.0;
@@ -62,7 +62,7 @@ public:
     [[nodiscard]] int grid_get_cell(std::int32_t id, int h, int v) const noexcept;
     bool grid_path(std::int32_t id, std::int32_t path_id, double xstart, double ystart,
                    double xgoal, double ygoal, bool allowdiag) const;
-    void grid_draw(std::int32_t id, Renderer2D& renderer) const;
+    void grid_draw(std::int32_t id, Renderer& renderer) const;
 
 private:
     bool place_free_filter(const InstanceObject& inst, double x, double y, std::int32_t obj_filter, bool solid_only) const;

@@ -83,7 +83,7 @@ const SpriteAsset* GameRuntime::sprite_lookup_trampoline(void* ud, std::int32_t 
 
 Status GameRuntime::init(
     const GameData& data,
-    Renderer2D* renderer,
+    Renderer* renderer,
     const RuntimeConfig& config,
     const VirtualFileSystem* vfs) {
     if (const Status s = vm_.init(data); !s) {
@@ -1771,7 +1771,7 @@ void GameRuntime::register_runtime_builtin_vars() {
         [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
             auto* rt = static_cast<GameRuntime*>(vm.user_data());
             out = RValue::make_real(rt && rt->renderer_ ? rt->renderer_->application_surface_id()
-                                                        : Renderer2D::kMissingApplicationSurface);
+                                                        : Renderer::kMissingApplicationSurface);
             return true;
         }, nullptr);
 

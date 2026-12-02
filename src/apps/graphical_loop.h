@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "platform/sdl_host.h"
 #include "runtime/game_runtime.h"
 
@@ -12,7 +12,7 @@ namespace gms {
 // A display refresh may contain zero or several game steps. Only a game step
 // runs Draw events. Idle refreshes and interrupted steps reuse the last display surface.
 inline Status run_graphical_tick(
-    GameRuntime& runtime, Renderer2D& renderer, const FrameInfo& frame,
+    GameRuntime& runtime, Renderer& renderer, const FrameInfo& frame,
     double& accumulator, bool single_step, const std::function<Status()>& after_step = {}) {
     const bool force_step = single_step || frame.frame_index == 0;
     if (!force_step) accumulator += std::min(frame.dt_seconds, 0.1);

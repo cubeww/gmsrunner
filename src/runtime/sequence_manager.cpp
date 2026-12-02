@@ -1,7 +1,7 @@
 #include "runtime/sequence_manager.h"
 
 #include "audio/audio_engine.h"
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "runtime/game_runtime.h"
 #include "vm/vm.h"
 
@@ -932,7 +932,7 @@ void SequenceManager::render_track_list(
     double parent_sx, double parent_sy,
     double parent_angle,
     float parent_r, float parent_g, float parent_b, float parent_a,
-    Renderer2D& renderer) const {
+    Renderer& renderer) const {
     if (!tracks) return;
     for (std::size_t i = 0; i < tracks->length(); ++i) {
         const RValue& tv = tracks->get(i);
@@ -1034,7 +1034,7 @@ void SequenceManager::render_track_list(
     }
 }
 
-void SequenceManager::render_instance(const RuntimeSequenceInstance& inst, Renderer2D& renderer, double layer_x, double layer_y) const {
+void SequenceManager::render_instance(const RuntimeSequenceInstance& inst, Renderer& renderer, double layer_x, double layer_y) const {
     if (!inst.alive || !inst.sequence_struct) return;
     const double ox = read_field_real(inst.sequence_struct.get(), "xorigin", 0.0);
     const double oy = read_field_real(inst.sequence_struct.get(), "yorigin", 0.0);

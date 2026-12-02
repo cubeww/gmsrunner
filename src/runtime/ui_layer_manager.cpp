@@ -1,6 +1,6 @@
 #include "runtime/ui_layer_manager.h"
 
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "runtime/sequence_manager.h"
 #include "vm/vm.h"
 
@@ -518,7 +518,7 @@ void UiLayerManager::load_from_wad(const GameData& data, Vm& vm) {
 void UiLayerManager::render_node_recursive(
     const FlexPanelNode* node,
     float offset_x, float offset_y,
-    Renderer2D& renderer,
+    Renderer& renderer,
     const SequenceManager* sequences) const {
     if (!node || !node->yg || !node->visible) return;
     if (YGNodeStyleGetDisplay(node->yg) == YGDisplayNone) return;
@@ -568,7 +568,7 @@ void UiLayerManager::render_ui_layers(
     std::int32_t draw_space,
     float viewport_x, float viewport_y,
     float viewport_w, float viewport_h,
-    Renderer2D& renderer,
+    Renderer& renderer,
     const SequenceManager* sequences) {
     if (ui_layer_root_ids_.empty()) return;
     for (std::int32_t rid : ui_layer_root_ids_) {

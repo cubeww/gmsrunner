@@ -1,7 +1,7 @@
 #include "apps/graphical_loop.h"
 #include "core/log.h"
 #include "gfx/gl_state.h"
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "platform/sdl_host.h"
 #include "platform/vfs.h"
 #include "runtime/game_runtime.h"
@@ -277,7 +277,7 @@ int main(int argc, char** argv) {
     const GLContextInfo gl_info = gl_info_cache.query_context_info();
     log_info("gfx", log_format("GL: %s | %s", gl_info.version.c_str(), gl_info.renderer.c_str()));
 
-    Renderer2D renderer;
+    Renderer renderer;
     if (const Status s = renderer.init(data); !s) {
         log_error("gfx", s.error().message);
         host.shutdown();

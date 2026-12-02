@@ -1,6 +1,6 @@
 #include "physics/physics_world.h"
 
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "vm/vm.h"
 #include "vm/yy_object.h"
 
@@ -1525,7 +1525,7 @@ const PhysicsCollisionState* PhysicsWorld::get_collision_state(std::int32_t id) 
 // Debug Drawing
 // ---------------------------------------------------------------------------
 
-void PhysicsWorld::draw_instance_debug(Renderer2D& renderer, std::int32_t instance_id) const {
+void PhysicsWorld::draw_instance_debug(Renderer& renderer, std::int32_t instance_id) const {
     const BodyRecord* rec = find_body(instance_id);
     if (!rec || !rec->body) return;
     const float mtp = meter_to_pixel();
@@ -1561,7 +1561,7 @@ void PhysicsWorld::draw_instance_debug(Renderer2D& renderer, std::int32_t instan
     }
 }
 
-void PhysicsWorld::draw_world_debug(Renderer2D& renderer, std::uint32_t flags) const {
+void PhysicsWorld::draw_world_debug(Renderer& renderer, std::uint32_t flags) const {
     if (!world_) return;
     const float mtp = meter_to_pixel();
 
@@ -1830,7 +1830,7 @@ void PhysicsWorld::particle_group_stats(
 }
 
 void PhysicsWorld::particle_draw(
-    Renderer2D& renderer, std::uint32_t flags, std::uint32_t category,
+    Renderer& renderer, std::uint32_t flags, std::uint32_t category,
     std::int32_t sprite_id, std::int32_t subimg, float xscale, float yscale,
     float rot, std::uint32_t col, float alpha, bool use_ext) const {
     for (const PhysicsParticle& p : particles_) {

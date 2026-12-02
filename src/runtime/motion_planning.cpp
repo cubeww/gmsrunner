@@ -1,6 +1,6 @@
 #include "runtime/motion_planning.h"
 
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -496,7 +496,7 @@ bool MotionPlanning::grid_path(
     return true;
 }
 
-void MotionPlanning::grid_draw(std::int32_t id, Renderer2D& renderer) const {
+void MotionPlanning::grid_draw(std::int32_t id, Renderer& renderer) const {
     const MpGrid* g = get_grid(id);
     if (g == nullptr || !renderer.is_initialized()) return;
     const float alpha = renderer.get_alpha();

@@ -16,7 +16,7 @@ namespace gms {
 
 class AssetManager;
 class ParticleManager;
-class Renderer2D;
+class Renderer;
 class SequenceManager;
 
 // GM layerelementtype_* constants
@@ -212,19 +212,19 @@ public:
     void render_element(
         const RuntimeLayer& layer, const RuntimeLayerElement& element,
         const GameData& data,
-        Renderer2D& renderer,
+        Renderer& renderer,
         ParticleManager& particles,
         float vx, float vy, float vw, float vh,
         const SequenceManager* sequences = nullptr) const;
     void render_tilemap_element(
         const RuntimeLayerElement& el,
         const GameData& data,
-        Renderer2D& renderer,
+        Renderer& renderer,
         double base_x, double base_y,
         float vx, float vy, float vw, float vh) const;
     void draw_single_tile(
         const GameData& data,
-        Renderer2D& renderer,
+        Renderer& renderer,
         std::int32_t tileset_id,
         std::uint32_t tile_data,
         double x, double y,

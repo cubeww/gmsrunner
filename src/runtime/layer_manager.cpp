@@ -1,6 +1,6 @@
 #include "runtime/layer_manager.h"
 
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "runtime/asset_manager.h"
 #include "runtime/particle_system.h"
 #include "runtime/sequence_manager.h"
@@ -673,7 +673,7 @@ void LayerManager::tilemap_clear(std::int32_t el_id, std::uint32_t tile_data) no
 
 void LayerManager::draw_single_tile(
     const GameData& data,
-    Renderer2D& renderer,
+    Renderer& renderer,
     std::int32_t tileset_id,
     std::uint32_t tile_data,
     double x, double y,
@@ -716,7 +716,7 @@ void LayerManager::draw_single_tile(
 void LayerManager::render_tilemap_element(
     const RuntimeLayerElement& el,
     const GameData& data,
-    Renderer2D& renderer,
+    Renderer& renderer,
     double base_x, double base_y,
     float vx, float vy, float vw, float vh) const {
     if (el.tm_tileset < 0 || static_cast<std::size_t>(el.tm_tileset) >= data.backgrounds.size()) return;
@@ -788,7 +788,7 @@ void LayerManager::render_tilemap_element(
 void LayerManager::render_element(
     const RuntimeLayer& layer, const RuntimeLayerElement& el,
     const GameData& data,
-    Renderer2D& renderer,
+    Renderer& renderer,
     ParticleManager& particles,
     float vx, float vy, float vw, float vh,
     const SequenceManager* sequences) const {

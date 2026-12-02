@@ -4,7 +4,7 @@
 #include "core/utf8.h"
 #include "ext/extension_registry.h"
 #include "gfx/mat4.h"
-#include "gfx/renderer_2d.h"
+#include "gfx/renderer.h"
 #include "physics/physics_world.h"
 #include "platform/net.h"
 #include "platform/vfs.h"
@@ -3678,21 +3678,21 @@ void register_2d_builtins(GameRuntime& runtime) {
         auto* r = rt(v);
         if (!r || n < 1u) return RValue::make_real(0.0);
         float w = 0.0f, h = 0.0f;
-        Renderer2D::measure_text_cpu(r->game_data(), r->get_draw_font(), a[0].to_gml_string(), w, h, -1.0f, -1.0f, &r->assets());
+        Renderer::measure_text_cpu(r->game_data(), r->get_draw_font(), a[0].to_gml_string(), w, h, -1.0f, -1.0f, &r->assets());
         return RValue::make_real(static_cast<double>(w));
     });
     vm.register_builtin("string_height", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
         auto* r = rt(v);
         if (!r || n < 1u) return RValue::make_real(0.0);
         float w = 0.0f, h = 0.0f;
-        Renderer2D::measure_text_cpu(r->game_data(), r->get_draw_font(), a[0].to_gml_string(), w, h, -1.0f, -1.0f, &r->assets());
+        Renderer::measure_text_cpu(r->game_data(), r->get_draw_font(), a[0].to_gml_string(), w, h, -1.0f, -1.0f, &r->assets());
         return RValue::make_real(static_cast<double>(h));
     });
     vm.register_builtin("string_width_ext", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
         auto* r = rt(v);
         if (!r || n < 3u) return RValue::make_real(0.0);
         float w = 0.0f, h = 0.0f;
-        Renderer2D::measure_text_cpu(r->game_data(), r->get_draw_font(), a[0].to_gml_string(), w, h,
+        Renderer::measure_text_cpu(r->game_data(), r->get_draw_font(), a[0].to_gml_string(), w, h,
                                      static_cast<float>(a[1].as_real()), static_cast<float>(a[2].as_real()), &r->assets());
         return RValue::make_real(static_cast<double>(w));
     });
@@ -3700,7 +3700,7 @@ void register_2d_builtins(GameRuntime& runtime) {
         auto* r = rt(v);
         if (!r || n < 3u) return RValue::make_real(0.0);
         float w = 0.0f, h = 0.0f;
-        Renderer2D::measure_text_cpu(r->game_data(), r->get_draw_font(), a[0].to_gml_string(), w, h,
+        Renderer::measure_text_cpu(r->game_data(), r->get_draw_font(), a[0].to_gml_string(), w, h,
                                      static_cast<float>(a[1].as_real()), static_cast<float>(a[2].as_real()), &r->assets());
         return RValue::make_real(static_cast<double>(h));
     });

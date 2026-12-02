@@ -121,7 +121,7 @@ target_link_libraries(gms_vm PUBLIC
 gms_apply_compiler_options(gms_vm)
 
 # ---------------------------------------------------------------------------
-# gms_gfx: OpenGL 3.3 Core / WebGL 2.0 2D batch renderer & state cache
+# gms_gfx: OpenGL 3.3 Core / WebGL 2.0 2D/3D renderer & state cache
 # ---------------------------------------------------------------------------
 set(GMS_FONT_ATLAS "${GMS_SRC_DIR}/gfx/builtin_font/FONT_builtin.png")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GMS_FONT_ATLAS}")
@@ -137,10 +137,8 @@ add_library(gms_gfx STATIC
     "${GMS_SRC_DIR}/gfx/gl_state.cpp"
     "${GMS_SRC_DIR}/gfx/gl_state.h"
     "${GMS_SRC_DIR}/gfx/mat4.h"
-    "${GMS_SRC_DIR}/gfx/renderer_2d.cpp"
-    "${GMS_SRC_DIR}/gfx/renderer_2d.h"
-    "${GMS_SRC_DIR}/gfx/renderer_3d.cpp"
-    "${GMS_SRC_DIR}/gfx/renderer_phase5.cpp"
+    "${GMS_SRC_DIR}/gfx/renderer.cpp"
+    "${GMS_SRC_DIR}/gfx/renderer.h"
     "${GMS_SRC_DIR}/gfx/shader_manager.cpp"
     "${GMS_SRC_DIR}/gfx/shader_manager.h"
     "${GMS_SRC_DIR}/gfx/shader_translator.cpp"
