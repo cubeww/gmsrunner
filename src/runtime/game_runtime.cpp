@@ -42,6 +42,23 @@ constexpr std::int32_t kEvDrawPost = 77;
 constexpr std::int32_t kVkNoKey = 0;
 constexpr std::int32_t kVkAnyKey = 1;
 
+double follow_view_axis(double position, double size, double target, double border,
+                        double speed, double room_size) {
+    const double pixel = std::floor(static_cast<float>(target));
+    double destination = position;
+    if (border * 2.0 >= size) {
+        destination = pixel - size * 0.5;
+    } else if (pixel - border < position) {
+        destination = pixel - border;
+    } else if (pixel + border > position + size) {
+        destination = pixel + border - size;
+    }
+    // Apply the far edge last, including when the view is larger than the room.
+    destination = std::min(std::max(destination, 0.0), room_size - size);
+    if (speed < 0.0) return destination;
+    return position + std::clamp(destination - position, -speed, speed);
+}
+
 std::tm current_local_tm() {
     const std::time_t now = std::time(nullptr);
     std::tm out{};
@@ -1221,23 +1238,10 @@ void GameRuntime::update_views() {
         InstanceObject* target = (v.follow_object >= 100000)
             ? vm_.find_instance_by_id(v.follow_object)
             : vm_.find_first_instance_of(v.follow_object);
-        if (target == nullptr) continue;
+        if (target == nullptr || !target->active) continue;
 
-        double dest_x = v.view_x;
-        double dest_y = v.view_y;
-        if (target->x < v.view_x + v.hborder) dest_x = target->x - v.hborder;
-        else if (target->x > v.view_x + v.view_w - v.hborder) dest_x = target->x - (v.view_w - v.hborder);
-        if (target->y < v.view_y + v.vborder) dest_y = target->y - v.vborder;
-        else if (target->y > v.view_y + v.view_h - v.vborder) dest_y = target->y - (v.view_h - v.vborder);
-
-        dest_x = std::clamp(dest_x, 0.0, std::max(0.0, rw - v.view_w));
-        dest_y = std::clamp(dest_y, 0.0, std::max(0.0, rh - v.view_h));
-
-        if (v.hspeed >= 0.0) v.view_x += std::clamp(dest_x - v.view_x, -v.hspeed, v.hspeed);
-        else v.view_x = dest_x;
-        if (v.vspeed >= 0.0) v.view_y += std::clamp(dest_y - v.view_y, -v.vspeed, v.vspeed);
-        else v.view_y = dest_y;
-
+        v.view_x = follow_view_axis(v.view_x, v.view_w, target->x, v.hborder, v.hspeed, rw);
+        v.view_y = follow_view_axis(v.view_y, v.view_h, target->y, v.vborder, v.vspeed, rh);
         cameras_.sync_view_to_camera(vi, v);
     }
 }
