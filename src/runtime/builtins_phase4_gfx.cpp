@@ -629,7 +629,7 @@ RValue bi_p4_sprite_get_name(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*
 RValue bi_p4_sprite_get_number(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
     auto* r = rt(vm);
     const SpriteAsset* s = (r && n >= 1u) ? r->assets().get_sprite_asset(a[0].as_int32()) : nullptr;
-    return RValue::make_real(s ? static_cast<double>(s->frame_tpag_indices.size()) : 0.0);
+    return RValue::make_real(s ? static_cast<double>(s->frame_count()) : 0.0);
 }
 RValue bi_p4_sprite_get_width(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
     auto* r = rt(vm);

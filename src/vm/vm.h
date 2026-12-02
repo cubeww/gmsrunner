@@ -101,7 +101,8 @@ struct CallFrame {
     std::size_t stack_base = 0;
     std::size_t env_base = 0;
     std::size_t arg_base = 0;
-    std::size_t arg_count = 0;
+    std::size_t arg_count = 0; // Number supplied by the caller.
+    std::size_t arg_slot_count = 0;
     std::size_t local_base = 0;
     std::uint16_t local_count = 0;
     std::unordered_map<std::uint32_t, RValue> extra_locals;
@@ -149,6 +150,10 @@ public:
 
     // Register a custom or built-in function by name (can be called before or after init).
     void register_builtin(std::string_view name, BuiltinFn fn);
+    [[nodiscard]] const std::vector<std::string>& builtin_names() const noexcept { return builtin_names_; }
+    [[nodiscard]] BuiltinFn builtin_by_index(std::size_t idx) const noexcept {
+        return idx < builtin_fns_.size() ? builtin_fns_[idx] : nullptr;
+    }
 
     // Register a built-in variable accessor by name (bound to numeric ID on LinkedVarSymbol).
     std::int32_t register_builtin_var(
@@ -164,7 +169,7 @@ public:
     }
     const RValue* current_arg_ptr(std::size_t index) const noexcept {
         const CallFrame* cf = current_frame();
-        if (cf != nullptr && index < cf->arg_count) {
+        if (cf != nullptr && index < cf->arg_slot_count) {
             return &frame_args_stack_[cf->arg_base + index];
         }
         return nullptr;
@@ -187,6 +192,11 @@ public:
         layer_depth_cb_ = std::move(depth);
         remove_layer_cb_ = std::move(remove);
     }
+    void set_instance_lifecycle_callbacks(std::function<void(InstanceObject&)> pre_create,
+                                          std::function<void(std::int32_t)> destroyed) {
+        pre_create_inst_cb_ = std::move(pre_create);
+        destroyed_inst_cb_ = std::move(destroyed);
+    }
     void set_room_loaded_callback(RoomLoadedCallback cb) { room_loaded_cb_ = std::move(cb); }
     void set_persistent_room_callbacks(
         std::function<void(std::int32_t, std::vector<InstanceHandle>)> suspend,
@@ -205,6 +215,10 @@ public:
         Vm& vm_;
     };
     void set_gc_roots_callback(GcRootsCallback cb) { gc_roots_cb_ = std::move(cb); }
+    void set_extension_fallback(
+        std::function<bool(std::string_view, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t, RValue&)> cb) {
+        extension_fallback_cb_ = std::move(cb);
+    }
     void set_sprite_lookup_hook(SpriteLookupFn fn) noexcept { sprite_lookup_fn_ = fn; }
     [[nodiscard]] const SpriteAsset* lookup_sprite(std::int32_t sprite_index) const noexcept;
 
@@ -276,6 +290,7 @@ public:
     // Cached bounding box (leaves cached_bbox intact when querying hypothetical positions).
     InstanceBBox compute_instance_bbox(const InstanceObject& inst, double at_x, double at_y) const;
     const InstanceBBox& get_instance_bbox(const InstanceObject& inst) const;
+    InstanceBBox get_runner_bbox(const InstanceObject& inst) const;
 
     // Visits active, non-destroyed instances matching `target` (-3 all, >=100000 instance_id,
     // >=0 object_index + descendants) in creation order. Stops early if fn(inst) returns false.
@@ -538,6 +553,9 @@ private:
     bool has_any_outside_or_boundary_events_ = false;
 
     std::unordered_map<std::string, BuiltinFn> builtin_registry_;
+    std::vector<std::string> builtin_names_;
+    std::vector<BuiltinFn> builtin_fns_;
+    std::unordered_map<std::string, std::size_t> builtin_name_to_idx_;
     std::vector<BuiltinFn> func_builtins_;
     std::vector<BuiltinVarEntry> builtin_vars_;
     std::unordered_map<std::string, std::int32_t> builtin_var_name_to_id_;
@@ -593,9 +611,12 @@ private:
     std::function<bool(InstanceObject&, bool)> bind_layer_cb_;
     std::function<void(InstanceObject&, double)> layer_depth_cb_;
     std::function<void(std::int32_t)> remove_layer_cb_;
+    std::function<void(InstanceObject&)> pre_create_inst_cb_;
+    std::function<void(std::int32_t)> destroyed_inst_cb_;
     std::function<void(std::int32_t, std::vector<InstanceHandle>)> suspend_room_cb_;
     std::function<bool(std::int32_t)> resume_room_cb_;
     GcRootsCallback gc_roots_cb_;
+    std::function<bool(std::string_view, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t, RValue&)> extension_fallback_cb_;
     std::vector<const RValue*> builtin_roots_;
     SpriteLookupFn sprite_lookup_fn_ = nullptr;
 

@@ -7,6 +7,7 @@
 #include "runtime/builtins_dnd.h"
 #include "runtime/builtins_phase4.h"
 #include "runtime/builtins_phase5.h"
+#include "runtime/builtins_phase6.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,8 +17,6 @@
 namespace gms {
 
 namespace {
-
-constexpr double kPi = 3.14159265358979323846;
 
 constexpr std::int32_t kEvStep = 3;
 constexpr std::int32_t kEvKeyboard = 5;
@@ -125,10 +124,24 @@ Status GameRuntime::init(
     pending_async_events_.clear();
     timezone_mode_ = 0;
 
+    // Initialize Phase 6 subsystems
+    physics_.init(data);
+    sequences_.init(data, vm_);
+    fx_.init(data);
+    ui_layers_.clear_all();
+    net_.init();
+
     vm_.set_user_data(this);
     vm_.set_sprite_lookup_hook(&GameRuntime::sprite_lookup_trampoline);
     vm_.set_extra_builtin_hooks(nullptr, nullptr);
     vm_.set_room_loaded_callback([this](std::int32_t room_idx) { on_room_loaded(room_idx); });
+    vm_.set_instance_lifecycle_callbacks(
+        [this](InstanceObject& inst) {
+            if (physics_.has_world()) physics_.build_object_body(inst);
+        },
+        [this](std::int32_t inst_id) {
+            physics_.destroy_instance_body(inst_id);
+        });
     if (data.profile.is_gms2) {
         vm_.set_instance_layer_callbacks(
             [this](InstanceObject& inst, bool placed) { return layers_.bind_instance(inst, placed); },
@@ -138,6 +151,12 @@ Status GameRuntime::init(
         vm_.set_persistent_room_callbacks(
             [this](std::int32_t id, std::vector<InstanceHandle> residents) {
                 SavedRoom room = capture_room();
+                if (physics_.has_world()) {
+                    // Persistent instances travel on to the next room; its residents stay in this world.
+                    for (const auto& survivor : vm_.instances()) physics_.destroy_instance_body(survivor->instance_id);
+                    room.physics = std::make_unique<PhysicsWorld>();
+                    physics_.swap_room_state(*room.physics);
+                }
                 room.instances = std::move(residents);
                 suspended_rooms_.insert_or_assign(id, std::move(room));
             },
@@ -156,6 +175,8 @@ Status GameRuntime::init(
         if (layer_script_instance_) roots.objects.push_back(layer_script_instance_.get());
         for (const auto& [id, manager] : inactive_layers_) manager.gather_gc_roots(roots);
         time_sources_.gather_gc_roots(roots);
+        sequences_.gather_gc_roots(roots);
+        ui_layers_.gather_gc_roots(roots);
         for (const auto& ev : pending_async_events_) {
             for (const auto& [k, v] : ev.entries) roots.values.push_back(&v);
         }
@@ -169,6 +190,9 @@ Status GameRuntime::init(
     register_phase4_builtins(*this);
     register_dnd_builtins(*this);
     register_phase5_builtins(*this);
+    register_phase6_builtins(*this);
+    extensions_.init(data, *this, config.allow_native_extensions);
+    ui_layers_.load_from_wad(data, vm_);
 
     if (const Status s = audio_.init(data, !config.headless && config.enable_audio_device, vfs_); !s) {
         log_warn("runtime", s.error().message);
@@ -190,6 +214,14 @@ void GameRuntime::shutdown() {
     vm_.set_gc_roots_callback({});
     vm_.set_persistent_room_callbacks({}, {});
     vm_.set_instance_layer_callbacks({}, {}, {});
+    vm_.set_instance_lifecycle_callbacks({}, {});
+    vm_.set_extension_fallback({});
+    extensions_.shutdown();
+    net_.shutdown();
+    ui_layers_.clear_all();
+    fx_.clear_all();
+    sequences_.clear_all();
+    physics_.clear_all();
     pending_game_load_.reset();
     suspended_rooms_.clear();
     inactive_layers_.clear();
@@ -236,6 +268,8 @@ Status GameRuntime::start_game() {
     layer_script_instance_.reset();
     pending_async_events_.clear();
     time_sources_.clear_all();
+    physics_.clear_all();
+    sequences_.clear_room_instances();
     reset_dnd_particles();
     legacy_load_name_.clear();
     game_display_ = {};
@@ -346,12 +380,24 @@ void GameRuntime::on_room_loaded(std::int32_t room_index) {
         cameras_.sync_camera_to_view(i, views_[static_cast<std::size_t>(i)]);
     }
 
+    for (const auto lid : layers_.draw_order()) {
+        for (const auto eid : layers_.layer_get_all_elements(lid)) {
+            const auto* el = layers_.get_element(eid);
+            if (!el) continue;
+            if (el->type == LayerElementType::Sequence) sequences_.destroy_instance(el->seq_inst_id);
+            if (el->type == LayerElementType::ParticleSystem) {
+                const auto* ps = particles_.get_system(el->part_sys_id);
+                if (ps && ps->asset_room >= 0) particles_.system_destroy(el->part_sys_id);
+            }
+        }
+    }
+
     if (data_->profile.is_gms2) {
         LayerManager previous = std::move(layers_);
         if (auto stored = inactive_layers_.extract(room_index); !stored.empty()) {
             layers_ = std::move(stored.mapped());
         } else {
-            layers_.load_from_room(*data_, room_index);
+            load_room_layers(layers_, room_index);
         }
         layers_.set_tilemap_global_mask(previous.tilemap_global_mask());
         layers_.set_force_draw_depth(previous.is_draw_depth_forced(), previous.forced_depth());
@@ -368,6 +414,21 @@ void GameRuntime::on_room_loaded(std::int32_t room_index) {
         }
     }
 
+    // Initialize room Box2D physics world and rebuild bodies for surviving persistent instances
+    const auto saved = suspended_rooms_.find(room_index);
+    if (saved != suspended_rooms_.end() && saved->second.physics) {
+        physics_.swap_room_state(*saved->second.physics);
+    } else {
+        physics_.on_room_loaded(room, target_fps());
+    }
+    if (physics_.has_world()) {
+        for (const auto& inst : vm_.instances()) {
+            if (inst && !inst->destroyed) {
+                physics_.build_object_body(*inst);
+            }
+        }
+    }
+
     // Populate mutable GMS1 room tile list
     room_tiles_.clear();
     tile_id_to_slot_.clear();
@@ -380,11 +441,58 @@ void GameRuntime::on_room_loaded(std::int32_t room_index) {
     }
 }
 
+void GameRuntime::load_room_layers(LayerManager& manager, std::int32_t room_index) {
+    manager.load_from_room(*data_, room_index);
+    const auto& room = data_->rooms[static_cast<std::size_t>(room_index)];
+    for (const RoomLayer& src_layer : room.layers) {
+        const std::int32_t lid = static_cast<std::int32_t>(src_layer.id);
+        if (!src_layer.effect_type.empty()) {
+            if (RuntimeLayer* rl = manager.get_layer_mut(lid)) {
+                StructObject* fx_st = fx_.fx_create_from_layer(vm_, src_layer.effect_type, src_layer.effect_props);
+                rl->fx_struct = RValue::make_object(fx_st);
+                rl->fx_enabled = src_layer.effect_enabled;
+                FxManager::fx_set_single_layer(rl->fx_struct, src_layer.type != RoomLayerType::Effect);
+            }
+        }
+        for (const LayerSequenceAsset& lseq : src_layer.asset_sequences) {
+            const std::int32_t eid = manager.create_sequence_element(lid, -1, lseq.name);
+            if (eid >= 0) {
+                const std::int32_t sid = sequences_.create_instance(
+                    vm_, lid, eid, static_cast<double>(lseq.x), static_cast<double>(lseq.y),
+                    RValue::make_real(static_cast<double>(lseq.sequence_id)));
+                if (auto* el = manager.get_element_mut(eid)) el->seq_inst_id = sid;
+                if (auto* si = sequences_.get_instance(sid)) {
+                    si->room_index = room_index;
+                    si->xscale = static_cast<double>(lseq.scale_x);
+                    si->yscale = static_cast<double>(lseq.scale_y);
+                    si->angle = static_cast<double>(lseq.rotation);
+                    si->headpos = static_cast<double>(lseq.head_position);
+                    si->speedscale = static_cast<double>(lseq.anim_speed);
+                }
+            }
+        }
+        for (const LayerParticleAsset& lpart : src_layer.asset_particles) {
+            const std::int32_t ps_id = particles_.system_create_from_asset(*data_, lpart.psys_id, rng_);
+            if (ps_id >= 0) {
+                particles_.system_position(ps_id, static_cast<double>(lpart.x), static_cast<double>(lpart.y));
+                particles_.system_angle(ps_id, static_cast<double>(lpart.rotation));
+                particles_.system_color(ps_id, lpart.color & 0xFFFFFFu,
+                                        static_cast<float>((lpart.color >> 24u) & 0xFFu) / 255.0f);
+                manager.attach_particle_system(lid, ps_id);
+                if (auto* ps = particles_.get_system(ps_id)) {
+                    ps->managed_by_layer = true;
+                    ps->asset_room = room_index;
+                }
+            }
+        }
+    }
+}
+
 LayerManager& GameRuntime::target_layers() {
     if (layer_target_room_ < 0 || layer_target_room_ == vm_.current_room() ||
         static_cast<std::size_t>(layer_target_room_) >= data_->rooms.size()) return layers_;
     auto [it, created] = inactive_layers_.try_emplace(layer_target_room_);
-    if (created) it->second.load_from_room(*data_, layer_target_room_);
+    if (created) load_room_layers(it->second, layer_target_room_);
     return it->second;
 }
 
@@ -402,6 +510,11 @@ void GameRuntime::destroy_layer_contents(LayerManager& manager, std::int32_t lid
                 }
                 manager.element_destroy(eid);
             } else if (remove_layer) {
+                if (el->type == LayerElementType::Sequence) sequences_.destroy_instance(el->seq_inst_id);
+                if (el->type == LayerElementType::ParticleSystem) {
+                    const auto* ps = particles_.get_system(el->part_sys_id);
+                    if (ps && ps->asset_room >= 0) particles_.system_destroy(el->part_sys_id);
+                }
                 manager.element_destroy(eid);
             }
         }
@@ -743,7 +856,80 @@ void GameRuntime::queue_async_event(std::int32_t ev_subtype, std::vector<std::pa
     pending_async_events_.push_back(PendingAsyncEvent{ev_subtype, std::move(entries)});
 }
 
+Status GameRuntime::broadcast_sequence_message(std::int32_t element_id, const RValue& message) {
+    const auto previous = event_data_;
+    const auto map = ds_.map_create();
+    ds_.map_set(map, RValue::make_string("event_type"), RValue::make_string("sequence event"));
+    ds_.map_set(map, RValue::make_string("element_id"), RValue::make_real(element_id));
+    ds_.map_set(map, RValue::make_string("message"), message);
+    event_data_ = map;
+    const auto result = vm_.perform_event_all(kEvOther, 76);
+    event_data_ = previous;
+    ds_.map_destroy(map);
+    return result;
+}
+
 Status GameRuntime::dispatch_async_events() {
+    // Poll non-blocking HTTP and network sockets before draining queued async events
+    std::vector<HttpEvent> http_evs;
+    std::vector<NetworkEvent> net_evs;
+    net_.poll(http_evs, net_evs);
+
+    for (HttpEvent& hev : http_evs) {
+        if (hev.status == 0 && !hev.save_file_path.empty()) {
+            const auto* bytes = reinterpret_cast<const std::uint8_t*>(hev.result.data());
+            if (!vfs_ || !vfs_->write_save_file(hev.save_file_path, {bytes, hev.result.size()})) {
+                hev.status = -1;
+                hev.result.clear();
+            } else {
+                hev.result = std::move(hev.save_file_path);
+            }
+        }
+        const std::int32_t hdr_map = ds_.map_create();
+        for (const auto& [hk, hv] : hev.response_headers) {
+            ds_.map_set(hdr_map, RValue::make_string(hk), RValue::make_string(hv));
+        }
+        PendingAsyncEvent pev{};
+        pev.subtype = 62; // Async - HTTP
+        pev.owned_ds_map = hdr_map;
+        pev.entries = {
+            {"id", RValue::make_real(static_cast<double>(hev.id))},
+            {"status", RValue::make_real(static_cast<double>(hev.status))},
+            {"http_status", RValue::make_real(static_cast<double>(hev.http_status))},
+            {"url", RValue::make_string(std::move(hev.url))},
+            {"result", RValue::make_string(std::move(hev.result))},
+            {"contentLength", RValue::make_real(static_cast<double>(hev.content_length))},
+            {"sizeDownloaded", RValue::make_real(static_cast<double>(hev.size_downloaded))},
+            {"response_headers", RValue::make_real(static_cast<double>(hdr_map))},
+        };
+        pending_async_events_.push_back(std::move(pev));
+    }
+
+    for (NetworkEvent& nev : net_evs) {
+        PendingAsyncEvent pev{};
+        pev.subtype = 68; // Async - Networking
+        pev.entries = {
+            {"id", RValue::make_real(static_cast<double>(nev.id))},
+            {"type", RValue::make_real(static_cast<double>(nev.type))},
+            {"ip", RValue::make_string(std::move(nev.ip))},
+            {"port", RValue::make_real(static_cast<double>(nev.port))},
+            {"socket", RValue::make_real(static_cast<double>(nev.socket))},
+            {"succeeded", RValue::make_bool(nev.succeeded)},
+        };
+        if (nev.type == kNetEventData) {
+            const std::size_t sz = nev.data.size();
+            const std::int32_t buf_id = files_.buffer_create(std::max<std::size_t>(1u, sz), 0, 1);
+            if (sz > 0u) {
+                files_.buffer_write_raw_bytes(buf_id, 0u, nev.data.data(), sz);
+            }
+            files_.buffer_seek(buf_id, 0, 0);
+            pev.owned_buffer = buf_id;
+            pev.entries.emplace_back("buffer", RValue::make_real(static_cast<double>(buf_id)));
+            pev.entries.emplace_back("size", RValue::make_real(static_cast<double>(sz)));
+        }
+        pending_async_events_.push_back(std::move(pev));
+    }
+
     if (pending_async_events_.empty()) return Status::ok_result();
     auto queue = std::move(pending_async_events_);
     pending_async_events_.clear();
@@ -758,6 +944,8 @@ Status GameRuntime::dispatch_async_events() {
         const Status s = vm_.perform_event_all(kEvAsync, ev.subtype);
         async_load_ = prev_async;
         ds_.map_destroy(map_id);
+        if (ev.owned_ds_map >= 0) ds_.map_destroy(ev.owned_ds_map);
+        if (ev.owned_buffer >= 0) files_.buffer_delete(ev.owned_buffer);
         if (!s) return s;
         if (vm_.finish_event_phase()) return Status::ok_result();
     }
@@ -1010,6 +1198,9 @@ Status GameRuntime::dispatch_mouse_events() {
 Status GameRuntime::dispatch_step_collisions() {
     return vm_.dispatch_collisions(
         [this](const InstanceObject& a, const InstanceObject& b) {
+            if (physics_.has_world() && physics_.has_body(a.instance_id) && physics_.has_body(b.instance_id)) {
+                return false; // Handled by Box2D physics world step
+            }
             return collision_.instances_collide(a, a.x, a.y, b, b.x, b.y, true);
         },
         [this](InstanceObject& inst) { paths_.advance_instance_path(inst); });
@@ -1154,6 +1345,10 @@ Status GameRuntime::run_step_events() {
     if (vm_.finish_event_phase()) return Status::ok_result();
 
     // 4. Normal Step
+    const double fx_now = current_time_ms() * 0.001;
+    for (const auto& [id, layer] : layers_.layers()) {
+        if (layer.visible && layer.fx_struct.is_object()) FxManager::step(layer.fx_struct, fx_now);
+    }
     if (const Status s = vm_.perform_event_all(kEvStep, kEvStepNormal); !s) return s;
     if (vm_.finish_event_phase()) return Status::ok_result();
 
@@ -1164,25 +1359,8 @@ Status GameRuntime::run_step_events() {
         for (std::size_t i = 0; i < count && i < vm_.instances().size(); ++i) {
             InstanceObject* inst = vm_.instances()[i].get();
             if (inst == nullptr || !inst->active || inst->destroyed) continue;
-            if (inst->friction != 0.0 && inst->speed != 0.0) {
-                const double ns = (std::fabs(inst->speed) <= inst->friction)
-                    ? 0.0 : (inst->speed - std::copysign(inst->friction, inst->speed));
-                inst->speed = ns;
-                const double rad = inst->direction * (kPi / 180.0);
-                inst->hspeed = inst->speed * std::cos(rad);
-                inst->vspeed = -inst->speed * std::sin(rad);
-            }
-            if (inst->gravity != 0.0) {
-                const double rad = inst->gravity_direction * (kPi / 180.0);
-                inst->hspeed += inst->gravity * std::cos(rad);
-                inst->vspeed -= inst->gravity * std::sin(rad);
-                inst->speed = std::hypot(inst->hspeed, inst->vspeed);
-                if (inst->speed > 0.0) {
-                    double deg = std::atan2(-inst->vspeed, inst->hspeed) * (180.0 / kPi);
-                    if (deg < 0.0) deg += 360.0;
-                    inst->direction = deg;
-                }
-            }
+            if (physics_.has_world() && physics_.has_body(inst->instance_id)) continue;
+            inst->adapt_speed();
             if (inst->path_index >= 0 && inst->create_counter <= cutoff) {
                 const bool reached_end = paths_.advance_instance_path(*inst);
                 inst->mark_bbox_dirty();
@@ -1198,6 +1376,12 @@ Status GameRuntime::run_step_events() {
         }
     }
     if (vm_.finish_event_phase()) return Status::ok_result();
+
+    // 5.5 Box2D Physics World Step & Physics Collisions
+    if (physics_.has_world()) {
+        if (const Status s = physics_.step(vm_, target_fps()); !s) return s;
+        if (vm_.finish_event_phase()) return Status::ok_result();
+    }
 
     // 6. Outside Room / Intersect Boundary, then collisions
     if (vm_.has_any_outside_or_boundary_events()) {
@@ -1243,7 +1427,7 @@ Status GameRuntime::run_step_events() {
                 inst->image_speed == 0.0 || inst->sprite_index < 0) continue;
             const SpriteAsset* spr = assets_.get_sprite_asset(inst->sprite_index);
             if (spr == nullptr) continue;
-            const std::size_t num_frames = spr->frame_tpag_indices.size();
+            const std::size_t num_frames = spr->frame_count();
             if (num_frames == 0u) continue;
             const double prev = inst->image_index;
             double step = inst->image_speed;
@@ -1262,8 +1446,10 @@ Status GameRuntime::run_step_events() {
     }
     if (vm_.finish_event_phase()) return Status::ok_result();
 
-    // 9. Particles, Layers, Views, Backgrounds
-    particles_.step_all_auto(rng_);
+    // 9. Particles, Sequences, Layers, Views, Backgrounds
+    particles_.step_all_auto(rng_, vm_.current_room());
+    if (const Status s = sequences_.step_all(vm_, audio_, target_fps()); !s) return s;
+    if (vm_.finish_event_phase()) return Status::ok_result();
     if (data_ != nullptr) {
         layers_.step(*data_, assets_, last_dt_seconds_, target_fps());
     }
@@ -1392,6 +1578,8 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
                         layer_script_instance_->add_ref();
                     }
                     layer_script_instance_->layer_id = it.id;
+                    const bool isolated = rl->fx_enabled && FxManager::fx_get_single_layer(rl->fx_struct)
+                        && renderer_->begin_single_layer_fx();
                     invoke_optional_callback(begin_fn, layer_script_instance_.get());
                     // Draw callbacks may move or destroy any remaining element.
                     for (auto eid : layers_.layer_get_all_elements(it.id)) {
@@ -1403,7 +1591,7 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
                             auto* inst = vm_.find_instance_by_id(el->instance_id);
                             if (inst && inst->layer_id == it.id) draw_instance(inst);
                         } else {
-                            layers_.render_element(*layer, *el, *data_, *renderer_, particles_, vx, vy, vw, vh);
+                            layers_.render_element(*layer, *el, *data_, *renderer_, particles_, vx, vy, vw, vh, &sequences_);
                         }
                     }
                     layer_script_instance_->layer_id = it.id;
@@ -1412,6 +1600,13 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
                         if (prev_shader >= 0) renderer_->shader_set(prev_shader);
                         else renderer_->shader_reset();
                     }
+                    FxPostParams fp{};
+                    if (const auto* layer = layers_.get_layer(it.id); layer && layer->fx_enabled) {
+                        fp = fx_.to_post_params(layer->fx_struct);
+                        fp.camera_x = vx;
+                        fp.camera_y = vy;
+                    }
+                    if (isolated || fp.kind != BuiltinFxKind::None) renderer_->apply_post_fx_on_current_target(fp, isolated);
                 }
             } else if (it.kind == DrawKind::Tile) {
                 if (const RuntimeTile* tile = get_tile(it.id); tile && tile->visible) {
@@ -1431,7 +1626,7 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
     // 5. Draw End
     (void)vm_.perform_event_all(kEvDraw, kEvDrawEnd);
 
-    // 6. Foreground GMS1 room backgrounds
+    // 6. Foreground GMS1 room backgrounds & View-space UI layers
     for (const ActiveBackground& bg : backgrounds_) {
         if (bg.visible && bg.foreground && bg.index >= 0) {
             renderer_->draw_background(
@@ -1442,6 +1637,7 @@ void GameRuntime::render_room_pass(float vx, float vy, float vw, float vh) {
                 static_cast<float>(bg.xscale), static_cast<float>(bg.yscale), 0.0f);
         }
     }
+    ui_layers_.render_ui_layers(2, vx, vy, vw, vh, *renderer_, &sequences_);
 }
 
 void GameRuntime::render_frame(int window_width, int window_height) {
@@ -1520,6 +1716,7 @@ void GameRuntime::render_frame(int window_width, int window_height) {
     (void)vm_.perform_event_all(kEvDraw, kEvDrawGuiBegin);
     (void)vm_.perform_event_all(kEvDraw, kEvDrawGui);
     (void)vm_.perform_event_all(kEvDraw, kEvDrawGuiEnd);
+    ui_layers_.render_ui_layers(1, 0.0f, 0.0f, static_cast<float>(gui_width()), static_cast<float>(gui_height()), *renderer_, &sequences_);
 
     // Optional cursor_sprite & debug virtual keys
     if (cursor_sprite_ >= 0) {
@@ -1998,6 +2195,12 @@ void GameRuntime::register_runtime_builtin_vars() {
             auto* rt = static_cast<GameRuntime*>(vm.user_data()); if (!rt) return false;
             rt->transition_steps_ = val.as_int32(); return true;
         });
+    vm_.register_builtin_var("event_data",
+        [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+            auto* rt = static_cast<GameRuntime*>(vm.user_data());
+            if (!rt) return false;
+            out = RValue::make_real(rt->event_data_); return true;
+        }, nullptr);
     vm_.register_builtin_var("async_load",
         [](Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
             auto* rt = static_cast<GameRuntime*>(vm.user_data()); if (!rt) return false;

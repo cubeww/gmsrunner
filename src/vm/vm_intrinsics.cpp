@@ -43,6 +43,9 @@ std::string resolve_callable_name(const Vm& vm, const RValue& fn) {
         if (m->func_id >= 0 && static_cast<std::size_t>(m->func_id) < vm.program().func_symbols.size()) {
             return strip_script_prefix(vm.program().func_symbols[static_cast<std::size_t>(m->func_id)].name);
         }
+        if (m->builtin_index >= 0 && static_cast<std::size_t>(m->builtin_index) < vm.builtin_names().size()) {
+            return vm.builtin_names()[static_cast<std::size_t>(m->builtin_index)];
+        }
     } else if (fn.is_ref()) {
         const std::int32_t idx = fn.ref_index();
         if (fn.ref_type() == AssetRefType::Function &&
@@ -227,6 +230,7 @@ RValue bi_method(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, 
         const auto* src = static_cast<const MethodObject*>(func.v.obj);
         m->func_id = src->func_id;
         m->code_id = src->code_id;
+        m->builtin_index = src->builtin_index;
     } else if (func.is_ref() && func.ref_type() == AssetRefType::Function) {
         m->func_id = func.ref_index();
         if (m->func_id >= 0 && static_cast<std::size_t>(m->func_id) < vm.program().func_symbols.size()) {
@@ -234,8 +238,14 @@ RValue bi_method(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, 
         }
     } else if (func.is_numeric() || (func.is_ref() && func.ref_type() == AssetRefType::Script)) {
         const std::int32_t idx = func.as_int32();
-        if (idx >= 0 && static_cast<std::size_t>(idx) < vm.game_data().scripts.size()) {
+        const std::size_t sc_cnt = vm.game_data().scripts.size();
+        if (idx >= 0 && static_cast<std::size_t>(idx) < sc_cnt) {
             m->code_id = vm.game_data().scripts[static_cast<std::size_t>(idx)].code_id;
+        } else if (vm.game_data().profile.asset_era >= AssetEra::GMS2_3 && idx >= 0) {
+            const std::size_t bi = static_cast<std::size_t>(idx) - sc_cnt;
+            if (bi < vm.builtin_names().size()) {
+                m->builtin_index = static_cast<std::int32_t>(bi);
+            }
         }
     }
 

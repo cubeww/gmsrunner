@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/runner_random.h"
+#include "wad/game_data.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -59,14 +60,21 @@ struct ParticleEmitter {
     int shape = 0;        // 0=rect, 1=ellipse, 2=diamond, 3=line
     int distribution = 0; // 0=linear, 1=gaussian, 2=invgaussian
     std::int32_t stream_type = -1;
-    int stream_number = 0;
+    double stream_number = 0.0;
+    bool relative = false;
+    bool enabled = true;
 };
 
 struct ParticleSystem {
     double depth = 0.0;
     double x = 0.0, y = 0.0;
+    double angle = 0.0;
+    std::uint32_t color = 0xFFFFFFu;
+    float alpha = 1.0f;
+    bool global_space = false;
     bool auto_update = true;
     bool auto_draw = true;
+    std::int32_t asset_room = -1;
     bool managed_by_layer = false;
     bool old_to_new = true;
     std::int32_t next_emitter_id = 0;
@@ -89,6 +97,9 @@ public:
 
     // Particle systems
     std::int32_t system_create();
+    std::int32_t system_create_from_asset(const GameData& data, std::int32_t psys_asset_id, RunnerRandom& rng);
+    std::int32_t build_psem_type(const GameData& data, std::int32_t psem_idx, int depth = 0);
+    void particles_burst_asset(std::int32_t sys_id, double x, double y, const GameData& data, std::int32_t psys_asset_id, RunnerRandom& rng);
     void system_destroy(std::int32_t id);
     void system_clear(std::int32_t id);
     [[nodiscard]] bool system_exists(std::int32_t id) const noexcept;
@@ -96,6 +107,9 @@ public:
     [[nodiscard]] const ParticleSystem* get_system(std::int32_t id) const noexcept;
     void system_depth(std::int32_t id, double depth);
     void system_position(std::int32_t id, double x, double y);
+    void system_angle(std::int32_t id, double angle);
+    void system_color(std::int32_t id, std::uint32_t col, float alpha);
+    void system_global_space(std::int32_t id, bool enable);
     void system_draw_order(std::int32_t id, bool oldtonew);
     void system_automatic_update(std::int32_t id, bool auto_u);
     void system_automatic_draw(std::int32_t id, bool auto_d);
@@ -114,8 +128,9 @@ public:
     void emitter_destroy_all(std::int32_t sys_id);
     [[nodiscard]] bool emitter_exists(std::int32_t sys_id, std::int32_t em_id) const noexcept;
     void emitter_region(std::int32_t sys_id, std::int32_t em_id, double xmin, double xmax, double ymin, double ymax, int shape, int distr);
-    void emitter_burst(std::int32_t sys_id, std::int32_t em_id, std::int32_t type_id, int count, RunnerRandom& rng);
-    void emitter_stream(std::int32_t sys_id, std::int32_t em_id, std::int32_t type_id, int count);
+    void emitter_burst(std::int32_t sys_id, std::int32_t em_id, std::int32_t type_id, double count, RunnerRandom& rng);
+    void emitter_stream(std::int32_t sys_id, std::int32_t em_id, std::int32_t type_id, double count);
+    void emitter_enable(std::int32_t sys_id, std::int32_t em_id, bool enabled);
 
     // Built-in effects (ef_explosion=0..ef_snow=11)
     void effect_create(bool above, int kind, double x, double y, int size, std::uint32_t col,
@@ -123,7 +138,7 @@ public:
     void effect_clear();
 
     // Per-frame automatic update & depth-sorted draw enumeration
-    void step_all_auto(RunnerRandom& rng);
+    void step_all_auto(RunnerRandom& rng, std::int32_t room);
     struct AutoDrawRef {
         std::int32_t sys_id = -1;
         double depth = 0.0;
@@ -134,6 +149,8 @@ private:
     static double rand_range(RunnerRandom& rng, double a, double b) noexcept;
     static std::uint32_t lerp_bgr(std::uint32_t c1, std::uint32_t c2, double t) noexcept;
     static std::uint32_t hsv_to_bgr(double h_0_255, double s_0_255, double v_0_255) noexcept;
+    std::unordered_map<std::int32_t, std::int32_t> asset_types_;
+    void burst_region(std::int32_t sys_id, const ParticleEmitter& em, std::int32_t type_id, double count, RunnerRandom& rng);
     void sample_emitter_point(const ParticleEmitter& em, RunnerRandom& rng, double& ox, double& oy) const;
     void ensure_effect_systems();
 

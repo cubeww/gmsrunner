@@ -129,3 +129,45 @@ if(MSVC)
 else()
     target_compile_options(gms_yyjson PRIVATE -w)
 endif()
+
+# ---------------------------------------------------------------------------
+# Box2D v2.4.2 (2D rigid body physics engine matching GameMaker Box2D model)
+# ---------------------------------------------------------------------------
+file(GLOB_RECURSE GMS_BOX2D_SOURCES CONFIGURE_DEPENDS
+    "${GMS_THIRD_PARTY_DIR}/box2d/src/*.cpp"
+)
+add_library(gms_box2d STATIC ${GMS_BOX2D_SOURCES})
+target_include_directories(gms_box2d SYSTEM PUBLIC
+    "${GMS_THIRD_PARTY_DIR}/box2d/include"
+)
+target_include_directories(gms_box2d SYSTEM PRIVATE
+    "${GMS_THIRD_PARTY_DIR}/box2d/src"
+)
+target_compile_features(gms_box2d PUBLIC cxx_std_17)
+if(MSVC)
+    target_compile_options(gms_box2d PRIVATE /W0)
+else()
+    target_compile_options(gms_box2d PRIVATE -w)
+endif()
+
+# ---------------------------------------------------------------------------
+# Yoga v3.2.1 (Flexbox layout engine for WAD 17 UILR / flexpanel_*)
+# ---------------------------------------------------------------------------
+file(GLOB_RECURSE GMS_YOGA_SOURCES CONFIGURE_DEPENDS
+    "${GMS_THIRD_PARTY_DIR}/yoga/yoga/*.cpp"
+)
+add_library(gms_yoga STATIC ${GMS_YOGA_SOURCES})
+target_include_directories(gms_yoga SYSTEM PUBLIC
+    "${GMS_THIRD_PARTY_DIR}/yoga"
+)
+target_compile_features(gms_yoga PUBLIC cxx_std_20)
+set_target_properties(gms_yoga PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+if(MSVC)
+    target_compile_options(gms_yoga PRIVATE /W0 /EHsc /permissive- /Zc:__cplusplus)
+else()
+    target_compile_options(gms_yoga PRIVATE -w)
+endif()

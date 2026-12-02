@@ -179,6 +179,83 @@ struct SpriteNineSlice {
     std::array<std::int32_t, 5> tile_mode{};
 };
 
+struct SwfGradientStop {
+    std::int32_t ratio = 0;
+    std::uint32_t color = 0xFFFFFFFFu; // RGBA packed (R in low byte)
+};
+
+struct SwfFillStyle {
+    std::int32_t type = 0; // 1=Solid, 2=Gradient, 3=Bitmap
+    std::uint32_t color = 0xFFFFFFFFu;
+    std::int32_t gradient_type = 0; // 0=Linear, 1=Radial
+    std::int32_t tpe_index = -1;
+    std::int32_t bitmap_fill_type = 0;
+    std::int32_t char_id = -1;
+    std::array<float, 9> matrix{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    std::vector<SwfGradientStop> records;
+};
+
+struct SwfSubShape {
+    std::int32_t fill_style0 = -1;
+    std::int32_t fill_style1 = -1;
+    std::int32_t line_style = -1;
+    std::vector<float> points;          // x, y pairs (twips)
+    std::vector<std::uint32_t> point_colors;
+    std::vector<std::uint32_t> triangles; // 3 vertex indices per triangle
+    std::vector<float> line_points;     // x, y pairs (twips)
+    std::vector<std::uint32_t> line_triangles;
+};
+
+struct SwfStyleGroup {
+    std::vector<SwfFillStyle> fill_styles;
+    std::vector<std::uint32_t> line_colors; // RGBA packed
+    std::vector<SwfSubShape> sub_shapes;
+};
+
+struct SwfDictItem {
+    std::int32_t type = 0; // 1=Shape, 2=Bitmap
+    std::int32_t id = 0;
+    float min_x = 0.0f;
+    float max_x = 0.0f;
+    float min_y = 0.0f;
+    float max_y = 0.0f;
+    std::vector<SwfStyleGroup> style_groups;
+    std::int32_t bmp_type = 0;
+    std::int32_t bmp_w = 0;
+    std::int32_t bmp_h = 0;
+};
+
+struct SwfFrameObject {
+    std::int32_t id = 0;
+    std::int32_t index = -1;
+    std::int32_t depth = 0;
+    std::int32_t clip_depth = 0;
+    std::array<std::int32_t, 4> col_mul{256, 256, 256, 256}; // RGBA fixed-point (256=1.0)
+    std::array<std::int32_t, 4> col_add{0, 0, 0, 0};
+    std::array<float, 9> matrix{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+};
+
+struct SwfFrame {
+    float min_x = 0.0f;
+    float max_x = 0.0f;
+    float min_y = 0.0f;
+    float max_y = 0.0f;
+    std::vector<SwfFrameObject> objects;
+};
+
+struct SwfSpriteData {
+    std::uint32_t swf_version = 0;
+    std::uint32_t ext_version = 0;
+    std::vector<std::int32_t> tpag_indices;
+    std::vector<SwfDictItem> dictionary;
+    std::int32_t frame_rate = 30;
+    float min_x = 0.0f;
+    float max_x = 0.0f;
+    float min_y = 0.0f;
+    float max_y = 0.0f;
+    std::vector<SwfFrame> frames;
+};
+
 struct SpriteAsset {
     std::string name;
     std::uint32_t width = 0;
@@ -203,10 +280,17 @@ struct SpriteAsset {
 
     std::vector<std::int32_t> frame_tpag_indices;
     std::uint32_t mask_count = 0;
+    std::int32_t mask_left = 0; // Sprite coordinates of the first stored mask pixel.
+    std::int32_t mask_top = 0;
     std::uint32_t mask_width = 0;
     std::uint32_t mask_height = 0;
     ByteSpanRef mask_bytes{};
     std::optional<SpriteNineSlice> nine_slice;
+    std::optional<SwfSpriteData> swf;
+
+    [[nodiscard]] std::size_t frame_count() const noexcept {
+        return swf.has_value() ? swf->frames.size() : frame_tpag_indices.size();
+    }
 };
 
 struct BackgroundAsset {
@@ -405,6 +489,55 @@ struct LayerSpriteAsset {
     float rotation = 0.0f;
 };
 
+struct LayerSequenceAsset {
+    std::string name;
+    std::int32_t sequence_id = -1;
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    std::uint32_t color = 0xFFFFFFFFu;
+    float anim_speed = 1.0f;
+    std::uint32_t anim_speed_type = 0;
+    float head_position = 0.0f;
+    float rotation = 0.0f;
+};
+
+struct LayerParticleAsset {
+    std::string name;
+    std::int32_t id = 0;
+    std::int32_t psys_id = -1;
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    std::uint32_t color = 0xFFFFFFFFu;
+    float rotation = 0.0f;
+};
+
+struct LayerTextAsset {
+    std::string name;
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+    std::int32_t font_index = -1;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    float rotation = 0.0f;
+    std::uint32_t color = 0xFFFFFFFFu;
+    float origin_x = 0.0f;
+    float origin_y = 0.0f;
+    std::string text;
+    std::int32_t alignment = 0;
+    float char_spacing = 0.0f;
+    float line_spacing = 0.0f;
+    float paragraph_spacing = 0.0f;
+    float frame_w = 0.0f;
+    float frame_h = 0.0f;
+    bool wrap = false;
+    std::int32_t wrap_mode = 0;
+    std::int32_t origin = 0;
+};
+
 struct RoomLayer {
     std::string name;
     std::uint32_t id = 0;
@@ -437,6 +570,9 @@ struct RoomLayer {
     // Asset layer fields
     std::vector<RoomTile> asset_tiles;
     std::vector<LayerSpriteAsset> asset_sprites;
+    std::vector<LayerSequenceAsset> asset_sequences;
+    std::vector<LayerParticleAsset> asset_particles;
+    std::vector<LayerTextAsset> asset_texts;
 
     // Tilemap layer fields
     std::int32_t tile_background_id = -1;
@@ -524,6 +660,230 @@ struct NamedBlobEntry {
 struct FilterEffectDef {
     std::string name;
     std::string value;
+};
+
+struct AnimCurvePointAsset {
+    float x = 0.0f;
+    float value = 0.0f;
+    float tx0 = 0.0f;
+    float ty0 = 0.0f;
+    float tx1 = 0.0f;
+    float ty1 = 0.0f;
+};
+
+struct AnimCurveChannelAsset {
+    std::string name;
+    std::int32_t curve_type = 0; // 0=Linear, 1=Smooth(CatmullRom), 2=Bezier
+    std::uint32_t iterations = 16;
+    std::vector<AnimCurvePointAsset> points;
+};
+
+struct AnimCurveAsset {
+    std::string name;
+    std::int32_t graph_type = 0;
+    std::vector<AnimCurveChannelAsset> channels;
+    ByteSpanRef raw{};
+};
+
+struct SequenceKeyframeChannelAsset {
+    std::int32_t channel = 0;
+    float real_value = 0.0f;
+    std::uint32_t color_value = 0xFFFFFFFFu;
+    std::int32_t int_value = -1;
+    bool bool_value = false;
+    std::string str_value;
+    std::vector<std::string> events;
+    std::int32_t anim_curve_id = -1;
+    std::optional<AnimCurveAsset> embedded_curve;
+    // Extra fields (e.g. text wrap/alignment/font/wrap_mode/origin, audio mode)
+    std::int32_t extra_int0 = 0;
+    std::int32_t extra_int1 = 0;
+    std::int32_t extra_int2 = 0;
+    std::int32_t extra_int3 = 0;
+};
+
+struct SequenceKeyframeAsset {
+    float key = 0.0f;
+    float length = 1.0f;
+    bool stretch = false;
+    bool disabled = false;
+    std::vector<SequenceKeyframeChannelAsset> channels;
+};
+
+struct SequenceTrackAsset {
+    std::string model_name;
+    std::string name;
+    std::int32_t builtin_name = -1;
+    std::uint32_t traits = 0;
+    bool is_creation_track = false;
+    bool visible = true;
+    std::int32_t interpolation = 0;
+    std::vector<AnimCurveAsset> owned_curves;
+    std::vector<SequenceKeyframeAsset> keyframes;
+    std::vector<SequenceTrackAsset> sub_tracks;
+};
+
+struct SequenceAsset {
+    std::string name;
+    std::int32_t playback = 0; // 0=NoLoop, 1=Loop, 2=PingPong
+    float playback_speed = 30.0f;
+    std::int32_t playback_speed_type = 0; // 0=FPS, 1=FramesPerGameFrame
+    float length = 0.0f;
+    std::int32_t origin_x = 0;
+    std::int32_t origin_y = 0;
+    float volume = 1.0f;
+    float width = 0.0f;
+    float height = 0.0f;
+    std::vector<SequenceKeyframeAsset> broadcast_messages;
+    std::vector<SequenceTrackAsset> tracks;
+    std::vector<std::pair<std::int32_t, std::string>> event_functions;
+    std::vector<SequenceKeyframeAsset> moments;
+    ByteSpanRef raw{};
+};
+
+struct PsEmitterAsset {
+    std::string name;
+    bool enabled = true;
+    std::uint32_t mode = 0; // 0=Stream, 1=Burst
+    float emit_count = 1.0f;
+    bool emit_relative = false;
+    float delay_min = 0.0f;
+    float delay_max = 0.0f;
+    std::int32_t delay_unit = 0;
+    float interval_min = 0.0f;
+    float interval_max = 0.0f;
+    std::int32_t interval_unit = 0;
+    std::uint32_t distribution = 0;
+    std::uint32_t shape = 0;
+    float region_x = 0.0f;
+    float region_y = 0.0f;
+    float region_w = 0.0f;
+    float region_h = 0.0f;
+    float rotation = 0.0f;
+    std::int32_t sprite_id = -1;
+    std::int32_t texture = -1;
+    float head_position = 0.0f;
+    bool sprite_animate = false;
+    bool sprite_stretch = false;
+    bool sprite_random = false;
+    std::uint32_t start_color = 0xFFFFFFFFu;
+    std::uint32_t mid_color = 0xFFFFFFFFu;
+    std::uint32_t end_color = 0xFFFFFFFFu;
+    bool additive_blend = false;
+    float lifetime_min = 60.0f;
+    float lifetime_max = 60.0f;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    float size_min_x = 1.0f;
+    float size_max_x = 1.0f;
+    float size_min_y = 1.0f;
+    float size_max_y = 1.0f;
+    float size_incr_x = 0.0f;
+    float size_incr_y = 0.0f;
+    float size_wiggle_x = 0.0f;
+    float size_wiggle_y = 0.0f;
+    float speed_min = 0.0f;
+    float speed_max = 0.0f;
+    float speed_incr = 0.0f;
+    float speed_wiggle = 0.0f;
+    float gravity_force = 0.0f;
+    float gravity_direction = 270.0f;
+    float dir_min = 0.0f;
+    float dir_max = 360.0f;
+    float dir_incr = 0.0f;
+    float dir_wiggle = 0.0f;
+    float orient_min = 0.0f;
+    float orient_max = 0.0f;
+    float orient_incr = 0.0f;
+    float orient_wiggle = 0.0f;
+    bool orient_relative = false;
+    std::int32_t spawn_on_death = -1;
+    std::int32_t spawn_on_death_count = 0;
+    std::int32_t spawn_on_update = -1;
+    std::int32_t spawn_on_update_count = 0;
+    ByteSpanRef raw{};
+};
+
+struct PsSystemAsset {
+    std::string name;
+    std::int32_t origin_x = 0;
+    std::int32_t origin_y = 0;
+    std::int32_t draw_order = 0;
+    bool global_space_particles = false;
+    std::vector<std::int32_t> emitter_ids;
+    ByteSpanRef raw{};
+};
+
+struct UiFlexValue {
+    float value = 0.0f;
+    std::int32_t unit = 0; // 0=Undefined, 1=Point, 2=Percent, 3=Auto
+};
+
+struct UiFlexContainerProps {
+    std::int32_t align_items = 0;
+    std::int32_t flex_direction = 0;
+    std::int32_t flex_wrap = 0;
+    std::int32_t align_content = 0;
+    float gap_row = 0.0f;
+    float gap_column = 0.0f;
+    UiFlexValue padding_left{};
+    UiFlexValue padding_right{};
+    UiFlexValue padding_top{};
+    UiFlexValue padding_bottom{};
+    std::int32_t justify_content = 0;
+    std::int32_t layout_direction = 0;
+};
+
+struct UiInstanceFlexProps {
+    bool visible = true;
+    std::int32_t anchor = 0;
+    bool stretch_width = false;
+    bool stretch_height = false;
+    bool tile_h = false;
+    bool tile_v = false;
+    bool keep_aspect = false;
+};
+
+struct UiLayerNodeAsset {
+    std::int32_t node_type = 0; // 0=UILayer, 1=FlexPanel, 3=Instance, 4=Sequence, 5=Sprite, 6=Text, 7=Effect
+    std::string name;
+    std::int32_t draw_space = 1; // 1=GUI_SPACE, 2=VIEW_SPACE
+    bool visible = true;
+
+    // FlexPanel properties
+    UiFlexValue width{};
+    UiFlexValue height{};
+    UiFlexValue min_width{};
+    UiFlexValue min_height{};
+    UiFlexValue max_width{};
+    UiFlexValue max_height{};
+    UiFlexValue pos_left{};
+    UiFlexValue pos_right{};
+    UiFlexValue pos_top{};
+    UiFlexValue pos_bottom{};
+    bool clip_content = false;
+    std::int32_t position_type = 0;
+    std::int32_t align_self = 0;
+    UiFlexValue margin_left{};
+    UiFlexValue margin_right{};
+    UiFlexValue margin_top{};
+    UiFlexValue margin_bottom{};
+    float flex_grow = 0.0f;
+    float flex_shrink = 1.0f;
+    UiFlexContainerProps flex_props{};
+
+    // Leaf payloads
+    RoomInstance instance{};
+    LayerSequenceAsset sequence{};
+    LayerSpriteAsset sprite{};
+    LayerTextAsset text{};
+    UiInstanceFlexProps inst_flex{};
+    bool effect_enabled = false;
+    std::string effect_type;
+    std::vector<LayerEffectProperty> effect_props;
+
+    std::vector<UiLayerNodeAsset> children;
+    ByteSpanRef raw{};
 };
 
 struct LanguageEntry {
@@ -618,13 +978,13 @@ struct GameData {
     std::vector<ObjectAsset> objects;
     std::vector<RoomAsset> rooms;
 
-    // Modern WAD 17 optional chunks (structured/raw capture)
+    // Modern WAD 17 optional chunks (structured capture)
     std::vector<FilterEffectDef> filter_effect_defs;
-    std::vector<NamedBlobEntry> anim_curves;
-    std::vector<NamedBlobEntry> sequences;
-    std::vector<NamedBlobEntry> ps_emitters;
-    std::vector<NamedBlobEntry> ps_systems;
-    std::vector<NamedBlobEntry> ui_layers;
+    std::vector<AnimCurveAsset> anim_curves;
+    std::vector<SequenceAsset> sequences;
+    std::vector<PsEmitterAsset> ps_emitters;
+    std::vector<PsSystemAsset> ps_systems;
+    std::vector<UiLayerNodeAsset> ui_layers;
 
     // Raw VM tables (empty on YYC packages)
     std::uint32_t vari_count1 = 0;

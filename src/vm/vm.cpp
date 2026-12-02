@@ -67,6 +67,10 @@ constexpr std::uint8_t kRefStackTop = 0x80u;
 constexpr std::uint8_t kRefArrayPopAF = 0x90u;
 constexpr std::uint8_t kRefRoomInstance = 0xE0u;
 
+bool is_indexed_builtin_arg(std::int32_t scope, const LinkedVarSymbol* sym) noexcept {
+    return scope == kScopeBuiltin && sym != nullptr && sym->arg_index >= 0;
+}
+
 // DoDup addresses the VM stack in bytes. A boxed integer takes a full RValue
 // slot, while the same integer from push.i or conv.v.i takes four bytes.
 constexpr std::uint8_t operand_width(VmDataType type) noexcept {
@@ -190,12 +194,9 @@ void Vm::rebind_var_symbols() {
 
 RValue& Vm::ensure_current_arg_slot(std::size_t index) {
     CallFrame& cf = frames_.back();
-    if (index >= cf.arg_count) {
-        const std::size_t new_count = index + 1u;
-        const std::size_t add = new_count - cf.arg_count;
-        // Current frame is always at the top of frames_, so frame_args_stack_ ends at cf.arg_base + cf.arg_count.
-        frame_args_stack_.resize(cf.arg_base + new_count, RValue::make_undefined());
-        cf.arg_count += add;
+    if (index >= cf.arg_slot_count) {
+        frame_args_stack_.resize(cf.arg_base + index + 1u, RValue::make_undefined());
+        cf.arg_slot_count = index + 1u;
     }
     return frame_args_stack_[cf.arg_base + index];
 }
@@ -243,6 +244,15 @@ void Vm::pop_args_into_vector(std::size_t argc, std::vector<RValue>& dst) {
 void Vm::register_builtin(std::string_view name, BuiltinFn fn) {
     const std::string key(name);
     builtin_registry_[key] = fn;
+    if (!name.starts_with("@@")) {
+        if (const auto bit = builtin_name_to_idx_.find(key); bit != builtin_name_to_idx_.end()) {
+            builtin_fns_[bit->second] = fn;
+        } else {
+            builtin_name_to_idx_[key] = builtin_names_.size();
+            builtin_names_.push_back(key);
+            builtin_fns_.push_back(fn);
+        }
+    }
     if (const auto it = program_.func_name_to_id.find(key); it != program_.func_name_to_id.end()) {
         const std::uint32_t fid = it->second;
         if (fid < func_builtins_.size()) {
@@ -515,6 +525,9 @@ Status Vm::load_room(std::int32_t room_index) {
         if (pc.inst->destroyed) {
             continue;
         }
+        if (pre_create_inst_cb_) {
+            pre_create_inst_cb_(*pc.inst);
+        }
         if (const Status s = perform_event_on_instance(pc.inst, pc.inst, kEvPreCreate, 0); !s) {
             return s;
         }
@@ -634,21 +647,7 @@ Status Vm::run_step_events() {
     // Basic motion integration
     for (auto& inst : instances_) {
         if (inst && inst->active && !inst->destroyed) {
-            if (inst->friction != 0.0 && inst->speed != 0.0) {
-                const double ns = (std::fabs(inst->speed) <= inst->friction)
-                    ? 0.0
-                    : (inst->speed - std::copysign(inst->friction, inst->speed));
-                inst->speed = ns;
-                const double rad = inst->direction * kPi / 180.0;
-                inst->hspeed = inst->speed * std::cos(rad);
-                inst->vspeed = -inst->speed * std::sin(rad);
-            }
-            if (inst->gravity != 0.0) {
-                const double rad = inst->gravity_direction * kPi / 180.0;
-                inst->hspeed += inst->gravity * std::cos(rad);
-                inst->vspeed -= inst->gravity * std::sin(rad);
-                inst->speed = std::hypot(inst->hspeed, inst->vspeed);
-            }
+            inst->adapt_speed();
             if (inst->hspeed != 0.0 || inst->vspeed != 0.0) {
                 inst->x += inst->hspeed;
                 inst->y += inst->vspeed;
@@ -1028,6 +1027,9 @@ InstanceObject* Vm::create_instance(
     link_instance_to_depth_list(raw);
 
     if (run_create_events) {
+        if (pre_create_inst_cb_) {
+            pre_create_inst_cb_(*raw);
+        }
         (void)perform_event_on_instance(raw, raw, kEvPreCreate, 0);
         if (pre_create_code_id >= 0 &&
             static_cast<std::size_t>(pre_create_code_id) < program_.code_entries.size()) {
@@ -1083,6 +1085,7 @@ Status Vm::destroy_instance(InstanceObject* inst, bool run_destroy_event) {
         --active_instance_count_;
     }
     if (remove_layer_cb_) remove_layer_cb_(inst->instance_id);
+    if (destroyed_inst_cb_) destroyed_inst_cb_(inst->instance_id);
     inst->destroyed = true;
     inst->active = false;
     return result;
@@ -1113,7 +1116,7 @@ Status Vm::change_instance(InstanceObject* inst, std::int32_t new_object_index, 
     if (!modern || oi.sprite_index != inst->sprite_index) {
         inst->sprite_index = oi.sprite_index;
         const SpriteAsset* sprite = lookup_sprite(oi.sprite_index);
-        const auto frame_count = sprite ? sprite->frame_tpag_indices.size() : 0u;
+        const auto frame_count = sprite ? sprite->frame_count() : 0u;
         if (std::trunc(inst->image_index) >= static_cast<double>(frame_count)) {
             inst->image_index = 0.0;
         }
@@ -1610,6 +1613,25 @@ const InstanceBBox& Vm::get_instance_bbox(const InstanceObject& inst) const {
     return inst.cached_bbox;
 }
 
+InstanceBBox Vm::get_runner_bbox(const InstanceObject& inst) const {
+    InstanceBBox box = get_instance_bbox(inst);
+    const bool legacy = !data_->profile.is_gms2;
+    if (!box.valid) {
+        const double x = legacy ? std::trunc(static_cast<float>(inst.x)) : inst.x;
+        const double y = legacy ? std::trunc(static_cast<float>(inst.y)) : inst.y;
+        return {x, y, x, y, true};
+    }
+    if (legacy || data_->profile.compat.collision_compatibility) {
+        // The collision engine uses exclusive far edges. Older runners store
+        // the last occupied pixel in the rectangle passed to distance queries.
+        box.left = std::trunc(box.left);
+        box.top = std::trunc(box.top);
+        box.right = std::trunc(box.right) - 1.0;
+        box.bottom = std::trunc(box.bottom) - 1.0;
+    }
+    return box;
+}
+
 bool Vm::instances_collide_bbox(const InstanceObject& a, const InstanceObject& b) const {
     const InstanceBBox& ab = get_instance_bbox(a);
     const InstanceBBox& bb = get_instance_bbox(b);
@@ -1968,7 +1990,7 @@ bool Vm::unwind_exception_internal(std::size_t min_frame_depth) {
                 // Pop all inner call frames above fi - 1.
                 frames_.resize(fi);
                 locals_stack_.resize(frames_.back().local_base + frames_.back().local_count);
-                frame_args_stack_.resize(frames_.back().arg_base + frames_.back().arg_count);
+                frame_args_stack_.resize(frames_.back().arg_base + frames_.back().arg_slot_count);
                 if (stack_.size() > target_stack) {
                     stack_.resize(target_stack);
                 }
@@ -1995,7 +2017,7 @@ bool Vm::unwind_exception_internal(std::size_t min_frame_depth) {
 
                 frames_.resize(fi);
                 locals_stack_.resize(frames_.back().local_base + frames_.back().local_count);
-                frame_args_stack_.resize(frames_.back().arg_base + frames_.back().arg_count);
+                frame_args_stack_.resize(frames_.back().arg_base + frames_.back().arg_slot_count);
                 if (stack_.size() > target_stack) {
                     stack_.resize(target_stack);
                 }
@@ -2027,7 +2049,7 @@ bool Vm::unwind_exception_internal(std::size_t min_frame_depth) {
         frame_args_stack_.clear();
     } else {
         locals_stack_.resize(frames_.back().local_base + frames_.back().local_count);
-        frame_args_stack_.resize(frames_.back().arg_base + frames_.back().arg_count);
+        frame_args_stack_.resize(frames_.back().arg_base + frames_.back().arg_slot_count);
     }
     return false;
 }
@@ -2078,6 +2100,15 @@ struct CoreBuiltinVars {
         }
         out = RValue::make_undefined();
         return true;
+    }
+    static bool set_argument(Vm& vm, YYObjectBase*, std::int32_t index, const RValue& value) {
+        if (vm.current_frame() == nullptr) return false;
+        vm.ensure_current_arg_slot(index >= 0 && index < 16 ? static_cast<std::size_t>(index) : 0u) = value;
+        return true;
+    }
+    template <std::size_t N>
+    static bool set_arg_n(Vm& vm, YYObjectBase* target, std::int32_t, const RValue& value) {
+        return set_argument(vm, target, N, value);
     }
     template <std::size_t N>
     static bool get_arg_n(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
@@ -2268,21 +2299,12 @@ struct CoreBuiltinVars {
     static bool get_image_number(Vm& vm, YYObjectBase* t, std::int32_t, RValue& out) {
         const auto* inst = static_cast<const InstanceObject*>(t);
         const SpriteAsset* spr = get_inst_sprite(vm, inst);
-        out = RValue::make_real(spr ? static_cast<double>(spr->frame_tpag_indices.size()) : 0.0);
+        out = RValue::make_real(spr ? static_cast<double>(spr->frame_count()) : 0.0);
         return true;
     }
     static InstanceBBox script_bbox(Vm& vm, const InstanceObject& inst) {
         if (uses_wad16_collision_bounds(vm.game_data())) {
-            InstanceBBox box = vm.get_instance_bbox(inst);
-            if (!box.valid) {
-                const double x = std::trunc(static_cast<float>(inst.x));
-                const double y = std::trunc(static_cast<float>(inst.y));
-                return {x, y, x, y, true};
-            }
-            // GML's bbox_right and bbox_bottom are inclusive.
-            box.right -= 1.0;
-            box.bottom -= 1.0;
-            return box;
+            return vm.get_runner_bbox(inst);
         }
         const SpriteAsset* spr = get_inst_mask_sprite(vm, &inst);
         if (!spr) return {inst.x, inst.y, inst.x, inst.y, true};
@@ -2426,23 +2448,23 @@ void Vm::register_core_builtin_vars() {
     register_builtin_var("current_time", &CoreBuiltinVars::get_current_time, nullptr, false);
     register_builtin_var("delta_time", &CoreBuiltinVars::get_delta_time, nullptr, false);
     register_builtin_var("argument_count", &CoreBuiltinVars::get_argument_count, nullptr, false);
-    register_builtin_var("argument", &CoreBuiltinVars::get_argument, nullptr, false);
-    register_builtin_var("argument0", &CoreBuiltinVars::get_arg_n<0>, nullptr, false);
-    register_builtin_var("argument1", &CoreBuiltinVars::get_arg_n<1>, nullptr, false);
-    register_builtin_var("argument2", &CoreBuiltinVars::get_arg_n<2>, nullptr, false);
-    register_builtin_var("argument3", &CoreBuiltinVars::get_arg_n<3>, nullptr, false);
-    register_builtin_var("argument4", &CoreBuiltinVars::get_arg_n<4>, nullptr, false);
-    register_builtin_var("argument5", &CoreBuiltinVars::get_arg_n<5>, nullptr, false);
-    register_builtin_var("argument6", &CoreBuiltinVars::get_arg_n<6>, nullptr, false);
-    register_builtin_var("argument7", &CoreBuiltinVars::get_arg_n<7>, nullptr, false);
-    register_builtin_var("argument8", &CoreBuiltinVars::get_arg_n<8>, nullptr, false);
-    register_builtin_var("argument9", &CoreBuiltinVars::get_arg_n<9>, nullptr, false);
-    register_builtin_var("argument10", &CoreBuiltinVars::get_arg_n<10>, nullptr, false);
-    register_builtin_var("argument11", &CoreBuiltinVars::get_arg_n<11>, nullptr, false);
-    register_builtin_var("argument12", &CoreBuiltinVars::get_arg_n<12>, nullptr, false);
-    register_builtin_var("argument13", &CoreBuiltinVars::get_arg_n<13>, nullptr, false);
-    register_builtin_var("argument14", &CoreBuiltinVars::get_arg_n<14>, nullptr, false);
-    register_builtin_var("argument15", &CoreBuiltinVars::get_arg_n<15>, nullptr, false);
+    register_builtin_var("argument", &CoreBuiltinVars::get_argument, &CoreBuiltinVars::set_argument, false);
+    register_builtin_var("argument0", &CoreBuiltinVars::get_arg_n<0>, &CoreBuiltinVars::set_arg_n<0>, false);
+    register_builtin_var("argument1", &CoreBuiltinVars::get_arg_n<1>, &CoreBuiltinVars::set_arg_n<1>, false);
+    register_builtin_var("argument2", &CoreBuiltinVars::get_arg_n<2>, &CoreBuiltinVars::set_arg_n<2>, false);
+    register_builtin_var("argument3", &CoreBuiltinVars::get_arg_n<3>, &CoreBuiltinVars::set_arg_n<3>, false);
+    register_builtin_var("argument4", &CoreBuiltinVars::get_arg_n<4>, &CoreBuiltinVars::set_arg_n<4>, false);
+    register_builtin_var("argument5", &CoreBuiltinVars::get_arg_n<5>, &CoreBuiltinVars::set_arg_n<5>, false);
+    register_builtin_var("argument6", &CoreBuiltinVars::get_arg_n<6>, &CoreBuiltinVars::set_arg_n<6>, false);
+    register_builtin_var("argument7", &CoreBuiltinVars::get_arg_n<7>, &CoreBuiltinVars::set_arg_n<7>, false);
+    register_builtin_var("argument8", &CoreBuiltinVars::get_arg_n<8>, &CoreBuiltinVars::set_arg_n<8>, false);
+    register_builtin_var("argument9", &CoreBuiltinVars::get_arg_n<9>, &CoreBuiltinVars::set_arg_n<9>, false);
+    register_builtin_var("argument10", &CoreBuiltinVars::get_arg_n<10>, &CoreBuiltinVars::set_arg_n<10>, false);
+    register_builtin_var("argument11", &CoreBuiltinVars::get_arg_n<11>, &CoreBuiltinVars::set_arg_n<11>, false);
+    register_builtin_var("argument12", &CoreBuiltinVars::get_arg_n<12>, &CoreBuiltinVars::set_arg_n<12>, false);
+    register_builtin_var("argument13", &CoreBuiltinVars::get_arg_n<13>, &CoreBuiltinVars::set_arg_n<13>, false);
+    register_builtin_var("argument14", &CoreBuiltinVars::get_arg_n<14>, &CoreBuiltinVars::set_arg_n<14>, false);
+    register_builtin_var("argument15", &CoreBuiltinVars::get_arg_n<15>, &CoreBuiltinVars::set_arg_n<15>, false);
 
     // Instance built-ins (fire only when target is an InstanceObject)
     register_builtin_var("id", &CoreBuiltinVars::get_id, nullptr, true);
@@ -2615,7 +2637,7 @@ RValue Vm::read_from_target(
     const std::uint32_t name_id = (sym != nullptr) ? sym->name_id : kInvalidVarNameId;
 
     // Arguments scope (-15)
-    if (inst_type == kScopeArg) {
+    if (inst_type == kScopeArg || (has_array_index && is_indexed_builtin_arg(inst_type, sym))) {
         if (sym != nullptr && sym->arg_index >= 0) {
             if (const RValue* arg = current_arg_ptr(static_cast<std::size_t>(sym->arg_index))) {
                 return index_array_value(*arg);
@@ -2754,7 +2776,7 @@ RValue Vm::prepare_array_popaf_target(
     const std::uint32_t name_id = (sym != nullptr) ? sym->name_id : kInvalidVarNameId;
     RValue* slot = nullptr;
 
-    if (inst_type == kScopeArg) {
+    if (inst_type == kScopeArg || is_indexed_builtin_arg(inst_type, sym)) {
         if (sym != nullptr && sym->arg_index >= 0) {
             slot = &ensure_current_arg_slot(static_cast<std::size_t>(sym->arg_index));
         }
@@ -2874,7 +2896,7 @@ void Vm::write_to_target(
     const std::int32_t bid = (sym != nullptr) ? sym->builtin_var_id : -1;
     const std::uint32_t name_id = (sym != nullptr) ? sym->name_id : kInvalidVarNameId;
 
-    if (inst_type == kScopeArg) {
+    if (inst_type == kScopeArg || (has_array_index && is_indexed_builtin_arg(inst_type, sym))) {
         if (sym != nullptr && sym->arg_index >= 0) {
             write_slot(ensure_current_arg_slot(static_cast<std::size_t>(sym->arg_index)));
         } else if (sym != nullptr && sym->arg_index == -2 && has_array_index && array_index >= 0) {
@@ -3154,6 +3176,7 @@ Result<RValue> Vm::execute_code(
     frame.env_base = base_env;
     frame.arg_base = base_args;
     frame.arg_count = (args != nullptr) ? argc : 0u;
+    frame.arg_slot_count = frame.arg_count;
     frame.local_base = base_locals;
     frame.local_count = entry.local_slot_count;
     frame.is_constructor = is_constructor;
@@ -3224,6 +3247,16 @@ Result<RValue> Vm::call_value(
                 (caller_self != nullptr) ? caller_self : target_self,
                 args,
                 argc);
+        }
+        if (m->builtin_index >= 0) {
+            if (BuiltinFn bfn = builtin_by_index(static_cast<std::size_t>(m->builtin_index))) {
+                return bfn(
+                    *this,
+                    target_self,
+                    (caller_self != nullptr) ? caller_self : target_self,
+                    args,
+                    argc);
+            }
         }
     }
 
@@ -3779,6 +3812,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                         next.env_base = env_stack_.size();
                         next.arg_base = arg_base;
                         next.arg_count = argc;
+                        next.arg_slot_count = argc;
                         next.local_base = local_base;
                         next.local_count = callee_entry.local_slot_count;
                         frames_.push_back(std::move(next));
@@ -3824,6 +3858,16 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                         push(res.value());
                     }
                     break;
+                }
+
+                if (extension_fallback_cb_) {
+                    RValue ext_out = RValue::make_real(0.0);
+                    if (extension_fallback_cb_(
+                            fsym.name, frame.self, frame.other,
+                            argc > 0u ? call_args.data() : nullptr, argc, ext_out)) {
+                        push(std::move(ext_out));
+                        break;
+                    }
                 }
 
                 log_warn("vm", log_format("Unimplemented builtin '%s' (argc=%zu) -> returning 0",
@@ -3879,6 +3923,7 @@ Status Vm::run_loop(std::size_t target_frame_depth) {
                             next.env_base = env_stack_.size();
                             next.arg_base = arg_base;
                             next.arg_count = argc;
+                            next.arg_slot_count = argc;
                             next.local_base = local_base;
                             next.local_count = entry.local_slot_count;
                             frames_.push_back(std::move(next));

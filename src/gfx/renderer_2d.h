@@ -89,6 +89,45 @@ struct GpuStateSnapshot {
     float fog_end = 0.0f;
 };
 
+enum class BuiltinFxKind : std::int32_t {
+    None = 0,
+    Blur = 1,
+    Pixelate = 2,
+    Colourise = 3,
+    Desaturate = 4,
+    Screenshake = 5,
+    Vignette = 6,
+    HueAdjust = 7,
+    EdgeDetect = 8,
+    RgbNoise = 9,
+    Distort = 10,
+    Ripples = 11,
+    WadShader,
+};
+
+struct FxShaderParameter {
+    std::string_view name;
+    std::vector<float> values;
+    std::int32_t sprite = -1;
+    bool sampler = false;
+    bool repeat = false;
+    bool filter = false;
+};
+
+struct FxPostParams {
+    std::int32_t sprite = -1;
+    BuiltinFxKind kind = BuiltinFxKind::None;
+    float p0 = 0.0f;
+    float p1 = 0.0f;
+    float p2 = 0.0f;
+    float p3 = 0.0f;
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    std::int32_t shader = -1;
+    float camera_x = 0.0f;
+    float camera_y = 0.0f;
+    std::vector<FxShaderParameter> parameters;
+};
+
 // Unified OpenGL 3.3 Core / WebGL 2.0 2D & legacy 3D batch renderer, FBO surface pool, and texture manager.
 class Renderer2D {
 public:
@@ -152,6 +191,7 @@ public:
         int port_w,
         int port_h,
         std::int32_t target_surface_id = 0);
+    void apply_camera_matrices(const Mat4& view, const Mat4& projection);
     void begin_gui(float gui_w, float gui_h);
     void flush();
     void end_frame_and_present(int window_width, int window_height, bool keep_aspect = true);
@@ -303,6 +343,10 @@ public:
         float& out_x, float& out_y, float& out_z, float& out_range,
         std::uint32_t& out_bgr) const noexcept;
 
+    // Phase 6: Layer Filter & Effect Post-Processing (GL 3.3 Core / WebGL 2.0)
+    bool begin_single_layer_fx();
+    void apply_post_fx_on_current_target(const FxPostParams& fx, bool single_layer = false);
+
     // -----------------------------------------------------------------------
     // Draw & GPU State
     // -----------------------------------------------------------------------
@@ -452,6 +496,11 @@ public:
         std::int32_t frame,
         float x, float y, float width, float height,
         float angle_deg, std::uint32_t bgr, float alpha, bool use_origin);
+    void draw_swf_sprite(
+        const SpriteAsset& spr,
+        std::int32_t frame,
+        float x, float y, float xscale, float yscale,
+        float angle_deg, std::uint32_t bgr, float alpha);
 
     // Built-in procedural particle shape texture (0..13 = pt_shape_pixel..pt_shape_snow)
     void draw_particle_shape(
@@ -841,6 +890,17 @@ private:
     std::uint32_t custom_vao_ = 0;
     std::uint32_t custom_dyn_vbo_ = 0;
     std::unordered_map<std::int32_t, std::uint32_t> frozen_vbos_;
+
+    // Phase 6: Post-process FX shader & scratch FBO
+    std::int32_t fx_layer_surface_ = -1;
+    std::array<int, 4> fx_saved_blend_{};
+    GpuSurface fx_scratch_surf_{};
+    std::uint32_t fx_program_ = 0;
+    std::uint32_t fx_vao_ = 0;
+    std::array<std::uint32_t, 4> fx_samplers_{};
+    void draw_filter_shader(const FxPostParams& fx, const CompiledShader& shader, const GpuSurface& source, bool single_layer);
+    void draw_builtin_filter(const FxPostParams& fx, const GpuSurface& source, bool single_layer);
+    bool ensure_fx_program();
 };
 
 } // namespace gms

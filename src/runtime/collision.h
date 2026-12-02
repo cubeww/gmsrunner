@@ -4,8 +4,31 @@
 #include "vm/vm.h"
 
 #include <cstdint>
+#include <span>
 
 namespace gms {
+
+// GML collision queries visit the supplied object or instance targets in array order.
+template<typename Visit>
+void visit_collision_targets(const RValue& target, Visit&& visit) {
+    const std::span<const RValue> targets = target.is_array()
+        ? std::span<const RValue>(target.as_array()->elements)
+        : std::span<const RValue>(&target, 1);
+    for (const RValue& item : targets) {
+        if (item.is_array() || (item.is_ref() && item.ref_type() == AssetRefType::Tilemap)) continue;
+        if (!visit(item.as_int32())) break;
+    }
+}
+
+template<typename Query>
+InstanceObject* first_collision_hit(const RValue& target, Query&& query) {
+    InstanceObject* hit = nullptr;
+    visit_collision_targets(target, [&](std::int32_t id) {
+        hit = query(id);
+        return hit == nullptr;
+    });
+    return hit;
+}
 
 // Precise 1-bit pixel-mask, ellipse/diamond, rotated-bbox, and geometric collision queries.
 class CollisionEngine {

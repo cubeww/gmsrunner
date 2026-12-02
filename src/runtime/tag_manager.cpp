@@ -163,7 +163,7 @@ bool TagManager::resolve_asset_name(
     for (std::size_t i = 0; i < data.shaders.size(); ++i) {
         if (data.shaders[i].name == name) { out_gml_type = kAssetShader; out_id = static_cast<std::int32_t>(i); return true; }
     }
-    const auto find_named = [&](const std::vector<NamedBlobEntry>& entries, int type) {
+    const auto find_named = [&](const auto& entries, int type) {
         const auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) { return entry.name == name; });
         if (it == entries.end()) return false;
         out_gml_type = type;

@@ -502,8 +502,7 @@ void register_phase5_gfx_builtins(GameRuntime& runtime) {
         if (!c) return RValue::make_undefined();
         r->cameras().set_active_camera(cid);
         if (r->renderer()) {
-            r->renderer()->matrix_set(0, c->view_mat);
-            r->renderer()->matrix_set(1, c->proj_mat);
+            r->renderer()->apply_camera_matrices(c->view_mat, c->proj_mat);
         }
         return RValue::make_undefined();
     });
@@ -537,7 +536,10 @@ void register_phase5_gfx_builtins(GameRuntime& runtime) {
     });
     vm.register_builtin("camera_get_proj_mat", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
         auto* r = rt(v);
-        return mat4_to_array(v, r && n >= 1u ? r->cameras().get_proj_mat(a[0].as_int32()) : Mat4::identity());
+        if (!r || n < 1u || !r->cameras().exists(a[0].as_int32())) return mat4_to_array(v, Mat4::identity());
+        const Mat4 proj = r->cameras().get_proj_mat(a[0].as_int32());
+        const bool display = r->renderer() && r->renderer()->surface_get_target() < 0;
+        return mat4_to_array(v, display ? proj.flipped_clip_y() : proj);
     });
     vm.register_builtin("camera_set_view_pos", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
         if (auto* r = rt(v); r && n >= 3u) {

@@ -37,7 +37,7 @@ void print_usage() {
         "  gmsrunner-cli inspect-manifest <path-to-manifest.json> [--verify | --decode-textures]\n"
         "  gmsrunner-cli link-manifest <path-to-manifest.json>\n"
         "  gmsrunner-cli disasm <path-to-bundle-or-data-file> [code-name-or-index]\n"
-        "  gmsrunner-cli run <path-to-bundle-or-data-file> [--headless] [--frames N] [--replay <gameplay.json>] [--print-room]\n");
+        "  gmsrunner-cli run <path-to-bundle-or-data-file> [--headless] [--frames N] [--replay <gameplay.json>] [--allow-native-extensions] [--print-room]\n");
 }
 
 int cmd_info() {
@@ -497,7 +497,8 @@ int cmd_run(
     const std::vector<std::pair<std::uint64_t, std::int32_t>>& key_presses,
     const std::vector<std::int32_t>& held_keys,
     std::string_view replay_path,
-    bool print_room) {
+    bool print_room,
+    bool allow_native_extensions) {
     using namespace gms;
 
     VirtualFileSystem vfs;
@@ -531,6 +532,7 @@ int cmd_run(
     RuntimeConfig cfg{};
     cfg.headless = true;
     cfg.enable_audio_device = false;
+    cfg.allow_native_extensions = allow_native_extensions;
     if (const Status s = runtime.init(data, nullptr, cfg, &vfs); !s) {
         log_error("cli", s.error().message);
         return 1;
@@ -654,6 +656,7 @@ int main(int argc, char** argv) {
         std::vector<std::int32_t> held_keys;
         std::string replay_path;
         bool print_room = false;
+        bool allow_native_extensions = false;
         for (int i = 3; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--headless") {
@@ -671,6 +674,8 @@ int main(int argc, char** argv) {
                 replay_path = argv[++i];
             } else if (arg == "--print-room") {
                 print_room = true;
+            } else if (arg == "--allow-native-extensions") {
+                allow_native_extensions = true;
             } else if (arg == "--verbose") {
                 gms::set_log_level(gms::LogLevel::Debug);
             }
@@ -678,7 +683,7 @@ int main(int argc, char** argv) {
         if (!frames_specified && !replay_path.empty()) {
             frames = 0u;
         }
-        return cmd_run(argv[2], frames, key_presses, held_keys, replay_path, print_room);
+        return cmd_run(argv[2], frames, key_presses, held_keys, replay_path, print_room, allow_native_extensions);
     }
     if (cmd == "-h" || cmd == "--help") {
         print_usage();

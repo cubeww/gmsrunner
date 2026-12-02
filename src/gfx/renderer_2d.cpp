@@ -1,6 +1,7 @@
 #include "gfx/renderer_2d.h"
 
 #include "core/log.h"
+#include "core/utf8.h"
 #include "gfx/builtin_font/metrics.h"
 #include "gfx/gl_headers.h"
 #include "platform/vfs.h"
@@ -622,7 +623,7 @@ Status Renderer2D::init(const GameData& data) {
             grp.loaded = (src.load_type == 0u);
             grp.fetched = false;
             const std::int32_t gidx = static_cast<std::int32_t>(texture_groups_.size());
-            group_name_to_idx_[grp.name] = gidx;
+            group_name_to_idx_.try_emplace(ascii_to_lower(grp.name), gidx);
             for (std::int32_t sheet_id : grp.texture_page_ids) {
                 if (sheet_id >= 0 && static_cast<std::size_t>(sheet_id) < sheet_to_group_.size()) {
                     sheet_to_group_[static_cast<std::size_t>(sheet_id)] = gidx;
@@ -653,7 +654,7 @@ Status Renderer2D::init(const GameData& data) {
         for (std::size_t fi = 0; fi < data.fonts.size(); ++fi) def.font_ids.push_back(static_cast<std::int32_t>(fi));
         def.tileset_ids.reserve(data.backgrounds.size());
         for (std::size_t bi = 0; bi < data.backgrounds.size(); ++bi) def.tileset_ids.push_back(static_cast<std::int32_t>(bi));
-        group_name_to_idx_[def.name] = 0;
+        group_name_to_idx_.emplace(ascii_to_lower(def.name), 0);
         texture_groups_.push_back(std::move(def));
     }
 
@@ -879,7 +880,7 @@ void Renderer2D::release_dynamic_image(std::int32_t dyn_id) {
 }
 
 std::int32_t Renderer2D::find_texture_group_index(std::string_view name) const noexcept {
-    const auto it = group_name_to_idx_.find(std::string(name));
+    const auto it = group_name_to_idx_.find(ascii_to_lower(name));
     return (it != group_name_to_idx_.end()) ? it->second : -1;
 }
 
@@ -1080,6 +1081,18 @@ void Renderer2D::shutdown() {
 
     destroy_app_surface();
     destroy_surface_gpu(display_surface_);
+    destroy_surface_gpu(fx_scratch_surf_);
+    glDeleteSamplers(static_cast<GLsizei>(fx_samplers_.size()), fx_samplers_.data());
+    fx_samplers_.fill(0u);
+    fx_layer_surface_ = -1;
+    if (fx_program_ != 0u) {
+        glDeleteProgram(fx_program_);
+        fx_program_ = 0u;
+    }
+    if (fx_vao_ != 0u) {
+        glDeleteVertexArrays(1, &fx_vao_);
+        fx_vao_ = 0u;
+    }
     for (auto& [id, surf] : user_surfaces_) {
         destroy_surface_gpu(surf);
     }
@@ -1879,8 +1892,15 @@ void Renderer2D::begin_view_matrices(
         gl_.clear(false, true, true);
     }
     world_mat_ = Mat4::identity();
-    view_mat_ = view_mat;
-    proj_mat_ = proj_mat;
+    apply_camera_matrices(view_mat, proj_mat);
+}
+
+void Renderer2D::apply_camera_matrices(const Mat4& view, const Mat4& projection) {
+    flush();
+    view_mat_ = view;
+    // GameMaker cameras store the surface projection. The renderer stores the
+    // display projection and converts to the current target at draw time.
+    proj_mat_ = projection.flipped_clip_y();
     proj_is_ortho_ = false;
 }
 
@@ -2330,6 +2350,118 @@ void Renderer2D::draw_tpag(
               rot_x(lx0, ly1), rot_y(lx0, ly1), u0, v1, col);
 }
 
+void Renderer2D::draw_swf_sprite(
+    const SpriteAsset& spr,
+    std::int32_t frame_idx,
+    float x, float y, float xscale, float yscale,
+    float angle_deg, std::uint32_t bgr, float alpha) {
+    if (!initialized_ || !spr.swf.has_value() || spr.swf->frames.empty()) return;
+    const SwfSpriteData& swf = *spr.swf;
+    const std::int32_t fc = static_cast<std::int32_t>(swf.frames.size());
+    std::int32_t fi = frame_idx % fc;
+    if (fi < 0) fi += fc;
+    const SwfFrame& frame = swf.frames[static_cast<std::size_t>(fi)];
+    if (frame.objects.empty()) return;
+
+    const float rad = angle_deg * (kPi / 180.0f);
+    const float cs = std::cos(rad);
+    const float sn = std::sin(rad);
+    const float ox = static_cast<float>(spr.origin_x);
+    const float oy = static_cast<float>(spr.origin_y);
+    const float tint_r = static_cast<float>(bgr & 0xFFu) / 255.0f;
+    const float tint_g = static_cast<float>((bgr >> 8u) & 0xFFu) / 255.0f;
+    const float tint_b = static_cast<float>((bgr >> 16u) & 0xFFu) / 255.0f;
+    const float tint_a = std::clamp(alpha, 0.0f, 1.0f);
+    constexpr float kTwip = 1.0f / 20.0f;
+
+    auto resolve_color = [&](std::uint32_t rgba, const SwfFrameObject& obj) -> std::uint32_t {
+        float r = static_cast<float>(rgba & 0xFFu);
+        float g = static_cast<float>((rgba >> 8u) & 0xFFu);
+        float b = static_cast<float>((rgba >> 16u) & 0xFFu);
+        float a = static_cast<float>((rgba >> 24u) & 0xFFu);
+        r = std::clamp((r * (static_cast<float>(obj.col_mul[0]) / 256.0f) + static_cast<float>(obj.col_add[0])) * tint_r, 0.0f, 255.0f);
+        g = std::clamp((g * (static_cast<float>(obj.col_mul[1]) / 256.0f) + static_cast<float>(obj.col_add[1])) * tint_g, 0.0f, 255.0f);
+        b = std::clamp((b * (static_cast<float>(obj.col_mul[2]) / 256.0f) + static_cast<float>(obj.col_add[2])) * tint_b, 0.0f, 255.0f);
+        a = std::clamp((a * (static_cast<float>(obj.col_mul[3]) / 256.0f) + static_cast<float>(obj.col_add[3])) * tint_a, 0.0f, 255.0f);
+        return (static_cast<std::uint32_t>(std::lround(r)) & 0xFFu) |
+               ((static_cast<std::uint32_t>(std::lround(g)) & 0xFFu) << 8u) |
+               ((static_cast<std::uint32_t>(std::lround(b)) & 0xFFu) << 16u) |
+               ((static_cast<std::uint32_t>(std::lround(a)) & 0xFFu) << 24u);
+    };
+
+    for (const SwfFrameObject& obj : frame.objects) {
+        const SwfDictItem* item = nullptr;
+        if (obj.index >= 0 && static_cast<std::size_t>(obj.index) < swf.dictionary.size()) {
+            item = &swf.dictionary[static_cast<std::size_t>(obj.index)];
+        } else {
+            for (const SwfDictItem& d : swf.dictionary) {
+                if (d.id == obj.id) { item = &d; break; }
+            }
+        }
+        if (!item || item->type != 1) continue;
+
+        const auto& m = obj.matrix;
+        auto xform = [&](float px, float py, float& out_x, float& out_y) {
+            const float lx = ((m[0] * px + m[1] * py + m[2]) * kTwip - ox) * xscale;
+            const float ly = ((m[3] * px + m[4] * py + m[5]) * kTwip - oy) * yscale;
+            out_x = x + lx * cs + ly * sn;
+            out_y = y - lx * sn + ly * cs;
+        };
+
+        for (const SwfStyleGroup& sg : item->style_groups) {
+            for (const SwfSubShape& ss : sg.sub_shapes) {
+                // Fill triangles
+                if (!ss.triangles.empty() && !ss.points.empty()) {
+                    std::uint32_t base_rgba = 0xFFFFFFFFu;
+                    const std::int32_t fs_idx = (ss.fill_style0 > 0) ? ss.fill_style0
+                                              : ((ss.fill_style1 > 0) ? ss.fill_style1 : 0);
+                    if (fs_idx > 0 && static_cast<std::size_t>(fs_idx - 1) < sg.fill_styles.size()) {
+                        const SwfFillStyle& fs = sg.fill_styles[static_cast<std::size_t>(fs_idx - 1)];
+                        if (fs.type == 1) {
+                            base_rgba = fs.color;
+                        } else if (fs.type == 2 && !fs.records.empty()) {
+                            base_rgba = fs.records[fs.records.size() / 2u].color;
+                        }
+                    }
+                    const std::uint32_t col = resolve_color(base_rgba, obj);
+                    const std::size_t npts = ss.points.size() / 2u;
+                    for (std::size_t ti = 0; ti + 2u < ss.triangles.size(); ti += 3u) {
+                        const std::uint32_t i0 = ss.triangles[ti + 0u];
+                        const std::uint32_t i1 = ss.triangles[ti + 1u];
+                        const std::uint32_t i2 = ss.triangles[ti + 2u];
+                        if (i0 >= npts || i1 >= npts || i2 >= npts) continue;
+                        float x0, y0, x1, y1, x2, y2;
+                        xform(ss.points[i0 * 2u], ss.points[i0 * 2u + 1u], x0, y0);
+                        xform(ss.points[i1 * 2u], ss.points[i1 * 2u + 1u], x1, y1);
+                        xform(ss.points[i2 * 2u], ss.points[i2 * 2u + 1u], x2, y2);
+                        push_triangle(white_tex_, x0, y0, col, x1, y1, col, x2, y2, col);
+                    }
+                }
+                // Stroke line triangles
+                if (!ss.line_triangles.empty() && !ss.line_points.empty()) {
+                    std::uint32_t line_rgba = 0xFF000000u;
+                    if (ss.line_style > 0 && static_cast<std::size_t>(ss.line_style - 1) < sg.line_colors.size()) {
+                        line_rgba = sg.line_colors[static_cast<std::size_t>(ss.line_style - 1)];
+                    }
+                    const std::uint32_t col = resolve_color(line_rgba, obj);
+                    const std::size_t npts = ss.line_points.size() / 2u;
+                    for (std::size_t ti = 0; ti + 2u < ss.line_triangles.size(); ti += 3u) {
+                        const std::uint32_t i0 = ss.line_triangles[ti + 0u];
+                        const std::uint32_t i1 = ss.line_triangles[ti + 1u];
+                        const std::uint32_t i2 = ss.line_triangles[ti + 2u];
+                        if (i0 >= npts || i1 >= npts || i2 >= npts) continue;
+                        float x0, y0, x1, y1, x2, y2;
+                        xform(ss.line_points[i0 * 2u], ss.line_points[i0 * 2u + 1u], x0, y0);
+                        xform(ss.line_points[i1 * 2u], ss.line_points[i1 * 2u + 1u], x1, y1);
+                        xform(ss.line_points[i2 * 2u], ss.line_points[i2 * 2u + 1u], x2, y2);
+                        push_triangle(white_tex_, x0, y0, col, x1, y1, col, x2, y2, col);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void Renderer2D::draw_sprite(
     std::int32_t sprite_index, std::int32_t subimg,
     float x, float y, float xscale, float yscale, float angle_deg,
@@ -2339,7 +2471,12 @@ void Renderer2D::draw_sprite(
         ? assets_->get_sprite_asset(sprite_index)
         : (data_ != nullptr && sprite_index >= 0 && static_cast<std::size_t>(sprite_index) < data_->sprites.size()
             ? &data_->sprites[static_cast<std::size_t>(sprite_index)] : nullptr);
-    if (spr == nullptr || spr->frame_tpag_indices.empty()) return;
+    if (spr == nullptr) return;
+    if (spr->swf.has_value()) {
+        draw_swf_sprite(*spr, subimg, x, y, xscale, yscale, angle_deg, bgr, alpha);
+        return;
+    }
+    if (spr->frame_tpag_indices.empty()) return;
 
     const std::int32_t n = static_cast<std::int32_t>(spr->frame_tpag_indices.size());
     std::int32_t frame = subimg % n;

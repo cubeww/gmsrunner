@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "vm/rvalue.h"
 
 #include <array>
@@ -58,6 +60,13 @@ public:
     bool has_var(std::string_view name) const;
     const RValue* find_own_var(std::string_view name) const;
     const RValue* find_var(std::string_view name) const;
+    bool get_var(std::string_view name, RValue& out) const {
+        if (const RValue* p = find_var(name)) {
+            out = *p;
+            return true;
+        }
+        return false;
+    }
     RValue* find_own_var_mut(std::string_view name);
     RValue& get_or_create_var(std::string_view name);
     void set_var(std::string_view name, RValue value);
@@ -99,6 +108,16 @@ public:
     YYObjectBase* weak_target = nullptr;
 };
 
+struct ReleaseStruct {
+    void operator()(StructObject* object) const noexcept { object->release(); }
+};
+using StructHandle = std::unique_ptr<StructObject, ReleaseStruct>;
+
+inline StructHandle retain_struct(StructObject* object) noexcept {
+    if (object) object->add_ref();
+    return StructHandle(object);
+}
+
 class StaticObject final : public YYObjectBase {
 public:
     explicit StaticObject(GcHeap* heap) noexcept : YYObjectBase(ObjectKind::Static, heap, true) {}
@@ -123,6 +142,7 @@ public:
 
     std::int32_t func_id = -1;       // LinkedFuncSymbol index (or -1)
     std::int32_t code_id = -1;       // LinkedCodeEntry index (or -1 if builtin)
+    std::int32_t builtin_index = -1; // Vm::builtin_names() index (or -1)
     std::int32_t bound_object_index = -1; // When bound to an object asset ref via method(obj, fn)
     bool unbound = false;            // True when bound to @@NullObject@@ / undefined
 
@@ -170,6 +190,7 @@ public:
     double gravity = 0.0;
     double gravity_direction = 270.0;
     double friction = 0.0;
+    void adapt_speed() noexcept;
     double depth = 0.0;
     double current_depth = 0.0;
 

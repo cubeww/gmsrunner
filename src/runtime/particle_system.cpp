@@ -17,6 +17,7 @@ constexpr std::size_t kMaxParticlesPerSystem = 20000u;
 
 void ParticleManager::clear_all() {
     types_.clear();
+    asset_types_.clear();
     systems_.clear();
     next_type_id_ = 0;
     next_sys_id_ = 0;
@@ -89,6 +90,136 @@ std::int32_t ParticleManager::system_create() {
     return id;
 }
 
+std::int32_t ParticleManager::build_psem_type(const GameData& data, std::int32_t psem_idx, int depth) {
+    if (depth > 8 || psem_idx < 0 || static_cast<std::size_t>(psem_idx) >= data.ps_emitters.size()) {
+        return -1;
+    }
+    if (auto it = asset_types_.find(psem_idx); it != asset_types_.end() && type_exists(it->second)) return it->second;
+    const PsEmitterAsset& em = data.ps_emitters[static_cast<std::size_t>(psem_idx)];
+    const std::int32_t tid = type_create();
+    asset_types_[psem_idx] = tid;
+    ParticleType* pt = get_type(tid);
+    if (!pt) return -1;
+
+    pt->sprite = em.sprite_id;
+    pt->shape = (em.texture >= 0) ? em.texture : 0;
+    pt->spr_animate = em.sprite_animate;
+    pt->spr_stretch = em.sprite_stretch;
+    pt->spr_random = em.sprite_random;
+
+    pt->scale_x = em.scale_x;
+    pt->scale_y = em.scale_y;
+    pt->size_min = em.size_min_x;
+    pt->size_max = em.size_max_x;
+    pt->size_incr = em.size_incr_x;
+    pt->size_wiggle = em.size_wiggle_x;
+
+    // PSEM stores ABGR (alpha in high byte, RGB in low 24 bits)
+    pt->color_mode = 2;
+    pt->col1 = em.start_color & 0x00FFFFFFu;
+    pt->col2 = em.mid_color & 0x00FFFFFFu;
+    pt->col3 = em.end_color & 0x00FFFFFFu;
+    pt->alpha1 = static_cast<double>((em.start_color >> 24u) & 0xFFu) / 255.0;
+    pt->alpha2 = static_cast<double>((em.mid_color >> 24u) & 0xFFu) / 255.0;
+    pt->alpha3 = static_cast<double>((em.end_color >> 24u) & 0xFFu) / 255.0;
+    pt->blend_additive = em.additive_blend;
+
+    pt->life_min = em.lifetime_min;
+    pt->life_max = em.lifetime_max;
+    pt->speed_min = em.speed_min;
+    pt->speed_max = em.speed_max;
+    pt->speed_incr = em.speed_incr;
+    pt->speed_wiggle = em.speed_wiggle;
+    pt->grav_amount = em.gravity_force;
+    pt->grav_dir = em.gravity_direction;
+    pt->dir_min = em.dir_min;
+    pt->dir_max = em.dir_max;
+    pt->dir_incr = em.dir_incr;
+    pt->dir_wiggle = em.dir_wiggle;
+    pt->ang_min = em.orient_min;
+    pt->ang_max = em.orient_max;
+    pt->ang_incr = em.orient_incr;
+    pt->ang_wiggle = em.orient_wiggle;
+    pt->ang_relative = em.orient_relative;
+
+    if (em.spawn_on_death >= 0 && em.spawn_on_death_count != 0 && em.spawn_on_death != psem_idx) {
+        pt->death_type = build_psem_type(data, em.spawn_on_death, depth + 1);
+        pt->death_number = em.spawn_on_death_count;
+    }
+    if (em.spawn_on_update >= 0 && em.spawn_on_update_count != 0 && em.spawn_on_update != psem_idx) {
+        pt->step_type = build_psem_type(data, em.spawn_on_update, depth + 1);
+        pt->step_number = em.spawn_on_update_count;
+    }
+    return tid;
+}
+
+std::int32_t ParticleManager::system_create_from_asset(const GameData& data, std::int32_t psys_asset_id, RunnerRandom& rng) {
+    const std::int32_t sys_id = system_create();
+    if (psys_asset_id < 0 || static_cast<std::size_t>(psys_asset_id) >= data.ps_systems.size()) {
+        return sys_id;
+    }
+    const PsSystemAsset& asset = data.ps_systems[static_cast<std::size_t>(psys_asset_id)];
+    if (ParticleSystem* sys = get_system(sys_id)) {
+        sys->old_to_new = (asset.draw_order == 0);
+        sys->global_space = asset.global_space_particles;
+    }
+    for (auto it = asset.emitter_ids.rbegin(); it != asset.emitter_ids.rend(); ++it) {
+        const auto psem_idx = *it;
+        if (psem_idx < 0 || static_cast<std::size_t>(psem_idx) >= data.ps_emitters.size()) continue;
+        const PsEmitterAsset& em_a = data.ps_emitters[static_cast<std::size_t>(psem_idx)];
+        const std::int32_t tid = build_psem_type(data, psem_idx, 0);
+        const std::int32_t eid = emitter_create(sys_id);
+        const double xmin = static_cast<double>(em_a.region_x - em_a.region_w * 0.5f - static_cast<float>(asset.origin_x));
+        const double xmax = static_cast<double>(em_a.region_x + em_a.region_w * 0.5f - static_cast<float>(asset.origin_x));
+        const double ymin = static_cast<double>(em_a.region_y - em_a.region_h * 0.5f - static_cast<float>(asset.origin_y));
+        const double ymax = static_cast<double>(em_a.region_y + em_a.region_h * 0.5f - static_cast<float>(asset.origin_y));
+        emitter_region(sys_id, eid, xmin, xmax, ymin, ymax, static_cast<int>(em_a.shape), static_cast<int>(em_a.distribution));
+        emitter_enable(sys_id, eid, em_a.enabled);
+        get_system(sys_id)->emitters.at(eid).relative = em_a.emit_relative;
+        const double cnt = em_a.emit_count;
+        if (em_a.mode == 0u) {
+            emitter_stream(sys_id, eid, tid, cnt);
+        } else if (em_a.enabled && cnt != 0) {
+            emitter_burst(sys_id, eid, tid, cnt, rng);
+        }
+    }
+    return sys_id;
+}
+
+void ParticleManager::particles_burst_asset(
+    std::int32_t sys_id, double x, double y, const GameData& data, std::int32_t psys_asset_id, RunnerRandom& rng) {
+    if (psys_asset_id < 0 || static_cast<std::size_t>(psys_asset_id) >= data.ps_systems.size()) return;
+    const PsSystemAsset& asset = data.ps_systems[static_cast<std::size_t>(psys_asset_id)];
+    auto* system = get_system(sys_id);
+    if (!system) return;
+    std::vector<std::int32_t> enabled;
+    for (const auto& [id, emitter] : system->emitters) {
+        if (emitter.enabled) enabled.push_back(id);
+    }
+    std::sort(enabled.begin(), enabled.end());
+    while (enabled.size() < asset.emitter_ids.size()) enabled.push_back(emitter_create(sys_id));
+    std::size_t slot = 0;
+    for (auto it = asset.emitter_ids.rbegin(); it != asset.emitter_ids.rend(); ++it) {
+        const auto emitter_id = enabled[slot++];
+        const auto psem_idx = *it;
+        if (psem_idx < 0 || static_cast<std::size_t>(psem_idx) >= data.ps_emitters.size()) continue;
+        const PsEmitterAsset& em_a = data.ps_emitters[static_cast<std::size_t>(psem_idx)];
+        if (!em_a.enabled) continue;
+        const std::int32_t tid = build_psem_type(data, psem_idx, 0);
+        ParticleEmitter region{};
+        region.relative = system->emitters.at(emitter_id).relative;
+        const double cx = x + em_a.region_x;
+        const double cy = y + em_a.region_y;
+        region.xmin = cx - em_a.region_w * 0.5;
+        region.xmax = cx + em_a.region_w * 0.5;
+        region.ymin = cy - em_a.region_h * 0.5;
+        region.ymax = cy + em_a.region_h * 0.5;
+        region.shape = static_cast<int>(em_a.shape);
+        region.distribution = static_cast<int>(em_a.distribution);
+        burst_region(sys_id, region, tid, em_a.emit_count, rng);
+    }
+}
+
 void ParticleManager::system_destroy(std::int32_t id) { systems_.erase(id); }
 void ParticleManager::system_clear(std::int32_t id) {
     if (auto it = systems_.find(id); it != systems_.end()) {
@@ -109,6 +240,15 @@ void ParticleManager::system_depth(std::int32_t id, double depth) {
 }
 void ParticleManager::system_position(std::int32_t id, double x, double y) {
     if (ParticleSystem* s = get_system(id)) { s->x = x; s->y = y; }
+}
+void ParticleManager::system_angle(std::int32_t id, double angle) {
+    if (ParticleSystem* s = get_system(id)) s->angle = angle;
+}
+void ParticleManager::system_color(std::int32_t id, std::uint32_t col, float alpha) {
+    if (ParticleSystem* s = get_system(id)) { s->color = col & 0x00FFFFFFu; s->alpha = alpha; }
+}
+void ParticleManager::system_global_space(std::int32_t id, bool enable) {
+    if (ParticleSystem* s = get_system(id)) s->global_space = enable;
 }
 void ParticleManager::system_draw_order(std::int32_t id, bool oldtonew) {
     if (ParticleSystem* s = get_system(id)) s->old_to_new = oldtonew;
@@ -261,17 +401,23 @@ void ParticleManager::sample_emitter_point(const ParticleEmitter& em, RunnerRand
     oy = sample_1d(em.ymin, em.ymax);
 }
 
-void ParticleManager::emitter_burst(std::int32_t sys_id, std::int32_t em_id, std::int32_t type_id, int count, RunnerRandom& rng) {
+void ParticleManager::emitter_burst(std::int32_t sys_id, std::int32_t em_id, std::int32_t type_id, double count, RunnerRandom& rng) {
     ParticleSystem* sys = get_system(sys_id);
     if (sys == nullptr) return;
     auto it = sys->emitters.find(em_id);
     if (it == sys->emitters.end()) return;
-    const ParticleEmitter em = it->second;
-    int actual = count;
-    if (count < 0) {
-        std::uniform_int_distribution<int> d(0, std::max(0, -count - 1));
-        actual = (d(rng) == 0) ? 1 : 0;
-    }
+    burst_region(sys_id, it->second, type_id, count, rng);
+}
+
+void ParticleManager::burst_region(std::int32_t sys_id, const ParticleEmitter& em, std::int32_t type_id, double count, RunnerRandom& rng) {
+    if (em.relative) count *= (em.xmax - em.xmin) * (em.ymax - em.ymin) * 0.00003;
+    if (count < 0) count = rng.unit() * -count < 1.0 ? 1.0 : 0.0;
+    const auto* system = get_system(sys_id);
+    if (!system || !std::isfinite(count) || count <= 0.0) return;
+    count = std::min(count, static_cast<double>(kMaxParticlesPerSystem - system->particles.size()));
+    int actual = static_cast<int>(count);
+    const double fraction = count - actual;
+    if (fraction > 0.0 && rng.unit() < fraction) ++actual;
     for (int i = 0; i < actual; ++i) {
         double px = 0.0, py = 0.0;
         sample_emitter_point(em, rng, px, py);
@@ -279,13 +425,21 @@ void ParticleManager::emitter_burst(std::int32_t sys_id, std::int32_t em_id, std
     }
 }
 
-void ParticleManager::emitter_stream(std::int32_t sys_id, std::int32_t em_id, std::int32_t type_id, int count) {
+void ParticleManager::emitter_stream(std::int32_t sys_id, std::int32_t em_id, std::int32_t type_id, double count) {
     ParticleSystem* sys = get_system(sys_id);
     if (sys == nullptr) return;
     auto it = sys->emitters.find(em_id);
     if (it == sys->emitters.end()) return;
     it->second.stream_type = type_id;
     it->second.stream_number = count;
+}
+
+void ParticleManager::emitter_enable(std::int32_t sys_id, std::int32_t em_id, bool enabled) {
+    ParticleSystem* sys = get_system(sys_id);
+    if (sys == nullptr) return;
+    auto it = sys->emitters.find(em_id);
+    if (it == sys->emitters.end()) return;
+    it->second.enabled = enabled;
 }
 
 void ParticleManager::system_update(std::int32_t id, RunnerRandom& rng) {
@@ -340,7 +494,7 @@ void ParticleManager::system_update(std::int32_t id, RunnerRandom& rng) {
         particles_create(id, sr.x, sr.y, sr.type_id, sr.count, rng);
     }
     for (const auto& [eid, em] : sys->emitters) {
-        if (em.stream_number != 0 && em.stream_type >= 0) {
+        if (em.enabled && em.stream_number != 0 && em.stream_type >= 0) {
             emitter_burst(id, eid, em.stream_type, em.stream_number, rng);
         }
     }
@@ -507,11 +661,11 @@ void ParticleManager::effect_clear() {
     if (effect_sys_below_ >= 0) particles_clear(effect_sys_below_);
 }
 
-void ParticleManager::step_all_auto(RunnerRandom& rng) {
+void ParticleManager::step_all_auto(RunnerRandom& rng, std::int32_t room) {
     std::vector<std::int32_t> ids;
     ids.reserve(systems_.size());
     for (const auto& [id, sys] : systems_) {
-        if (sys.auto_update) ids.push_back(id);
+        if (sys.auto_update && (sys.asset_room < 0 || sys.asset_room == room)) ids.push_back(id);
     }
     for (std::int32_t id : ids) {
         system_update(id, rng);

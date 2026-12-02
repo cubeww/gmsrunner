@@ -35,12 +35,17 @@ gms_apply_compiler_options(gms_core)
 add_library(gms_platform STATIC
     "${GMS_SRC_DIR}/platform/clock.cpp"
     "${GMS_SRC_DIR}/platform/clock.h"
+    "${GMS_SRC_DIR}/platform/net.cpp"
+    "${GMS_SRC_DIR}/platform/net.h"
     "${GMS_SRC_DIR}/platform/vfs.cpp"
     "${GMS_SRC_DIR}/platform/vfs.h"
 )
 target_link_libraries(gms_platform PUBLIC gms_core)
 if(WIN32)
-    target_link_libraries(gms_platform PRIVATE shell32)
+    target_link_libraries(gms_platform PRIVATE shell32 winhttp ws2_32)
+elseif(UNIX AND NOT EMSCRIPTEN)
+    find_package(CURL REQUIRED)
+    target_link_libraries(gms_platform PRIVATE CURL::libcurl)
 endif()
 gms_apply_compiler_options(gms_platform)
 
@@ -173,6 +178,40 @@ target_compile_definitions(gms_audio PRIVATE GMS_HAS_SDL_AUDIO=1)
 gms_apply_compiler_options(gms_audio)
 
 # ---------------------------------------------------------------------------
+# gms_physics: Box2D 2D physics world, fixtures, joints & particles (Phase 6)
+# ---------------------------------------------------------------------------
+add_library(gms_physics STATIC
+    "${GMS_SRC_DIR}/physics/physics_world.cpp"
+    "${GMS_SRC_DIR}/physics/physics_world.h"
+)
+target_link_libraries(gms_physics PUBLIC
+    gms_vm
+    gms_gfx
+    gms_box2d
+)
+gms_apply_compiler_options(gms_physics)
+
+# ---------------------------------------------------------------------------
+# gms_ext: Extension bridge, cross-platform shims & opt-in native FFI (Phase 6)
+# ---------------------------------------------------------------------------
+add_library(gms_ext STATIC
+    "${GMS_SRC_DIR}/ext/extension_registry.cpp"
+    "${GMS_SRC_DIR}/ext/extension_registry.h"
+    "${GMS_SRC_DIR}/ext/shims_window_frame.cpp"
+)
+target_link_libraries(gms_ext PUBLIC
+    gms_vm
+    gms_gfx
+    gms_audio
+    gms_physics
+    gms_platform
+)
+if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+    target_link_libraries(gms_ext PRIVATE dl)
+endif()
+gms_apply_compiler_options(gms_ext)
+
+# ---------------------------------------------------------------------------
 # gms_runtime: Game loop, input, 2D collisions, views, backgrounds & builtins
 # ---------------------------------------------------------------------------
 add_library(gms_runtime STATIC
@@ -186,6 +225,12 @@ add_library(gms_runtime STATIC
     "${GMS_SRC_DIR}/runtime/builtins_phase5.h"
     "${GMS_SRC_DIR}/runtime/builtins_phase5_gfx.cpp"
     "${GMS_SRC_DIR}/runtime/builtins_phase5_std.cpp"
+    "${GMS_SRC_DIR}/runtime/builtins_phase6.h"
+    "${GMS_SRC_DIR}/runtime/builtins_phase6_compat.cpp"
+    "${GMS_SRC_DIR}/runtime/builtins_phase6_fx_ui.cpp"
+    "${GMS_SRC_DIR}/runtime/builtins_phase6_net_ext.cpp"
+    "${GMS_SRC_DIR}/runtime/builtins_phase6_phy.cpp"
+    "${GMS_SRC_DIR}/runtime/builtins_phase6_seq.cpp"
     "${GMS_SRC_DIR}/runtime/camera_manager.cpp"
     "${GMS_SRC_DIR}/runtime/camera_manager.h"
     "${GMS_SRC_DIR}/runtime/collision.cpp"
@@ -197,6 +242,8 @@ add_library(gms_runtime STATIC
     "${GMS_SRC_DIR}/runtime/ds_secure_save.cpp"
     "${GMS_SRC_DIR}/runtime/file_ini_manager.cpp"
     "${GMS_SRC_DIR}/runtime/file_ini_manager.h"
+    "${GMS_SRC_DIR}/runtime/fx_manager.cpp"
+    "${GMS_SRC_DIR}/runtime/fx_manager.h"
     "${GMS_SRC_DIR}/runtime/game_runtime.cpp"
     "${GMS_SRC_DIR}/runtime/game_save.cpp"
     "${GMS_SRC_DIR}/runtime/game_save.h"
@@ -214,17 +261,24 @@ add_library(gms_runtime STATIC
     "${GMS_SRC_DIR}/runtime/runner_random.h"
     "${GMS_SRC_DIR}/runtime/path_manager.cpp"
     "${GMS_SRC_DIR}/runtime/path_manager.h"
+    "${GMS_SRC_DIR}/runtime/sequence_manager.cpp"
+    "${GMS_SRC_DIR}/runtime/sequence_manager.h"
     "${GMS_SRC_DIR}/runtime/tag_manager.cpp"
     "${GMS_SRC_DIR}/runtime/tag_manager.h"
     "${GMS_SRC_DIR}/runtime/time_source_manager.cpp"
     "${GMS_SRC_DIR}/runtime/time_source_manager.h"
     "${GMS_SRC_DIR}/runtime/timeline_manager.cpp"
     "${GMS_SRC_DIR}/runtime/timeline_manager.h"
+    "${GMS_SRC_DIR}/runtime/ui_layer_manager.cpp"
+    "${GMS_SRC_DIR}/runtime/ui_layer_manager.h"
 )
 target_link_libraries(gms_runtime PRIVATE gms_miniz PUBLIC
     gms_vm
     gms_gfx
     gms_audio
+    gms_physics
+    gms_ext
+    gms_yoga
     gms_yyjson
 )
 gms_apply_compiler_options(gms_runtime)

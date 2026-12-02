@@ -1,6 +1,7 @@
 #include "runtime/builtins_2d.h"
 
 #include "core/log.h"
+#include "core/utf8.h"
 #include "runtime/game_runtime.h"
 
 #include <algorithm>
@@ -662,7 +663,9 @@ RValue bi_place_meeting(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue*
     const InstanceObject* inst = as_inst(self);
     if (rt == nullptr || inst == nullptr || argc < 3u) return RValue::make_bool(false);
     return RValue::make_bool(
-        rt->instance_place_at(*inst, args[0].as_real(), args[1].as_real(), args[2].as_int32(), false) != nullptr);
+        first_collision_hit(args[2], [&](std::int32_t id) {
+            return rt->instance_place_at(*inst, args[0].as_real(), args[1].as_real(), id, false);
+        }) != nullptr);
 }
 
 RValue bi_place_free(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
@@ -677,23 +680,29 @@ RValue bi_place_empty(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* a
     GameRuntime* rt = get_rt(vm);
     const InstanceObject* inst = as_inst(self);
     if (rt == nullptr || inst == nullptr || argc < 2u) return RValue::make_bool(true);
-    const std::int32_t target = (argc >= 3u) ? args[2].as_int32() : -3;
+    const RValue target = (argc >= 3u) ? args[2] : RValue::make_int32(-3);
     return RValue::make_bool(
-        rt->instance_place_at(*inst, args[0].as_real(), args[1].as_real(), target, false) == nullptr);
+        first_collision_hit(target, [&](std::int32_t id) {
+            return rt->instance_place_at(*inst, args[0].as_real(), args[1].as_real(), id, false);
+        }) == nullptr);
 }
 
 RValue bi_instance_place(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
     GameRuntime* rt = get_rt(vm);
     const InstanceObject* inst = as_inst(self);
     if (rt == nullptr || inst == nullptr || argc < 3u) return RValue::make_real(-4.0);
-    InstanceObject* hit = rt->instance_place_at(*inst, args[0].as_real(), args[1].as_real(), args[2].as_int32(), false);
+    InstanceObject* hit = first_collision_hit(args[2], [&](std::int32_t id) {
+        return rt->instance_place_at(*inst, args[0].as_real(), args[1].as_real(), id, false);
+    });
     return RValue::make_real(hit != nullptr ? static_cast<double>(hit->instance_id) : -4.0);
 }
 
 RValue bi_instance_position(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
     GameRuntime* rt = get_rt(vm);
     if (rt == nullptr || argc < 3u) return RValue::make_real(-4.0);
-    InstanceObject* hit = rt->instance_at_point(args[0].as_real(), args[1].as_real(), args[2].as_int32(), nullptr);
+    InstanceObject* hit = first_collision_hit(args[2], [&](std::int32_t id) {
+        return rt->instance_at_point(args[0].as_real(), args[1].as_real(), id, nullptr);
+    });
     return RValue::make_real(hit != nullptr ? static_cast<double>(hit->instance_id) : -4.0);
 }
 
@@ -701,7 +710,9 @@ RValue bi_position_meeting(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* a
     GameRuntime* rt = get_rt(vm);
     if (rt == nullptr || argc < 3u) return RValue::make_bool(false);
     return RValue::make_bool(
-        rt->instance_at_point(args[0].as_real(), args[1].as_real(), args[2].as_int32(), nullptr) != nullptr);
+        first_collision_hit(args[2], [&](std::int32_t id) {
+            return rt->instance_at_point(args[0].as_real(), args[1].as_real(), id, nullptr);
+        }) != nullptr);
 }
 
 RValue bi_position_empty(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
@@ -711,41 +722,48 @@ RValue bi_position_empty(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* arg
         rt->instance_at_point(args[0].as_real(), args[1].as_real(), -3, nullptr) == nullptr);
 }
 
-RValue bi_collision_point(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
-    GameRuntime* rt = get_rt(vm);
-    if (rt == nullptr || argc < 5u) return RValue::make_real(-4.0);
-    const InstanceObject* ignore = args[4].as_bool() ? as_inst(self) : nullptr;
-    InstanceObject* hit = rt->instance_at_point(args[0].as_real(), args[1].as_real(), args[2].as_int32(), ignore);
-    return RValue::make_real(hit != nullptr ? static_cast<double>(hit->instance_id) : -4.0);
+RValue bi_collision_point(Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
+    auto* r = get_rt(v);
+    if (!r || n < 5u) return RValue::make_real(-4.0);
+    const bool prec = a[3].as_bool();
+    const InstanceObject* ignore = a[4].as_bool() ? as_inst(self) : nullptr;
+    InstanceObject* hit = first_collision_hit(a[2], [&](std::int32_t id) {
+        return r->collision().instance_at_point(a[0].as_real(), a[1].as_real(), id, ignore, prec);
+    });
+    return RValue::make_real(hit ? static_cast<double>(hit->instance_id) : -4.0);
 }
 
-RValue bi_collision_rectangle(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
-    GameRuntime* rt = get_rt(vm);
-    if (rt == nullptr || argc < 7u) return RValue::make_real(-4.0);
-    const InstanceObject* ignore = args[6].as_bool() ? as_inst(self) : nullptr;
-    InstanceObject* hit = rt->collision_rect(
-        args[0].as_real(), args[1].as_real(), args[2].as_real(), args[3].as_real(),
-        args[4].as_int32(), ignore);
-    return RValue::make_real(hit != nullptr ? static_cast<double>(hit->instance_id) : -4.0);
+RValue bi_collision_rectangle(Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
+    auto* r = get_rt(v);
+    if (!r || n < 7u) return RValue::make_real(-4.0);
+    const bool prec = a[5].as_bool();
+    const InstanceObject* ignore = a[6].as_bool() ? as_inst(self) : nullptr;
+    InstanceObject* hit = first_collision_hit(a[4], [&](std::int32_t id) {
+        return r->collision().collision_rect(a[0].as_real(), a[1].as_real(), a[2].as_real(), a[3].as_real(), id, prec, ignore);
+    });
+    return RValue::make_real(hit ? static_cast<double>(hit->instance_id) : -4.0);
 }
 
-RValue bi_collision_circle(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
-    GameRuntime* rt = get_rt(vm);
-    if (rt == nullptr || argc < 6u) return RValue::make_real(-4.0);
-    const InstanceObject* ignore = args[5].as_bool() ? as_inst(self) : nullptr;
-    InstanceObject* hit = rt->collision_circle(
-        args[0].as_real(), args[1].as_real(), args[2].as_real(), args[3].as_int32(), ignore);
-    return RValue::make_real(hit != nullptr ? static_cast<double>(hit->instance_id) : -4.0);
+RValue bi_collision_circle(Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
+    auto* r = get_rt(v);
+    if (!r || n < 6u) return RValue::make_real(-4.0);
+    const bool prec = a[4].as_bool();
+    const InstanceObject* ignore = a[5].as_bool() ? as_inst(self) : nullptr;
+    InstanceObject* hit = first_collision_hit(a[3], [&](std::int32_t id) {
+        return r->collision().collision_circle(a[0].as_real(), a[1].as_real(), a[2].as_real(), id, prec, ignore);
+    });
+    return RValue::make_real(hit ? static_cast<double>(hit->instance_id) : -4.0);
 }
 
-RValue bi_collision_line(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
-    GameRuntime* rt = get_rt(vm);
-    if (rt == nullptr || argc < 7u) return RValue::make_real(-4.0);
-    const InstanceObject* ignore = args[6].as_bool() ? as_inst(self) : nullptr;
-    InstanceObject* hit = rt->collision_line(
-        args[0].as_real(), args[1].as_real(), args[2].as_real(), args[3].as_real(),
-        args[4].as_int32(), ignore);
-    return RValue::make_real(hit != nullptr ? static_cast<double>(hit->instance_id) : -4.0);
+RValue bi_collision_line(Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
+    auto* r = get_rt(v);
+    if (!r || n < 7u) return RValue::make_real(-4.0);
+    const bool prec = a[5].as_bool();
+    const InstanceObject* ignore = a[6].as_bool() ? as_inst(self) : nullptr;
+    InstanceObject* hit = first_collision_hit(a[4], [&](std::int32_t id) {
+        return r->collision().collision_line(a[0].as_real(), a[1].as_real(), a[2].as_real(), a[3].as_real(), id, prec, ignore);
+    });
+    return RValue::make_real(hit ? static_cast<double>(hit->instance_id) : -4.0);
 }
 
 RValue bi_move_contact_solid(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
@@ -918,21 +936,31 @@ RValue bi_instance_activate_object(Vm& vm, YYObjectBase*, YYObjectBase*, const R
     return RValue::make_undefined();
 }
 
-RValue bi_distance_to_point(Vm&, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
-    const InstanceObject* inst = as_inst(self);
-    if (inst == nullptr || argc < 2u) return RValue::make_real(0.0);
-    return RValue::make_real(std::hypot(args[0].as_real() - inst->x, args[1].as_real() - inst->y));
+double bbox_distance(const InstanceBBox& a, const InstanceBBox& b) noexcept {
+    const double dx = std::max({0.0, a.left - b.right, b.left - a.right});
+    const double dy = std::max({0.0, a.top - b.bottom, b.top - a.bottom});
+    return std::hypot(dx, dy);
 }
 
-RValue bi_distance_to_object(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
+RValue bi_distance_to_point(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue* args, std::size_t argc) {
     const InstanceObject* inst = as_inst(self);
-    if (inst == nullptr || argc < 1u) return RValue::make_real(1e9);
-    const std::int32_t obj = args[0].as_int32();
-    double best = 1e9;
-    vm.for_each_matching_instance(obj, [&](InstanceObject* other) {
-        if (other == inst) return true;
-        best = std::min(best, std::hypot(other->x - inst->x, other->y - inst->y));
-        return true;
+    if (inst == nullptr || argc < 2u) return RValue::make_real(0.0);
+    const double x = args[0].as_real();
+    const double y = args[1].as_real();
+    return RValue::make_real(bbox_distance(vm.get_runner_bbox(*inst), {x, y, x, y, true}));
+}
+
+RValue bi_distance_to_object(Vm& vm, YYObjectBase* self, YYObjectBase* other, const RValue* args, std::size_t argc) {
+    constexpr double no_target_distance = 1000000.0;
+    const InstanceObject* inst = as_inst(self);
+    if (inst == nullptr || argc < 1u) return RValue::make_real(no_target_distance);
+    std::int32_t target = args[0].as_int32();
+    if (target == -2 && as_inst(other) != nullptr) target = as_inst(other)->instance_id;
+    const InstanceBBox box = vm.get_runner_bbox(*inst);
+    double best = no_target_distance;
+    vm.for_each_matching_instance(target, [&](InstanceObject* candidate) {
+        if (candidate != inst) best = std::min(best, bbox_distance(box, vm.get_runner_bbox(*candidate)));
+        return best > 0.0;
     });
     return RValue::make_real(best);
 }
@@ -1803,9 +1831,10 @@ RValue bi_font_get_texture(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* a
 // Texture Group & Page Residency Built-ins (WAD 17)
 // ---------------------------------------------------------------------------
 
-const TextureGroupInfo* find_wad_texture_group(const GameData& data, std::string_view name) noexcept {
+const TextureGroupInfo* find_wad_texture_group(const GameData& data, std::string_view name) {
+    const std::string key = ascii_to_lower(name);
     for (const TextureGroupInfo& g : data.texture_groups) {
-        if (g.name == name) return &g;
+        if (ascii_to_lower(g.name) == key) return &g;
     }
     return nullptr;
 }
@@ -1849,7 +1878,7 @@ RValue bi_texturegroup_exists(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue
     if (!rt->game_data().texture_groups.empty()) {
         return RValue::make_bool(find_wad_texture_group(rt->game_data(), name) != nullptr);
     }
-    return RValue::make_bool(name == "Default");
+    return RValue::make_bool(ascii_to_lower(name) == "default");
 }
 
 RValue bi_texturegroup_get_textures(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
@@ -1863,7 +1892,7 @@ RValue bi_texturegroup_get_textures(Vm& vm, YYObjectBase*, YYObjectBase*, const 
         }
     } else if (const TextureGroupInfo* g = find_wad_texture_group(rt->game_data(), name)) {
         return make_i32_ref_array(vm, g->texture_page_ids);
-    } else if (rt->game_data().texture_groups.empty() && name == "Default") {
+    } else if (rt->game_data().texture_groups.empty() && ascii_to_lower(name) == "default") {
         RefArray* arr = vm.heap().alloc_array(rt->game_data().textures.size(), vm.current_array_owner());
         for (std::size_t i = 0; i < rt->game_data().textures.size(); ++i) {
             arr->elements[i] = RValue::make_real(static_cast<double>(i));
@@ -1928,7 +1957,7 @@ RValue bi_texturegroup_load(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* 
     }
     const bool exists = !rt->game_data().texture_groups.empty()
         ? (find_wad_texture_group(rt->game_data(), name) != nullptr)
-        : (name == "Default");
+        : (ascii_to_lower(name) == "default");
     return RValue::make_real(exists ? 0.0 : -1.0);
 }
 
@@ -1958,7 +1987,7 @@ RValue bi_texturegroup_get_status(Vm& vm, YYObjectBase*, YYObjectBase*, const RV
         }
         return RValue::make_real(-1.0);
     }
-    return RValue::make_real(name == "Default" ? 2.0 : -1.0);
+    return RValue::make_real(ascii_to_lower(name) == "default" ? 2.0 : -1.0);
 }
 
 RValue bi_texturegroup_set_mode(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {

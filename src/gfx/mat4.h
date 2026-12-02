@@ -45,6 +45,12 @@ struct Mat4 {
 
     static Mat4 identity() noexcept { return Mat4{}; }
 
+    [[nodiscard]] Mat4 flipped_clip_y() const noexcept {
+        Mat4 out = *this;
+        for (std::size_t i = 1; i < out.m.size(); i += 4) out.m[i] = -out.m[i];
+        return out;
+    }
+
     // Row-vector multiplication: v * (a * b) == (v * a) * b.
     static Mat4 multiply(const Mat4& a, const Mat4& b) noexcept {
         Mat4 out{};

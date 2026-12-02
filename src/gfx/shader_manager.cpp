@@ -482,10 +482,16 @@ void ShaderManager::set_uniform_f(
         case GL_FLOAT_VEC3: upload_vec(3); break;
         case GL_FLOAT_VEC4: upload_vec(4); break;
         case GL_INT:
-        case GL_BOOL: {
-            std::vector<GLint> iv(count);
-            for (std::size_t i = 0; i < count; ++i) iv[i] = static_cast<GLint>(vals[i]);
-            glUniform1iv(loc, std::min(max_elems, static_cast<GLsizei>(count)), iv.data());
+        case GL_INT_VEC2:
+        case GL_INT_VEC3:
+        case GL_INT_VEC4:
+        case GL_BOOL:
+        case GL_BOOL_VEC2:
+        case GL_BOOL_VEC3:
+        case GL_BOOL_VEC4: {
+            std::vector<std::int32_t> iv(count);
+            for (std::size_t i = 0; i < count; ++i) iv[i] = static_cast<std::int32_t>(vals[i]);
+            set_uniform_i(gl, uniform_handle, iv.data(), iv.size());
             break;
         }
         case GL_FLOAT_MAT2:

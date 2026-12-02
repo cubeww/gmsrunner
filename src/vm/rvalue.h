@@ -164,6 +164,10 @@ struct RValue {
     bool is_int32() const noexcept { return kind == ValueKind::Int32; }
     bool is_int64() const noexcept { return kind == ValueKind::Int64; }
 
+    YYObjectBase* as_object() const noexcept { return is_object() ? v.obj : nullptr; }
+    RefArray* as_array() const noexcept { return is_array() ? v.arr : nullptr; }
+    void* as_ptr() const noexcept { return is_ptr() ? v.ptr : nullptr; }
+
     AssetRefType ref_type() const noexcept {
         return static_cast<AssetRefType>((v.u64 >> 32u) & 0xFFu);
     }

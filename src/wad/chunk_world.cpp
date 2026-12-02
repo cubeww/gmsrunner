@@ -93,6 +93,312 @@ Status read_bitmap_sprite_frames_and_masks(
     return Status::ok_result();
 }
 
+bool parse_swf_sprite_data(
+    BinaryReader& reader,
+    const GameData& data,
+    std::size_t entry_end,
+    SwfSpriteData& out_swf) {
+    if (reader.tell() + 8u > entry_end) return false;
+    const auto swf_ver = reader.read_u32();
+    if (!swf_ver) return false;
+    out_swf.swf_version = swf_ver.value();
+
+    // SWF v8+ (GMS 2.x) writes a TPAG pointer list before JPEGTableSize.
+    if (out_swf.swf_version >= 8u) {
+        const auto tcnt = reader.read_u32();
+        if (!tcnt || tcnt.value() > 4096u || reader.tell() + static_cast<std::size_t>(tcnt.value()) * 4u > entry_end) {
+            return false;
+        }
+        out_swf.tpag_indices.reserve(tcnt.value());
+        for (std::uint32_t i = 0; i < tcnt.value(); ++i) {
+            const auto tp = reader.read_u32();
+            if (!tp) return false;
+            out_swf.tpag_indices.push_back(data.resolve_tpag(tp.value()));
+        }
+    }
+
+    // Align to 4 bytes before SWF blob
+    if ((reader.tell() & 3u) != 0u) {
+        (void)reader.skip(4u - (reader.tell() & 3u));
+    }
+    if (reader.tell() + 8u > entry_end) return false;
+
+    const auto raw_jpeg = reader.read_u32();
+    if (!raw_jpeg) return false;
+    const std::uint32_t jpeg_size = raw_jpeg.value() & 0x7FFFFFFFu;
+    out_swf.ext_version = 1u;
+    if ((raw_jpeg.value() & 0x80000000u) != 0u) {
+        const auto ev = reader.read_u32();
+        if (!ev) return false;
+        out_swf.ext_version = ev.value();
+    }
+    if (jpeg_size > 0u) {
+        const std::size_t aligned = (static_cast<std::size_t>(jpeg_size) + 3u) & ~std::size_t{3u};
+        if (reader.tell() + aligned > entry_end) return false;
+        (void)reader.skip(aligned);
+    }
+
+    const auto num_dict = reader.read_u32();
+    if (!num_dict || num_dict.value() > 65536u) return false;
+    out_swf.dictionary.reserve(num_dict.value());
+
+    const bool has_tpe_and_pt_colors = (out_swf.swf_version >= 8u);
+    const bool has_aa = (out_swf.ext_version >= 5u);
+    const bool has_line_aa = (out_swf.ext_version >= 6u);
+
+    for (std::uint32_t di = 0; di < num_dict.value(); ++di) {
+        const auto dtype = reader.read_i32();
+        const auto did = reader.read_i32();
+        if (!dtype || !did) return false;
+
+        SwfDictItem item{};
+        item.type = dtype.value();
+        item.id = did.value();
+
+        if (item.type == 1) { // Shape
+            const auto minx = reader.read_f32();
+            const auto maxx = reader.read_f32();
+            const auto miny = reader.read_f32();
+            const auto maxy = reader.read_f32();
+            const auto nsg = reader.read_i32();
+            if (!minx || !maxx || !miny || !maxy || !nsg || nsg.value() < 0 || nsg.value() > 4096) return false;
+            item.min_x = minx.value();
+            item.max_x = maxx.value();
+            item.min_y = miny.value();
+            item.max_y = maxy.value();
+            item.style_groups.reserve(static_cast<std::size_t>(nsg.value()));
+
+            for (std::int32_t sg = 0; sg < nsg.value(); ++sg) {
+                const auto nf = reader.read_i32();
+                const auto nl = reader.read_i32();
+                const auto ns = reader.read_i32();
+                if (!nf || !nl || !ns || nf.value() < 0 || nl.value() < 0 || ns.value() < 0) return false;
+
+                SwfStyleGroup group{};
+                group.fill_styles.reserve(static_cast<std::size_t>(nf.value()));
+                for (std::int32_t fi = 0; fi < nf.value(); ++fi) {
+                    const auto ft = reader.read_i32();
+                    if (!ft) return false;
+                    SwfFillStyle fs{};
+                    fs.type = ft.value();
+                    if (fs.type == 1) { // Solid
+                        const auto col = reader.read_u32();
+                        if (!col) return false;
+                        fs.color = col.value();
+                    } else if (fs.type == 2) { // Gradient
+                        const auto gt = reader.read_i32();
+                        if (!gt) return false;
+                        fs.gradient_type = gt.value();
+                        if (has_tpe_and_pt_colors) {
+                            const auto tpe = reader.read_i32();
+                            if (!tpe) return false;
+                            fs.tpe_index = tpe.value();
+                        }
+                        for (float& m : fs.matrix) {
+                            const auto mv = reader.read_f32();
+                            if (!mv) return false;
+                            m = mv.value();
+                        }
+                        const auto nr = reader.read_i32();
+                        if (!nr || nr.value() < 0 || nr.value() > 256) return false;
+                        fs.records.reserve(static_cast<std::size_t>(nr.value()));
+                        for (std::int32_t r = 0; r < nr.value(); ++r) {
+                            const auto rat = reader.read_i32();
+                            const auto col = reader.read_u32();
+                            if (!rat || !col) return false;
+                            fs.records.push_back(SwfGradientStop{rat.value(), col.value()});
+                        }
+                    } else if (fs.type == 3) { // Bitmap
+                        const auto bft = reader.read_i32();
+                        const auto cid = reader.read_i32();
+                        if (!bft || !cid) return false;
+                        fs.bitmap_fill_type = bft.value();
+                        fs.char_id = cid.value();
+                        for (float& m : fs.matrix) {
+                            const auto mv = reader.read_f32();
+                            if (!mv) return false;
+                            m = mv.value();
+                        }
+                    }
+                    group.fill_styles.push_back(std::move(fs));
+                }
+
+                group.line_colors.reserve(static_cast<std::size_t>(nl.value()));
+                for (std::int32_t li = 0; li < nl.value(); ++li) {
+                    const auto lc = reader.read_u32();
+                    if (!lc) return false;
+                    group.line_colors.push_back(lc.value());
+                }
+
+                group.sub_shapes.reserve(static_cast<std::size_t>(ns.value()));
+                for (std::int32_t si = 0; si < ns.value(); ++si) {
+                    const auto fs0 = reader.read_i32();
+                    const auto fs1 = reader.read_i32();
+                    const auto ls = reader.read_i32();
+                    const auto np = reader.read_i32();
+                    if (!fs0 || !fs1 || !ls || !np || np.value() < 0) return false;
+                    std::int32_t npc = 0;
+                    if (has_tpe_and_pt_colors) {
+                        const auto v = reader.read_i32();
+                        if (!v || v.value() < 0) return false;
+                        npc = v.value();
+                    }
+                    const auto nln = reader.read_i32();
+                    const auto ntri = reader.read_i32();
+                    const auto nlp = reader.read_i32();
+                    const auto nlt = reader.read_i32();
+                    if (!nln || !ntri || !nlp || !nlt || nln.value() < 0 || ntri.value() < 0 || nlp.value() < 0 || nlt.value() < 0) {
+                        return false;
+                    }
+                    std::int32_t naal = 0, naav = 0, nlaal = 0, nlaav = 0;
+                    if (has_aa) {
+                        const auto a0 = reader.read_i32();
+                        const auto a1 = reader.read_i32();
+                        if (!a0 || !a1 || a0.value() < 0 || a1.value() < 0) return false;
+                        naal = a0.value();
+                        naav = a1.value();
+                    }
+                    if (has_line_aa) {
+                        const auto a2 = reader.read_i32();
+                        const auto a3 = reader.read_i32();
+                        if (!a2 || !a3 || a2.value() < 0 || a3.value() < 0) return false;
+                        nlaal = a2.value();
+                        nlaav = a3.value();
+                    }
+
+                    SwfSubShape sub{};
+                    sub.fill_style0 = fs0.value();
+                    sub.fill_style1 = fs1.value();
+                    sub.line_style = ls.value();
+
+                    sub.points.resize(static_cast<std::size_t>(np.value()) * 2u);
+                    for (float& v : sub.points) {
+                        const auto fv = reader.read_f32();
+                        if (!fv) return false;
+                        v = fv.value();
+                    }
+                    sub.point_colors.resize(static_cast<std::size_t>(npc));
+                    for (std::uint32_t& c : sub.point_colors) {
+                        const auto cv = reader.read_u32();
+                        if (!cv) return false;
+                        c = cv.value();
+                    }
+                    if (nln.value() > 0 && !reader.skip(static_cast<std::size_t>(nln.value()) * 8u)) return false;
+
+                    sub.triangles.resize(static_cast<std::size_t>(ntri.value()) * 3u);
+                    for (std::uint32_t& idx : sub.triangles) {
+                        const auto iv = reader.read_u32();
+                        if (!iv) return false;
+                        idx = iv.value();
+                    }
+
+                    sub.line_points.resize(static_cast<std::size_t>(nlp.value()) * 2u);
+                    for (float& v : sub.line_points) {
+                        const auto fv = reader.read_f32();
+                        if (!fv) return false;
+                        v = fv.value();
+                    }
+                    sub.line_triangles.resize(static_cast<std::size_t>(nlt.value()) * 3u);
+                    for (std::uint32_t& idx : sub.line_triangles) {
+                        const auto iv = reader.read_u32();
+                        if (!iv) return false;
+                        idx = iv.value();
+                    }
+
+                    const std::size_t aa_bytes =
+                        (static_cast<std::size_t>(naal) + static_cast<std::size_t>(naav) +
+                         static_cast<std::size_t>(nlaal) + static_cast<std::size_t>(nlaav)) * 8u;
+                    if (aa_bytes > 0u && !reader.skip(aa_bytes)) return false;
+
+                    group.sub_shapes.push_back(std::move(sub));
+                }
+                item.style_groups.push_back(std::move(group));
+            }
+        } else if (item.type == 2) { // Bitmap
+            const auto bt = reader.read_i32();
+            const auto bw = reader.read_i32();
+            const auto bh = reader.read_i32();
+            if (!bt || !bw || !bh) return false;
+            item.bmp_type = bt.value();
+            item.bmp_w = bw.value();
+            item.bmp_h = bh.value();
+        }
+        out_swf.dictionary.push_back(std::move(item));
+    }
+
+    // Timeline
+    const auto fr = reader.read_i32();
+    const auto nframes = reader.read_i32();
+    const auto tminx = reader.read_f32();
+    const auto tmaxx = reader.read_f32();
+    const auto tminy = reader.read_f32();
+    const auto tmaxy = reader.read_f32();
+    const auto ncm = reader.read_i32();
+    const auto mw = reader.read_i32();
+    const auto mh = reader.read_i32();
+    if (!fr || !nframes || !tminx || !tmaxx || !tminy || !tmaxy || !ncm || !mw || !mh) return false;
+    if (nframes.value() < 0 || nframes.value() > 65536) return false;
+
+    constexpr float kTwipScale = 1.0f / 20.0f;
+    out_swf.frame_rate = fr.value();
+    out_swf.min_x = tminx.value() * kTwipScale;
+    out_swf.max_x = tmaxx.value() * kTwipScale;
+    out_swf.min_y = tminy.value() * kTwipScale;
+    out_swf.max_y = tmaxy.value() * kTwipScale;
+    out_swf.frames.reserve(static_cast<std::size_t>(nframes.value()));
+
+    for (std::int32_t fi = 0; fi < nframes.value(); ++fi) {
+        const auto nobj = reader.read_i32();
+        const auto fminx = reader.read_f32();
+        const auto fmaxx = reader.read_f32();
+        const auto fminy = reader.read_f32();
+        const auto fmaxy = reader.read_f32();
+        if (!nobj || !fminx || !fmaxx || !fminy || !fmaxy || nobj.value() < 0 || nobj.value() > 16384) return false;
+
+        SwfFrame frame{};
+        frame.min_x = fminx.value() * kTwipScale;
+        frame.max_x = fmaxx.value() * kTwipScale;
+        frame.min_y = fminy.value() * kTwipScale;
+        frame.max_y = fmaxy.value() * kTwipScale;
+        frame.objects.reserve(static_cast<std::size_t>(nobj.value()));
+
+        for (std::int32_t oi = 0; oi < nobj.value(); ++oi) {
+            SwfFrameObject obj{};
+            const auto oid = reader.read_i32();
+            const auto oidx = reader.read_i32();
+            const auto odep = reader.read_i32();
+            const auto oclip = reader.read_i32();
+            if (!oid || !oidx || !odep || !oclip) return false;
+            obj.id = oid.value();
+            obj.index = oidx.value();
+            obj.depth = odep.value();
+            obj.clip_depth = oclip.value();
+
+            for (std::int32_t& cm : obj.col_mul) {
+                const auto v = reader.read_i32();
+                if (!v) return false;
+                cm = v.value();
+            }
+            for (std::int32_t& ca : obj.col_add) {
+                const auto v = reader.read_i32();
+                if (!v) return false;
+                ca = v.value();
+            }
+            // Skip object bounds (4 floats)
+            if (!reader.skip(16u)) return false;
+            for (float& m : obj.matrix) {
+                const auto mv = reader.read_f32();
+                if (!mv) return false;
+                m = mv.value();
+            }
+            frame.objects.push_back(obj);
+        }
+        out_swf.frames.push_back(std::move(frame));
+    }
+
+    return true;
+}
+
 std::uint64_t mask_frame_size(std::uint32_t width, std::uint32_t height) {
     return ((static_cast<std::uint64_t>(width) + 7u) / 8u) * height;
 }
@@ -113,6 +419,8 @@ Status finalize_sprite_masks(GameData& data) {
         spr.mask_width = spr.width;
         spr.mask_height = spr.height;
         if (cropped) {
+            spr.mask_left = spr.bbox_left;
+            spr.mask_top = spr.bbox_top;
             const std::int64_t width = static_cast<std::int64_t>(spr.bbox_right) - spr.bbox_left + 1;
             const std::int64_t height = static_cast<std::int64_t>(spr.bbox_bottom) - spr.bbox_top + 1;
             if (width > std::numeric_limits<std::uint32_t>::max() ||
@@ -261,6 +569,12 @@ Status parse_chunk_sprt(const IffContainer& iff, GameData& out) {
                     ((nine_ptr != 0u && nine_ptr < entry_end) ? nine_ptr : entry_end);
                 if (const Status s = read_bitmap_sprite_frames_and_masks(reader, out, spr, bitmap_end); !s) {
                     return s;
+                }
+            } else if (spr.sprite_type == 1u) {
+                // SWF pre-tessellated vector sprite
+                SwfSpriteData swf{};
+                if (parse_swf_sprite_data(reader, out, entry_end, swf)) {
+                    spr.swf = std::move(swf);
                 }
             }
 
@@ -1113,8 +1427,25 @@ Status parse_chunk_room(const IffContainer& iff, GameData& out) {
                     }
                     case RoomLayerType::Asset: {
                         if (reader.tell() + 8u <= lend) {
+                            const std::size_t asset_hdr = reader.tell();
                             const auto tiles_p = reader.read_u32();
                             const auto sprites_p = reader.read_u32();
+                            std::uint32_t seqs_p = 0u;
+                            std::uint32_t parts_p = 0u;
+                            std::uint32_t texts_p = 0u;
+                            if (tiles_p && tiles_p.value() >= asset_hdr + 8u && tiles_p.value() < lend) {
+                                const std::size_t ptr_slots = (tiles_p.value() - asset_hdr) / 4u;
+                                if (ptr_slots >= 3u) {
+                                    if (const auto sp = reader.read_u32(); sp) seqs_p = sp.value();
+                                }
+                                if (ptr_slots >= 4u) {
+                                    if (const auto pp = reader.read_u32(); pp) parts_p = pp.value();
+                                }
+                                if (ptr_slots >= 5u) {
+                                    if (const auto tp = reader.read_u32(); tp) texts_p = tp.value();
+                                }
+                            }
+
                             if (tiles_p && tiles_p.value() >= lp && tiles_p.value() < lend) {
                                 if (reader.seek(tiles_p.value())) {
                                     if (const auto tptrs = read_pointer_list(reader); tptrs) {
@@ -1158,6 +1489,129 @@ Status parse_chunk_room(const IffContainer& iff, GameData& out) {
                                                     sa.frame_index = sfrm.value();
                                                     sa.rotation = srot.value();
                                                     layer.asset_sprites.push_back(std::move(sa));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (seqs_p >= lp && seqs_p < lend) {
+                                if (reader.seek(seqs_p)) {
+                                    if (const auto sqptrs = read_pointer_list(reader); sqptrs) {
+                                        for (std::uint32_t sqp : sqptrs.value()) {
+                                            if (reader.seek(sqp)) {
+                                                LayerSequenceAsset sq{};
+                                                const auto sn = reader.read_u32();
+                                                const auto si = reader.read_i32();
+                                                const auto sx = reader.read_i32();
+                                                const auto sy = reader.read_i32();
+                                                const auto scx = reader.read_f32();
+                                                const auto scy = reader.read_f32();
+                                                const auto scol = reader.read_u32();
+                                                const auto saspd = reader.read_f32();
+                                                const auto satype = reader.read_u32();
+                                                const auto shp = reader.read_f32();
+                                                const auto srot = reader.read_f32();
+                                                if (sn && si && sx && sy && scx && scy && scol && saspd && satype && shp && srot) {
+                                                    sq.name = out.resolve_string(sn.value());
+                                                    sq.sequence_id = si.value();
+                                                    sq.x = sx.value();
+                                                    sq.y = sy.value();
+                                                    sq.scale_x = scx.value();
+                                                    sq.scale_y = scy.value();
+                                                    sq.color = scol.value();
+                                                    sq.anim_speed = saspd.value();
+                                                    sq.anim_speed_type = satype.value();
+                                                    sq.head_position = shp.value();
+                                                    sq.rotation = srot.value();
+                                                    layer.asset_sequences.push_back(std::move(sq));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (parts_p >= lp && parts_p < lend) {
+                                if (reader.seek(parts_p)) {
+                                    if (const auto pptrs = read_pointer_list(reader); pptrs) {
+                                        for (std::uint32_t pp : pptrs.value()) {
+                                            if (reader.seek(pp)) {
+                                                LayerParticleAsset pa{};
+                                                const auto pn = reader.read_u32();
+                                                const auto pid = reader.read_i32();
+                                                const auto psys = reader.read_i32();
+                                                const auto px = reader.read_i32();
+                                                const auto py = reader.read_i32();
+                                                const auto scx = reader.read_f32();
+                                                const auto scy = reader.read_f32();
+                                                const auto pcol = reader.read_u32();
+                                                const auto prot = reader.read_f32();
+                                                if (pn && pid && psys && px && py && scx && scy && pcol && prot) {
+                                                    pa.name = out.resolve_string(pn.value());
+                                                    pa.id = pid.value();
+                                                    pa.psys_id = psys.value();
+                                                    pa.x = px.value();
+                                                    pa.y = py.value();
+                                                    pa.scale_x = scx.value();
+                                                    pa.scale_y = scy.value();
+                                                    pa.color = pcol.value();
+                                                    pa.rotation = prot.value();
+                                                    layer.asset_particles.push_back(std::move(pa));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (texts_p >= lp && texts_p < lend) {
+                                if (reader.seek(texts_p)) {
+                                    if (const auto txptrs = read_pointer_list(reader); txptrs) {
+                                        for (std::uint32_t txp : txptrs.value()) {
+                                            if (reader.seek(txp)) {
+                                                LayerTextAsset ta{};
+                                                const auto tn = reader.read_u32();
+                                                const auto tx = reader.read_i32();
+                                                const auto ty = reader.read_i32();
+                                                const auto tf = reader.read_i32();
+                                                const auto tsx = reader.read_f32();
+                                                const auto tsy = reader.read_f32();
+                                                const auto trot = reader.read_f32();
+                                                const auto tcol = reader.read_u32();
+                                                const auto tox = reader.read_f32();
+                                                const auto toy = reader.read_f32();
+                                                const auto tstr = reader.read_u32();
+                                                const auto tal = reader.read_i32();
+                                                const auto tcs = reader.read_f32();
+                                                const auto tls = reader.read_f32();
+                                                const auto tps = reader.read_f32();
+                                                const auto tfw = reader.read_f32();
+                                                const auto tfh = reader.read_f32();
+                                                const auto twr = reader.read_i32();
+                                                const auto twm = reader.read_i32();
+                                                const auto tor = reader.read_i32();
+                                                if (tn && tx && ty && tf && tsx && tsy && trot && tcol && tox && toy && tstr &&
+                                                    tal && tcs && tls && tps && tfw && tfh && twr && twm && tor) {
+                                                    ta.name = out.resolve_string(tn.value());
+                                                    ta.x = tx.value();
+                                                    ta.y = ty.value();
+                                                    ta.font_index = tf.value();
+                                                    ta.scale_x = tsx.value();
+                                                    ta.scale_y = tsy.value();
+                                                    ta.rotation = trot.value();
+                                                    ta.color = tcol.value();
+                                                    ta.origin_x = tox.value();
+                                                    ta.origin_y = toy.value();
+                                                    ta.text = out.resolve_string(tstr.value());
+                                                    ta.alignment = tal.value();
+                                                    ta.char_spacing = tcs.value();
+                                                    ta.line_spacing = tls.value();
+                                                    ta.paragraph_spacing = tps.value();
+                                                    ta.frame_w = tfw.value();
+                                                    ta.frame_h = tfh.value();
+                                                    ta.wrap = (twr.value() != 0);
+                                                    ta.wrap_mode = twm.value();
+                                                    ta.origin = tor.value();
+                                                    layer.asset_texts.push_back(std::move(ta));
                                                 }
                                             }
                                         }

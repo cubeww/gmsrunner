@@ -390,7 +390,7 @@ Vec3 Renderer2D::d3d_transform_vertex(float x, float y, float z) const noexcept 
 Mat4 Renderer2D::matrix_get(int type) const noexcept {
     switch (type) {
         case 0: return view_mat_;
-        case 1: return proj_mat_;
+        case 1: return effective_proj_mat();
         case 2: return world_mat_;
         default: return Mat4::identity();
     }
@@ -400,7 +400,10 @@ void Renderer2D::matrix_set(int type, const Mat4& mat) {
     flush();
     switch (type) {
         case 0: view_mat_ = mat; break;
-        case 1: proj_mat_ = mat; proj_is_ortho_ = false; break;
+        case 1:
+            proj_mat_ = target_is_y_flipped() ? mat.flipped_clip_y() : mat;
+            proj_is_ortho_ = false;
+            break;
         case 2: world_mat_ = mat; break;
         default: break;
     }

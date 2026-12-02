@@ -14,6 +14,7 @@ function(gms_apply_compiler_options target_name)
     if(MSVC)
         target_compile_options(${target_name} PRIVATE
             /W4
+            /EHsc
             /permissive-
             /utf-8
             /Zc:__cplusplus
@@ -60,8 +61,10 @@ function(gms_configure_wasm_executable target_name shell_file)
         "-sMAX_WEBGL_VERSION=2"
         "-sALLOW_MEMORY_GROWTH=1"
         "-sINITIAL_MEMORY=67108864"
+        "-sFETCH=1"
         "-sEXPORTED_RUNTIME_METHODS=['FS','IDBFS','cwrap']"
         "-lidbfs.js"
+        "-lwebsocket.js"
         "--shell-file=${shell_file}"
     )
 endfunction()

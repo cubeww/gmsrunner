@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <numbers>
 #include <utility>
 
 namespace gms {
@@ -308,6 +310,27 @@ void MethodObject::clear_references() noexcept {
         old->release();
     }
     YYObjectBase::clear_references();
+}
+
+void InstanceObject::adapt_speed() noexcept {
+    constexpr double radians_per_degree = std::numbers::pi / 180.0;
+    if (friction != 0.0 && speed != 0.0) {
+        // Friction changes the magnitude while preserving the direction of travel.
+        speed = speed > 0.0 ? std::max(0.0, speed - friction) : std::min(0.0, speed + friction);
+        const double angle = direction * radians_per_degree;
+        hspeed = speed * std::cos(angle);
+        vspeed = -speed * std::sin(angle);
+    }
+    if (gravity != 0.0) {
+        const double angle = gravity_direction * radians_per_degree;
+        hspeed += gravity * std::cos(angle);
+        vspeed -= gravity * std::sin(angle);
+        speed = std::hypot(hspeed, vspeed);
+        if (speed > 0.0) {
+            direction = std::atan2(-vspeed, hspeed) / radians_per_degree;
+            if (direction < 0.0) direction += 360.0;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

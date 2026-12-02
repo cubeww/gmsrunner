@@ -151,6 +151,13 @@ void GameRuntime::apply_room_state(SavedRoom room) {
     tile_id_to_slot_.clear();
     for (std::size_t i = 0; i < room_tiles_.size(); ++i) tile_id_to_slot_[room_tiles_[i].id] = i;
     vm_.restore_room_state(room.width, room.height, room.speed, room.persistent, std::move(room.instances));
+    if (physics_.has_world()) {
+        for (const auto& inst : vm_.instances()) {
+            if (inst && !inst->destroyed && !physics_.has_body(inst->instance_id)) {
+                physics_.build_object_body(*inst);
+            }
+        }
+    }
 }
 
 Status GameRuntime::save_game(std::string_view filename) {

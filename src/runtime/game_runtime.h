@@ -2,22 +2,28 @@
 
 #include "audio/audio_engine.h"
 #include "core/result.h"
+#include "ext/extension_registry.h"
 #include "gfx/d3d_model.h"
 #include "gfx/renderer_2d.h"
 #include "gfx/vertex_buffer.h"
+#include "physics/physics_world.h"
+#include "platform/net.h"
 #include "runtime/asset_manager.h"
 #include "runtime/camera_manager.h"
 #include "runtime/collision.h"
 #include "runtime/ds_manager.h"
 #include "runtime/file_ini_manager.h"
+#include "runtime/fx_manager.h"
 #include "runtime/input_state.h"
 #include "runtime/layer_manager.h"
 #include "runtime/motion_planning.h"
 #include "runtime/particle_system.h"
 #include "runtime/path_manager.h"
+#include "runtime/sequence_manager.h"
 #include "runtime/tag_manager.h"
 #include "runtime/time_source_manager.h"
 #include "runtime/timeline_manager.h"
+#include "runtime/ui_layer_manager.h"
 #include "vm/vm.h"
 #include "wad/game_data.h"
 
@@ -81,6 +87,7 @@ struct RuntimeTile {
 };
 
 struct SavedRoom {
+    std::unique_ptr<PhysicsWorld> physics; // Live persistent rooms retain their Box2D simulation.
     std::string caption, code;
     std::int32_t width = 0, height = 0, speed = 0;
     bool persistent = false, show_color = false, view_enabled = false;
@@ -125,6 +132,7 @@ struct HostWindowBridge {
 struct RuntimeConfig {
     bool headless = false;
     bool enable_audio_device = true;
+    bool allow_native_extensions = false;
 };
 
 // Orchestrates VM execution, 2D/3D rendering, surfaces, audio, input, rooms, views,
@@ -178,12 +186,24 @@ public:
     [[nodiscard]] VertexBufferManager& vertex_buffers() noexcept { return vertex_buffers_; }
     [[nodiscard]] CameraManager& cameras() noexcept { return cameras_; }
     [[nodiscard]] LayerManager& layers() noexcept { return layers_; }
+    Status broadcast_sequence_message(std::int32_t element_id, const RValue& message);
     [[nodiscard]] LayerManager& target_layers();
     void set_layer_target_room(std::int32_t id) noexcept { layer_target_room_ = id; }
     std::int32_t layer_target_room() const noexcept { return layer_target_room_; }
     void destroy_layer_contents(LayerManager& manager, std::int32_t lid, bool remove_layer);
     [[nodiscard]] TimeSourceManager& time_sources() noexcept { return time_sources_; }
     [[nodiscard]] TagManager& tags() noexcept { return tags_; }
+
+    // Phase 6 Subsystems
+    [[nodiscard]] PhysicsWorld& physics() noexcept { return physics_; }
+    [[nodiscard]] const PhysicsWorld& physics() const noexcept { return physics_; }
+    [[nodiscard]] SequenceManager& sequences() noexcept { return sequences_; }
+    [[nodiscard]] const SequenceManager& sequences() const noexcept { return sequences_; }
+    [[nodiscard]] FxManager& fx() noexcept { return fx_; }
+    [[nodiscard]] UiLayerManager& ui_layers() noexcept { return ui_layers_; }
+    [[nodiscard]] NetManager& net() noexcept { return net_; }
+    [[nodiscard]] ExtensionRegistry& extensions() noexcept { return extensions_; }
+    [[nodiscard]] bool is_headless() const noexcept { return config_.headless; }
 
     // Async event queueing (72 = Save/Load, 75 = System, etc.)
     void queue_async_event(std::int32_t ev_subtype, std::vector<std::pair<std::string, RValue>> entries);
@@ -336,6 +356,7 @@ private:
     LegacyGameDisplay game_display_;
     static const SpriteAsset* sprite_lookup_trampoline(void* ud, std::int32_t sprite_index);
 
+    void load_room_layers(LayerManager& manager, std::int32_t room_index);
     void on_room_loaded(std::int32_t room_index);
     Status run_step_events();
     void update_views();
@@ -380,9 +401,19 @@ private:
     TagManager tags_{};
     std::int32_t timezone_mode_ = 0;
 
+    // Phase 6 Subsystems
+    PhysicsWorld physics_{};
+    SequenceManager sequences_{};
+    FxManager fx_{};
+    UiLayerManager ui_layers_{};
+    NetManager net_{};
+    ExtensionRegistry extensions_{};
+
     struct PendingAsyncEvent {
         std::int32_t subtype = 75;
         std::vector<std::pair<std::string, RValue>> entries;
+        std::int32_t owned_ds_map = -1;
+        std::int32_t owned_buffer = -1;
     };
     std::vector<PendingAsyncEvent> pending_async_events_;
 
@@ -415,6 +446,7 @@ private:
     std::int32_t cursor_sprite_ = -1;
     std::int32_t transition_kind_ = 0;
     std::int32_t transition_steps_ = 80;
+    std::int32_t event_data_ = -1;
     std::int32_t async_load_ = -1;
 
     double start_time_seconds_ = 0.0;

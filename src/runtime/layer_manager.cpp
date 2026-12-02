@@ -3,6 +3,7 @@
 #include "gfx/renderer_2d.h"
 #include "runtime/asset_manager.h"
 #include "runtime/particle_system.h"
+#include "runtime/sequence_manager.h"
 
 #include <algorithm>
 #include <cmath>
@@ -28,6 +29,7 @@ void LayerManager::gather_gc_roots(GcHeap::GcRoots& roots) const {
         if (!layer.alive) continue;
         roots.values.push_back(&layer.begin_script);
         roots.values.push_back(&layer.end_script);
+        roots.values.push_back(&layer.fx_struct);
     }
 }
 
@@ -50,6 +52,10 @@ void LayerManager::load_from_room(const GameData& data, std::int32_t room_index)
         rl.vspeed = static_cast<double>(src.v_speed);
         rl.visible = src.visible;
         rl.alive = true;
+        rl.is_effect_layer = (src.type == RoomLayerType::Effect);
+        rl.fx_enabled = src.effect_enabled;
+        rl.initial_fx_type = src.effect_type;
+        rl.initial_fx_props = src.effect_props;
 
         layers_.emplace(lid, std::move(rl));
         layer_order_.push_back(lid);
@@ -123,9 +129,11 @@ void LayerManager::load_from_room(const GameData& data, std::int32_t room_index)
                     el.spr_alpha = static_cast<float>((ls.color >> 24u) & 0xFFu) / 255.0f;
                     el.spr_frame = static_cast<double>(ls.frame_index);
                     el.spr_speed = static_cast<double>(ls.anim_speed);
-                    el.spr_speed_type = ls.anim_speed_type;
                     elements_.emplace(eid, std::move(el));
                     layers_[lid].element_ids.push_back(eid);
+                }
+                for (const LayerTextAsset& lt : src.asset_texts) {
+                    (void)create_text_element(lid, lt);
                 }
                 break;
             }
@@ -198,18 +206,24 @@ void LayerManager::step(const GameData& data, const AssetManager& assets, double
     for (auto& [eid, el] : elements_) {
         if (!el.alive) continue;
         if (el.type == LayerElementType::Background && el.bg_sprite >= 0 && el.bg_speed != 0.0) {
-            if (const SpriteAsset* spr = assets.get_sprite_asset(el.bg_sprite); spr && !spr->frame_tpag_indices.empty()) {
-                double delta = el.bg_speed;
-                if (el.bg_speed_type == 0u) delta /= fps;
-                el.bg_index = std::fmod(el.bg_index + delta, static_cast<double>(spr->frame_tpag_indices.size()));
-                if (el.bg_index < 0.0) el.bg_index += static_cast<double>(spr->frame_tpag_indices.size());
+            if (const SpriteAsset* spr = assets.get_sprite_asset(el.bg_sprite)) {
+                const std::size_t fc = spr->swf.has_value() ? spr->swf->frames.size() : spr->frame_tpag_indices.size();
+                if (fc > 0u) {
+                    double delta = el.bg_speed;
+                    if (el.bg_speed_type == 0u) delta /= fps;
+                    el.bg_index = std::fmod(el.bg_index + delta, static_cast<double>(fc));
+                    if (el.bg_index < 0.0) el.bg_index += static_cast<double>(fc);
+                }
             }
         } else if (el.type == LayerElementType::Sprite && el.spr_index >= 0 && el.spr_speed != 0.0) {
-            if (const SpriteAsset* spr = assets.get_sprite_asset(el.spr_index); spr && !spr->frame_tpag_indices.empty()) {
-                double delta = el.spr_speed;
-                if (el.spr_speed_type == 0u) delta /= fps;
-                el.spr_frame = std::fmod(el.spr_frame + delta, static_cast<double>(spr->frame_tpag_indices.size()));
-                if (el.spr_frame < 0.0) el.spr_frame += static_cast<double>(spr->frame_tpag_indices.size());
+            if (const SpriteAsset* spr = assets.get_sprite_asset(el.spr_index)) {
+                const std::size_t fc = spr->frame_count();
+                if (fc > 0u) {
+                    double delta = el.spr_speed * spr->playback_speed;
+                    if (spr->playback_speed_type == 0u) delta /= fps;
+                    el.spr_frame = std::fmod(el.spr_frame + delta, static_cast<double>(fc));
+                    if (el.spr_frame < 0.0) el.spr_frame += static_cast<double>(fc);
+                }
             }
         } else if (el.type == LayerElementType::Tilemap && el.tm_tileset >= 0 &&
                    static_cast<std::size_t>(el.tm_tileset) < data.backgrounds.size()) {
@@ -539,6 +553,36 @@ std::int32_t LayerManager::get_particle_system_layer(std::int32_t part_sys_id) c
     return element_get_layer(it->second);
 }
 
+std::int32_t LayerManager::create_sequence_element(std::int32_t layer_id, std::int32_t seq_inst_id, std::string_view name) {
+    RuntimeLayer* rl = get_layer_mut(layer_id);
+    if (rl == nullptr) return -1;
+    const std::int32_t eid = alloc_element_id();
+    RuntimeLayerElement el{};
+    el.id = eid;
+    el.layer_id = layer_id;
+    el.type = LayerElementType::Sequence;
+    el.name = std::string(name);
+    el.seq_inst_id = seq_inst_id;
+    elements_.emplace(eid, std::move(el));
+    rl->element_ids.push_back(eid);
+    return eid;
+}
+
+std::int32_t LayerManager::create_text_element(std::int32_t layer_id, const LayerTextAsset& text) {
+    RuntimeLayer* rl = get_layer_mut(layer_id);
+    if (rl == nullptr) return -1;
+    const std::int32_t eid = alloc_element_id();
+    RuntimeLayerElement el{};
+    el.id = eid;
+    el.layer_id = layer_id;
+    el.type = LayerElementType::Text;
+    el.name = text.name;
+    el.text_item = text;
+    elements_.emplace(eid, std::move(el));
+    rl->element_ids.push_back(eid);
+    return eid;
+}
+
 // ---------------------------------------------------------------------------
 // Tilemap Cell Operations
 // ---------------------------------------------------------------------------
@@ -746,7 +790,8 @@ void LayerManager::render_element(
     const GameData& data,
     Renderer2D& renderer,
     ParticleManager& particles,
-    float vx, float vy, float vw, float vh) const {
+    float vx, float vy, float vw, float vh,
+    const SequenceManager* sequences) const {
     if (!layer.alive || !layer.visible) return;
 
     switch (el.type) {
@@ -815,6 +860,43 @@ void LayerManager::render_element(
         case LayerElementType::ParticleSystem: {
             if (el.part_sys_id >= 0) {
                 particles.system_drawit(el.part_sys_id, renderer);
+            }
+            break;
+        }
+        case LayerElementType::Sequence: {
+            if (sequences && el.seq_inst_id >= 0) {
+                if (const RuntimeSequenceInstance* sinst = sequences->get_instance(el.seq_inst_id)) {
+                    sequences->render_instance(*sinst, renderer, layer.x, layer.y);
+                }
+            }
+            break;
+        }
+        case LayerElementType::Text: {
+            if (!el.text_item.text.empty()) {
+                const std::int32_t prev_font = renderer.get_font();
+                const std::int32_t prev_h = renderer.get_halign();
+                const std::int32_t prev_v = renderer.get_valign();
+                if (el.text_item.font_index >= 0) {
+                    renderer.set_font(el.text_item.font_index);
+                }
+                const std::int32_t halign = el.text_item.alignment & 0x03;
+                const std::int32_t valign = (el.text_item.alignment >> 8) & 0x03;
+                renderer.set_halign(halign <= 2 ? halign : 0);
+                renderer.set_valign(valign <= 2 ? valign : 0);
+                const std::uint32_t bgr = el.text_item.color & 0x00FFFFFFu;
+                const float alpha = static_cast<float>((el.text_item.color >> 24u) & 0xFFu) / 255.0f;
+                const float max_w = (el.text_item.wrap && el.text_item.frame_w > 0.0f) ? el.text_item.frame_w : -1.0f;
+                renderer.draw_text(
+                    el.text_item.text,
+                    static_cast<float>(el.text_item.x) + static_cast<float>(layer.x),
+                    static_cast<float>(el.text_item.y) + static_cast<float>(layer.y),
+                    el.text_item.scale_x,
+                    el.text_item.scale_y,
+                    el.text_item.rotation,
+                    bgr, alpha, -1.0f, max_w);
+                renderer.set_font(prev_font);
+                renderer.set_halign(prev_h);
+                renderer.set_valign(prev_v);
             }
             break;
         }

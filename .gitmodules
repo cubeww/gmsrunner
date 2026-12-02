@@ -16,3 +16,9 @@
 [submodule "third_party/yyjson"]
 	path = third_party/yyjson
 	url = https://github.com/ibireme/yyjson.git
+[submodule "third_party/box2d"]
+	path = third_party/box2d
+	url = https://github.com/erincatto/box2d.git
+[submodule "third_party/yoga"]
+	path = third_party/yoga
+	url = https://github.com/facebook/yoga.git

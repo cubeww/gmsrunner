@@ -41,7 +41,7 @@ void CameraManager::rebuild_2d_matrices(Camera& c) noexcept {
     const Vec3 to{x + w * 0.5f, y + h * 0.5f, 0.0f};
     const Vec3 up{std::sin(rad), std::cos(rad), 0.0f};
     c.view_mat = Mat4::look_at_lh(from, to, up);
-    c.proj_mat = Mat4::ortho_lh_gl(w, -h, 1.0f, 32000.0f);
+    c.proj_mat = Mat4::ortho_lh_gl(w, h, 1.0f, 32000.0f);
 }
 
 std::int32_t CameraManager::create() {

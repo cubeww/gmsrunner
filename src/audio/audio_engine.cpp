@@ -23,12 +23,58 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 
 namespace gms {
+
+using VorbisDecoder = std::unique_ptr<stb_vorbis, decltype(&stb_vorbis_close)>;
+
+struct VorbisPlayback {
+    explicit VorbisPlayback(VorbisDecoder decoder) : decoder(std::move(decoder)) {
+        mono = stb_vorbis_get_info(this->decoder.get()).channels == 1;
+    }
+
+    bool sample(std::uint32_t frame, std::array<float, 2>& out) {
+        // Keep the preceding sample for interpolation across block boundaries.
+        if (first_frame > 0 && frame == first_frame - 1 && has_previous) {
+            out = previous;
+            return true;
+        }
+        if (frame < first_frame || frame - first_frame >= count) {
+            const bool sequential = frame == first_frame + count;
+            has_previous = sequential && count > 0;
+            if (has_previous) previous = at(count - 1);
+            if (!sequential && !stb_vorbis_seek(decoder.get(), frame)) return false;
+            first_frame = frame;
+            count = stb_vorbis_get_samples_float_interleaved(decoder.get(), 2, block.data(),
+                                                              static_cast<int>(block.size()));
+            if (count == 0) return false;
+        }
+        out = at(frame - first_frame);
+        return true;
+    }
+
+private:
+    std::array<float, 2> at(std::uint32_t i) const {
+        return {block[i * 2], block[i * 2 + (mono ? 0 : 1)]};
+    }
+
+    VorbisDecoder decoder;
+    std::array<float, 4096> block{};
+    std::array<float, 2> previous{};
+    std::uint32_t first_frame = 0;
+    std::uint32_t count = 0;
+    bool has_previous = false;
+    bool mono = false;
+};
+
+void CloseVorbisPlayback::operator()(VorbisPlayback* playback) const noexcept {
+    delete playback;
+}
 
 namespace {
 
@@ -214,12 +260,37 @@ bool references_audio_blob(const SoundAsset& sound) {
     return sound.flags != 100u && sound.audio_id >= 0;
 }
 
-bool try_load_external_sound_file(const VirtualFileSystem& vfs, std::string_view rel_path, DecodedSound& out) {
+VorbisDecoder open_vorbis(std::span<const std::uint8_t> bytes) {
+    auto* decoder = bytes.empty() || bytes.size() > std::numeric_limits<int>::max() ? nullptr
+        : stb_vorbis_open_memory(bytes.data(), static_cast<int>(bytes.size()), nullptr, nullptr);
+    return VorbisDecoder(decoder, stb_vorbis_close);
+}
+
+bool prepare_vorbis_stream(std::vector<std::uint8_t> bytes, DecodedSound& out) {
+    std::vector<std::uint8_t> track;
+    auto decoder = open_vorbis(vorbis_stream(bytes, track));
+    if (!decoder) return false;
+    const auto frames = stb_vorbis_stream_length_in_samples(decoder.get());
+    const auto rate = stb_vorbis_get_info(decoder.get()).sample_rate;
+    if (frames == 0 || rate == 0) return false;
+    out.stream_frames = frames;
+    out.stream_rate = rate;
+    out.duration_seconds = static_cast<double>(frames) / rate;
+    out.vorbis_bytes = track.empty() ? std::move(bytes) : std::move(track);
+    out.loaded = true;
+    return true;
+}
+
+bool try_load_external_sound_file(const VirtualFileSystem& vfs, std::string_view rel_path, DecodedSound& out,
+                                  bool stream_vorbis = false) {
     if (rel_path.empty()) return false;
     auto try_one = [&](std::string_view candidate) -> bool {
         if (candidate.empty()) return false;
         auto bytes = vfs.read_sandbox_file(candidate);
         if (!bytes) return false;
+        if (stream_vorbis && detect_audio_format(bytes.value()) == AudioFormat::Ogg) {
+            return prepare_vorbis_stream(std::move(bytes.value()), out);
+        }
         return decode_audio_blob(AudioFormat::Unknown, bytes.value(), out);
     };
     if (try_one(rel_path)) return true;
@@ -449,6 +520,11 @@ std::int32_t AudioEngine::play_sound(
 
     std::lock_guard<std::mutex> lock(mutex_);
     ActiveVoice v{};
+    if (device_active_ && !ds->vorbis_bytes.empty()) {
+        auto decoder = open_vorbis(ds->vorbis_bytes);
+        if (!decoder) return -1;
+        v.stream.reset(new VorbisPlayback(std::move(decoder)));
+    }
     v.instance_handle = next_instance_handle_++;
     v.sound_index = sound_index;
     const double start = offset_sec == -1.0f ? ds->track_position : std::max(0.0f, offset_sec);
@@ -461,8 +537,8 @@ std::int32_t AudioEngine::play_sound(
     v.is_legacy = is_legacy;
     v.active = (!ds->pcm_stereo.empty() || ds->duration_seconds > 0.0);
 
-    voices_.push_back(v);
-    return v.instance_handle;
+    voices_.push_back(std::move(v));
+    return voices_.back().instance_handle;
 }
 
 std::int32_t AudioEngine::play_sound_at(
@@ -810,7 +886,7 @@ std::int32_t AudioEngine::sound_get_kind(std::int32_t sound_index) const {
 
 std::int32_t AudioEngine::create_stream(std::string_view filename) {
     DecodedSound ds{};
-    if (vfs_ == nullptr || !try_load_external_sound_file(*vfs_, filename, ds)) {
+    if (vfs_ == nullptr || !try_load_external_sound_file(*vfs_, filename, ds, true)) {
         return -1;
     }
     ds.name = std::string(filename);
@@ -1569,7 +1645,7 @@ void AudioEngine::mix_samples(float* out_stereo, int frame_count) {
             continue;
         }
         const DecodedSound& ds = sounds_[static_cast<std::size_t>(v.sound_index)];
-        const std::size_t total_frames = ds.pcm_stereo.size() / 2u;
+        const std::size_t total_frames = v.stream ? ds.stream_frames : ds.pcm_stereo.size() / 2u;
         if (total_frames == 0u) {
             v.active = false;
             continue;
@@ -1589,24 +1665,37 @@ void AudioEngine::mix_samples(float* out_stereo, int frame_count) {
             emitters_[static_cast<std::size_t>(v.emitter_id)].alive) {
             pitch = emitters_[static_cast<std::size_t>(v.emitter_id)].pitch;
         }
-        const double step = static_cast<double>(pitch);
+        const double rate_ratio = v.stream ? static_cast<double>(ds.stream_rate) / kOutputSampleRate : 1.0;
+        const double output_frames = static_cast<double>(total_frames) / rate_ratio;
         for (int i = 0; i < frame_count; ++i) {
-            if (v.sample_pos >= static_cast<double>(total_frames)) {
+            if (v.sample_pos >= output_frames) {
                 if (v.looping) {
-                    v.sample_pos = std::fmod(v.sample_pos, static_cast<double>(total_frames));
+                    v.sample_pos = std::fmod(v.sample_pos, output_frames);
                 } else {
                     v.active = false;
                     break;
                 }
             }
-            const std::size_t idx0 = static_cast<std::size_t>(v.sample_pos);
+            const double source_pos = v.sample_pos * rate_ratio;
+            const std::size_t idx0 = std::min(static_cast<std::size_t>(source_pos), total_frames - 1u);
             const std::size_t idx1 = (idx0 + 1u < total_frames) ? (idx0 + 1u) : (v.looping ? 0u : idx0);
-            const float frac = static_cast<float>(v.sample_pos - static_cast<double>(idx0));
-            const float l = ds.pcm_stereo[idx0 * 2u + 0u] + (ds.pcm_stereo[idx1 * 2u + 0u] - ds.pcm_stereo[idx0 * 2u + 0u]) * frac;
-            const float r = ds.pcm_stereo[idx0 * 2u + 1u] + (ds.pcm_stereo[idx1 * 2u + 1u] - ds.pcm_stereo[idx0 * 2u + 1u]) * frac;
+            const float frac = static_cast<float>(source_pos - static_cast<double>(idx0));
+            std::array<float, 2> a, b;
+            if (v.stream) {
+                if (!v.stream->sample(static_cast<std::uint32_t>(idx0), a) ||
+                    !v.stream->sample(static_cast<std::uint32_t>(idx1), b)) {
+                    v.active = false;
+                    break;
+                }
+            } else {
+                a = {ds.pcm_stereo[idx0 * 2u], ds.pcm_stereo[idx0 * 2u + 1u]};
+                b = {ds.pcm_stereo[idx1 * 2u], ds.pcm_stereo[idx1 * 2u + 1u]};
+            }
+            const float l = a[0] + (b[0] - a[0]) * frac;
+            const float r = a[1] + (b[1] - a[1]) * frac;
             out_stereo[i * 2 + 0] += l * gl;
             out_stereo[i * 2 + 1] += r * gr;
-            v.sample_pos += step;
+            v.sample_pos += pitch;
         }
     }
 

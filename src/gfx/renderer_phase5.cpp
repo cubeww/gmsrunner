@@ -44,16 +44,7 @@ bool vertex_type_to_gl(VertexElemType vtype, GLint& out_size, GLenum& out_gl_typ
 // ---------------------------------------------------------------------------
 
 Mat4 Renderer2D::effective_proj_mat() const noexcept {
-    Mat4 p = proj_mat_;
-    if (target_is_y_flipped()) {
-        // Flip clip-space Y so offscreen surfaces store row 0 at top (v = 0 top, v = 1 bottom),
-        // matching Direct3D / GameMaker shader texture UV conventions.
-        p.m[1] = -p.m[1];
-        p.m[5] = -p.m[5];
-        p.m[9] = -p.m[9];
-        p.m[13] = -p.m[13];
-    }
-    return p;
+    return target_is_y_flipped() ? proj_mat_.flipped_clip_y() : proj_mat_;
 }
 
 void Renderer2D::fill_gm_light_arrays(float* dirs32, float* pos32, float* cols32) const noexcept {
@@ -798,6 +789,350 @@ bool Renderer2D::get_light_info(
     const std::uint32_t b = static_cast<std::uint32_t>(std::lround(std::clamp(L.b, 0.0f, 1.0f) * 255.0f)) & 0xFFu;
     out_bgr = r | (g << 8u) | (b << 16u);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6: Built-in Filter & Effect Post-Process Pass (GL 3.3 Core / WebGL 2.0)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+#if defined(__EMSCRIPTEN__)
+constexpr const char* kFxVersion = "#version 300 es\nprecision highp float;\n";
+#else
+constexpr const char* kFxVersion = "#version 330 core\n";
+#endif
+
+constexpr const char* kFxVertSrc = R"(
+out vec2 v_uv;
+void main() {
+    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    v_uv = pos * 0.5 + 0.5;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+)";
+
+constexpr const char* kFxFragSrc = R"(
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform int u_kind;
+uniform vec4 u_params;
+uniform vec4 u_color;
+uniform vec2 u_texel;
+uniform sampler2D u_pattern;
+uniform vec4 u_pattern_uv;
+uniform vec2 u_pattern_size;
+uniform bool u_has_pattern;
+uniform bool u_flip;
+uniform bool u_flip_source;
+out vec4 frag_color;
+
+vec3 rgb_to_hsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 hsv_to_rgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+void main() {
+    vec2 uv = vec2(v_uv.x, u_flip_source ? 1.0 - v_uv.y : v_uv.y);
+    if (u_kind == 1) { // Blur
+        float r = max(u_params.x, 1.0) * 0.5;
+        vec4 sum = vec4(0.0);
+        float w = 0.0;
+        for (int ix = -2; ix <= 2; ++ix) {
+            for (int iy = -2; iy <= 2; ++iy) {
+                vec2 off = vec2(float(ix), float(iy)) * u_texel * r;
+                sum += texture(u_tex, clamp(uv + off, 0.0, 1.0));
+                w += 1.0;
+            }
+        }
+        frag_color = sum / w;
+        return;
+    } else if (u_kind == 2) { // Pixelate
+        float cell = max(u_params.x, 1.0);
+        vec2 step_uv = u_texel * cell;
+        uv = (floor(uv / step_uv) + 0.5) * step_uv;
+        frag_color = texture(u_tex, clamp(uv, 0.0, 1.0));
+        return;
+    } else if (u_kind == 3) { // Colourise / Tint
+        vec4 c = texture(u_tex, uv);
+        float amt = clamp(u_params.x, 0.0, 1.0);
+        frag_color = vec4(mix(c.rgb, c.rgb * u_color.rgb, amt), c.a * u_color.a);
+        return;
+    } else if (u_kind == 4) { // Desaturate / Greyscale
+        vec4 c = texture(u_tex, uv);
+        float lum = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+        float amt = clamp(u_params.x, 0.0, 1.0);
+        frag_color = vec4(mix(c.rgb, vec3(lum), amt), c.a);
+        return;
+    } else if (u_kind == 5) { // Screenshake
+        float mag = u_params.x;
+        float t = u_params.w * max(u_params.y, 1.0);
+        vec2 off = vec2(sin(t * 37.3), cos(t * 53.7)) * mag * u_texel;
+        frag_color = texture(u_tex, clamp(uv + off, 0.0, 1.0));
+        return;
+    } else if (u_kind == 6) { // Vignette
+        vec4 c = texture(u_tex, uv);
+        vec2 center = abs(uv - 0.5) * 2.0;
+        float sharp = max(u_params.x, 0.0001);
+        float d = pow(length(pow(center, vec2(sharp))), 1.0 / sharp);
+        float amount = max((d - u_params.y) / max(0.0001, u_params.z - u_params.y), 0.0);
+        vec4 pattern = vec4(0.0, 0.0, 0.0, 1.0);
+        vec2 pixel = vec2(uv.x, u_flip ? 1.0 - uv.y : uv.y) / u_texel;
+        if (u_has_pattern) pattern = texture(u_pattern, mix(u_pattern_uv.xy, u_pattern_uv.zw, fract(pixel / u_pattern_size)));
+        frag_color = vec4(mix(c.rgb, pattern.rgb, min(amount * pattern.a, 1.0)), c.a);
+        return;
+    } else if (u_kind == 7) { // HueAdjust
+        vec4 c = texture(u_tex, uv);
+        vec3 hsv = rgb_to_hsv(c.rgb);
+        hsv.x = fract(hsv.x + u_params.x);
+        frag_color = vec4(hsv_to_rgb(hsv), c.a);
+        return;
+    } else if (u_kind == 8) { // EdgeDetect
+        vec3 c0 = texture(u_tex, uv).rgb;
+        vec3 cx = texture(u_tex, clamp(uv + vec2(u_texel.x, 0.0), 0.0, 1.0)).rgb;
+        vec3 cy = texture(u_tex, clamp(uv + vec2(0.0, u_texel.y), 0.0, 1.0)).rgb;
+        float edge = length(c0 - cx) + length(c0 - cy);
+        float m = smoothstep(max(u_params.y, 0.05), max(u_params.y, 0.05) + 0.15, edge);
+        frag_color = vec4(mix(c0, u_color.rgb, m * clamp(u_params.x, 0.0, 1.0)), 1.0);
+        return;
+    } else if (u_kind == 9) { // RGB Noise
+        vec4 c = texture(u_tex, uv);
+        float n = fract(sin(dot(uv + u_params.w, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+        frag_color = vec4(clamp(c.rgb + vec3(n) * u_params.x, 0.0, 1.0), c.a);
+        return;
+    } else if (u_kind == 10) { // Distort (underwater / heathaze / ripples)
+        float amp = u_params.x * u_texel.x * 4.0;
+        float freq = max(u_params.y, 4.0);
+        float t = u_params.w * max(u_params.z, 1.0);
+        vec2 off = vec2(sin(uv.y * freq + t), cos(uv.x * freq + t)) * amp;
+        frag_color = texture(u_tex, clamp(uv + off, 0.0, 1.0));
+        return;
+    }
+    if (u_kind == 11) {
+        vec2 center = u_color.xy;
+        if (u_flip) center.y = 1.0 / u_texel.y - center.y;
+        vec2 diff = uv / u_texel - center;
+        float len = length(diff);
+        float width = max(0.0001, u_params.x);
+        float wave = sin(len / width - u_params.w);
+        float falloff = u_params.z > 0.0 ? max(1.0 - len / u_params.z, 0.0) : 1.0;
+        uv += wave * wave * diff / max(len, width) * falloff * width * u_params.y * u_texel;
+    }
+    frag_color = texture(u_tex, uv);
+}
+)";
+
+GLuint compile_fx_stage(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    const char* sources[] = {kFxVersion, src};
+    glShaderSource(s, 2, sources, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        glDeleteShader(s);
+        return 0u;
+    }
+    return s;
+}
+
+} // namespace
+
+bool Renderer2D::ensure_fx_program() {
+    if (fx_program_ != 0u) return true;
+    const GLuint vs = compile_fx_stage(GL_VERTEX_SHADER, kFxVertSrc);
+    const GLuint fs = compile_fx_stage(GL_FRAGMENT_SHADER, kFxFragSrc);
+    if (vs == 0u || fs == 0u) {
+        if (vs != 0u) glDeleteShader(vs);
+        if (fs != 0u) glDeleteShader(fs);
+        return false;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        glDeleteProgram(prog);
+        return false;
+    }
+    fx_program_ = prog;
+    if (fx_vao_ == 0u) {
+        glGenVertexArrays(1, &fx_vao_);
+    }
+    return true;
+}
+
+bool Renderer2D::begin_single_layer_fx() {
+    const int w = gl_.viewport_w(), h = gl_.viewport_h();
+    if (w <= 0 || h <= 0 || !ensure_fx_program()) return false;
+    if (!surface_exists(fx_layer_surface_)) fx_layer_surface_ = surface_create(w, h);
+    else if (surface_get_width(fx_layer_surface_) != w || surface_get_height(fx_layer_surface_) != h) {
+        if (!surface_resize(fx_layer_surface_, w, h)) return false;
+    }
+    if (!surface_set_target(fx_layer_surface_)) return false;
+    const auto& saved = surface_stack_.back();
+    view_mat_ = saved.view_mat;
+    proj_mat_ = saved.proj_mat;
+    proj_is_ortho_ = saved.proj_is_ortho;
+    cur_va_x_ = saved.va_x; cur_va_y_ = saved.va_y;
+    cur_va_w_ = saved.va_w; cur_va_h_ = saved.va_h;
+    cur_va_a_ = saved.va_a;
+    clear_color(0, 0.0f);
+    gl_.clear(false, true, true);
+    fx_saved_blend_ = blend_ext_;
+    if (blend_ext_ == std::array<int, 4>{5, 6, 5, 6}) set_blend_mode_ext_sepalpha(5, 6, 2, 6);
+    return true;
+}
+
+void Renderer2D::apply_post_fx_on_current_target(const FxPostParams& fx, bool single_layer) {
+    if (!initialized_ || (!single_layer && fx.kind == BuiltinFxKind::None)) return;
+    flush();
+    if (single_layer) {
+        surface_reset_target();
+        set_blend_mode_ext_sepalpha(fx_saved_blend_[0], fx_saved_blend_[1], fx_saved_blend_[2], fx_saved_blend_[3]);
+    }
+    const GpuSurface* dst = current_target_surface_ < 0 ? &display_surface_ : find_surface(current_target_surface_);
+    if (!dst || !dst->alive || !ensure_fx_program()) return;
+
+    const int x = gl_.viewport_x(), y = gl_.viewport_y();
+    const int w = gl_.viewport_w(), h = gl_.viewport_h();
+    if (w <= 0 || h <= 0) return;
+    const auto* shader = fx.kind == BuiltinFxKind::WadShader ? shaders_.get_shader(fx.shader) : nullptr;
+    const bool use_shader = shader && shader->compiled;
+    const bool scissor = gl_.scissor_enabled();
+    const int sx = gl_.scissor_x(), sy = gl_.scissor_y(), sw = gl_.scissor_w(), sh = gl_.scissor_h();
+    gl_.set_scissor(false);
+    const GpuSurface* source = nullptr;
+    if (single_layer) {
+        source = find_surface(fx_layer_surface_);
+    } else {
+        if (!fx_scratch_surf_.alive || fx_scratch_surf_.width != w || fx_scratch_surf_.height != h) {
+            create_surface_gpu(fx_scratch_surf_, w, h, false);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, dst->fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fx_scratch_surf_.fbo);
+        // Authored shaders use top-down surface UVs on every render target.
+        const bool flip = use_shader && current_target_surface_ < 0;
+        glBlitFramebuffer(x, y, x + w, y + h, 0, flip ? h : 0, w, flip ? 0 : h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, dst->fbo);
+        source = &fx_scratch_surf_;
+    }
+    gl_.set_scissor(scissor, sx, sy, sw, sh);
+    if (!source) return;
+    const bool prev_blend = gl_.blend_enabled();
+    const bool prev_depth = gl_.depth_test_enabled();
+    gl_.set_blend_enabled(single_layer);
+    if (single_layer) gl_.set_blend_func_ext_sepalpha(2, 6, 2, 6);
+    gl_.set_depth_test(false);
+    gl_.set_cull_mode(0);
+    if (use_shader) draw_filter_shader(fx, *shader, *source, single_layer);
+    else draw_builtin_filter(fx, *source, single_layer);
+
+    gl_.set_blend_enabled(prev_blend);
+    gl_.set_depth_test(prev_depth);
+    if (single_layer) gl_.set_blend_func_ext_sepalpha(blend_ext_[0], blend_ext_[1], blend_ext_[2], blend_ext_[3]);
+    gl_.set_cull_mode(cull_mode_, target_is_y_flipped());
+}
+
+void Renderer2D::draw_filter_shader(
+    const FxPostParams& fx, const CompiledShader& shader, const GpuSurface& source, bool single_layer) {
+    gl_.bind_program(shader.program);
+    const Mat4 identity = Mat4::identity();
+    shaders_.upload_gm_builtins(shader, identity, identity, identity, false, 0, false, 0, 0, 0,
+                                false, 0, nullptr, nullptr, nullptr);
+    const auto uniform = [&](std::string_view name, std::initializer_list<float> values) {
+        shaders_.set_uniform_f(gl_, shaders_.get_uniform_handle(fx.shader, name), values.begin(), values.size());
+    };
+    uniform("gm_pTime", {fx.p3});
+    uniform("gm_vTime", {fx.p3});
+    uniform("gm_pSurfaceDimensions", {static_cast<float>(source.width), static_cast<float>(source.height)});
+    uniform("gm_pSurfaceTexelSize", {1.0f / source.width, 1.0f / source.height});
+    uniform("gm_pCamOffset", {fx.camera_x, fx.camera_y});
+    uniform("gm_pPreMultiplyAlpha", {single_layer ? 1.0f : 0.0f});
+    for (const auto& param : fx.parameters) {
+        if (!param.sampler) {
+            shaders_.set_uniform_f(gl_, shaders_.get_uniform_handle(fx.shader, param.name),
+                                   param.values.data(), param.values.size());
+            continue;
+        }
+        const int stage = shaders_.get_sampler_index(fx.shader, param.name);
+        if (stage < 1) continue;
+        const int texture = get_sprite_texture(param.sprite, 0);
+        gl_.bind_texture_2d(resolve_texture_handle(texture), stage);
+        auto& sampler = fx_samplers_[(param.repeat ? 2u : 0u) + (param.filter ? 1u : 0u)];
+        if (sampler == 0) {
+            glGenSamplers(1, &sampler);
+            const GLint filter = param.filter ? GL_LINEAR : GL_NEAREST;
+            const GLint wrap = param.repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+            glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, filter);
+            glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, filter);
+            glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, wrap);
+            glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, wrap);
+        }
+        glBindSampler(stage, sampler);
+        const auto* sprite = assets_ ? assets_->get_sprite_asset(param.sprite) : nullptr;
+        const float w = sprite ? static_cast<float>(sprite->width) : 0.0f;
+        const float h = sprite ? static_cast<float>(sprite->height) : 0.0f;
+        uniform(std::string(param.name) + "Dimensions", {w, h});
+        uniform(std::string(param.name) + "TexelSize", {w > 0 ? 1.0f / w : 0, h > 0 ? 1.0f / h : 0});
+    }
+    gl_.bind_texture_2d(source.color_tex, 0);
+    apply_current_sampler_params(source.color_tex, 0);
+    const float top = current_target_surface_ < 0 ? 1.0f : -1.0f;
+    const BatchVertex quad[] = {
+        {.x = -1, .y = top, .u = 0, .v = 0}, {.x = 1, .y = top, .u = 1, .v = 0},
+        {.x = -1, .y = -top, .u = 0, .v = 1}, {.x = 1, .y = -top, .u = 1, .v = 1},
+    };
+    gl_.bind_vao(vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(quad), quad);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    for (int stage = 1; stage < shader.sampler_stage_count; ++stage) glBindSampler(stage, 0);
+}
+
+void Renderer2D::draw_builtin_filter(const FxPostParams& fx, const GpuSurface& source, bool single_layer) {
+    gl_.bind_program(fx_program_);
+    gl_.bind_vao(fx_vao_);
+    const int pattern = fx.sprite >= 0 ? get_sprite_texture(fx.sprite, 0) : 0;
+    gl_.bind_texture_2d(source.color_tex, 0);
+    apply_current_sampler_params(source.color_tex, 0);
+
+    glUniform1i(glGetUniformLocation(fx_program_, "u_tex"), 0);
+    gl_.bind_texture_2d(resolve_texture_handle(pattern), 1);
+    glUniform1i(glGetUniformLocation(fx_program_, "u_pattern"), 1);
+    glUniform1i(glGetUniformLocation(fx_program_, "u_has_pattern"), pattern > 0);
+    glUniform1i(glGetUniformLocation(fx_program_, "u_flip"), !single_layer && current_target_surface_ < 0);
+    glUniform1i(glGetUniformLocation(fx_program_, "u_flip_source"), single_layer && current_target_surface_ < 0);
+    if (pattern > 0) {
+        const auto uv = get_texture_uvs(pattern);
+        const auto& tex = texture_handles_[static_cast<std::size_t>(pattern)];
+        glUniform4fv(glGetUniformLocation(fx_program_, "u_pattern_uv"), 1, uv.data());
+        glUniform2f(glGetUniformLocation(fx_program_, "u_pattern_size"),
+                    std::max(1.0f, tex.width * (uv[2] - uv[0])), std::max(1.0f, tex.height * (uv[3] - uv[1])));
+    }
+    glUniform1i(glGetUniformLocation(fx_program_, "u_kind"), static_cast<GLint>(fx.kind));
+    glUniform4f(glGetUniformLocation(fx_program_, "u_params"), fx.p0, fx.p1, fx.p2, fx.p3);
+    glUniform4f(glGetUniformLocation(fx_program_, "u_color"), fx.color[0], fx.color[1], fx.color[2], fx.color[3]);
+    glUniform2f(glGetUniformLocation(fx_program_, "u_texel"),
+                1.0f / static_cast<float>(source.width),
+                1.0f / static_cast<float>(source.height));
+
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
 }
 
 } // namespace gms

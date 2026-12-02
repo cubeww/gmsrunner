@@ -17,6 +17,7 @@ namespace gms {
 class AssetManager;
 class ParticleManager;
 class Renderer2D;
+class SequenceManager;
 
 // GM layerelementtype_* constants
 enum class LayerElementType : std::int32_t {
@@ -71,8 +72,7 @@ struct RuntimeLayerElement {
     std::uint32_t spr_blend = 0xFFFFFFu;
     float spr_alpha = 1.0f;
     double spr_frame = 0.0;
-    double spr_speed = 0.0;
-    std::uint32_t spr_speed_type = 0;
+    double spr_speed = 1.0; // Multiplier on the sprite asset's playback rate.
 
     // Tilemap element
     std::int32_t tm_tileset = -1;
@@ -104,6 +104,12 @@ struct RuntimeLayerElement {
 
     // ParticleSystem element
     std::int32_t part_sys_id = -1;
+
+    // Sequence element
+    std::int32_t seq_inst_id = -1;
+
+    // Text element
+    LayerTextAsset text_item{};
 };
 
 struct RuntimeLayer {
@@ -120,6 +126,11 @@ struct RuntimeLayer {
     std::int32_t shader_id = -1;
     RValue begin_script = RValue::make_real(-1.0);
     RValue end_script = RValue::make_real(-1.0);
+    RValue fx_struct = RValue::make_real(-1.0);
+    bool fx_enabled = false;
+    bool is_effect_layer = false;
+    std::string initial_fx_type;
+    std::vector<LayerEffectProperty> initial_fx_props;
     std::vector<std::int32_t> element_ids;
 };
 
@@ -174,6 +185,8 @@ public:
     std::int32_t attach_particle_system(std::int32_t layer_id, std::int32_t part_sys_id);
     void detach_particle_system(std::int32_t part_sys_id);
     [[nodiscard]] std::int32_t get_particle_system_layer(std::int32_t part_sys_id) const noexcept;
+    std::int32_t create_sequence_element(std::int32_t layer_id, std::int32_t seq_inst_id, std::string_view name = {});
+    std::int32_t create_text_element(std::int32_t layer_id, const LayerTextAsset& text);
 
     // Tilemap cell helpers
     [[nodiscard]] std::uint32_t tilemap_get(std::int32_t el_id, int cell_x, int cell_y) const noexcept;
@@ -201,7 +214,8 @@ public:
         const GameData& data,
         Renderer2D& renderer,
         ParticleManager& particles,
-        float vx, float vy, float vw, float vh) const;
+        float vx, float vy, float vw, float vh,
+        const SequenceManager* sequences = nullptr) const;
     void render_tilemap_element(
         const RuntimeLayerElement& el,
         const GameData& data,

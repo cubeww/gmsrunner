@@ -5,6 +5,7 @@
 #include "wad/game_data.h"
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -16,6 +17,9 @@ namespace gms {
 
 struct DecodedSound {
     std::vector<float> pcm_stereo; // Interleaved float32 stereo @ 44100 Hz
+    std::vector<std::uint8_t> vorbis_bytes; // Compressed backing shared by playback cursors.
+    std::uint32_t stream_frames = 0;
+    std::uint32_t stream_rate = 0;
     double duration_seconds = 0.0;
     double track_position = 0.0; // Default start offset for new voices, in seconds.
     bool loaded = false;
@@ -101,7 +105,13 @@ struct AudioEmitterState {
     std::uint32_t listener_mask = 1u;
 };
 
+struct VorbisPlayback;
+struct CloseVorbisPlayback {
+    void operator()(VorbisPlayback* playback) const noexcept;
+};
+
 struct ActiveVoice {
+    std::unique_ptr<VorbisPlayback, CloseVorbisPlayback> stream;
     std::int32_t instance_handle = 0;
     std::int32_t sound_index = -1;
     std::int32_t emitter_id = -1;

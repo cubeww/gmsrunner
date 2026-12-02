@@ -488,48 +488,14 @@ void register_phase4_sys_builtins(GameRuntime& runtime) {
     // =========================================================================
     // 3. Precise Collisions, Geometry Helpers & Motion Planning (mp_*)
     // =========================================================================
-    vm.register_builtin("collision_point", [](Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
-        auto* r = rt(v);
-        if (!r || n < 5u) return RValue::make_real(-4.0);
-        const bool prec = a[3].as_bool();
-        const InstanceObject* ignore = a[4].as_bool() ? as_inst(self) : nullptr;
-        InstanceObject* hit = r->collision().instance_at_point(a[0].as_real(), a[1].as_real(), a[2].as_int32(), ignore, prec);
-        return RValue::make_real(hit ? static_cast<double>(hit->instance_id) : -4.0);
-    });
-    vm.register_builtin("collision_rectangle", [](Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
-        auto* r = rt(v);
-        if (!r || n < 7u) return RValue::make_real(-4.0);
-        const bool prec = a[5].as_bool();
-        const InstanceObject* ignore = a[6].as_bool() ? as_inst(self) : nullptr;
-        InstanceObject* hit = r->collision().collision_rect(
-            a[0].as_real(), a[1].as_real(), a[2].as_real(), a[3].as_real(), a[4].as_int32(), prec, ignore);
-        return RValue::make_real(hit ? static_cast<double>(hit->instance_id) : -4.0);
-    });
-    vm.register_builtin("collision_circle", [](Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
-        auto* r = rt(v);
-        if (!r || n < 6u) return RValue::make_real(-4.0);
-        const bool prec = a[4].as_bool();
-        const InstanceObject* ignore = a[5].as_bool() ? as_inst(self) : nullptr;
-        InstanceObject* hit = r->collision().collision_circle(
-            a[0].as_real(), a[1].as_real(), a[2].as_real(), a[3].as_int32(), prec, ignore);
-        return RValue::make_real(hit ? static_cast<double>(hit->instance_id) : -4.0);
-    });
     vm.register_builtin("collision_ellipse", [](Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
         auto* r = rt(v);
         if (!r || n < 7u) return RValue::make_real(-4.0);
         const bool prec = a[5].as_bool();
         const InstanceObject* ignore = a[6].as_bool() ? as_inst(self) : nullptr;
-        InstanceObject* hit = r->collision().collision_ellipse(
-            a[0].as_real(), a[1].as_real(), a[2].as_real(), a[3].as_real(), a[4].as_int32(), prec, ignore);
-        return RValue::make_real(hit ? static_cast<double>(hit->instance_id) : -4.0);
-    });
-    vm.register_builtin("collision_line", [](Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
-        auto* r = rt(v);
-        if (!r || n < 7u) return RValue::make_real(-4.0);
-        const bool prec = a[5].as_bool();
-        const InstanceObject* ignore = a[6].as_bool() ? as_inst(self) : nullptr;
-        InstanceObject* hit = r->collision().collision_line(
-            a[0].as_real(), a[1].as_real(), a[2].as_real(), a[3].as_real(), a[4].as_int32(), prec, ignore);
+        InstanceObject* hit = first_collision_hit(a[4], [&](std::int32_t id) {
+            return r->collision().collision_ellipse(a[0].as_real(), a[1].as_real(), a[2].as_real(), a[3].as_real(), id, prec, ignore);
+        });
         return RValue::make_real(hit ? static_cast<double>(hit->instance_id) : -4.0);
     });
 
@@ -2123,8 +2089,15 @@ void register_phase4_sys_builtins(GameRuntime& runtime) {
     vm.register_builtin("script_get_name", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
         if (n >= 1u) {
             const std::int32_t id = a[0].as_int32();
-            if (id >= 0 && static_cast<std::size_t>(id) < v.game_data().scripts.size()) {
+            const std::size_t sc_cnt = v.game_data().scripts.size();
+            if (id >= 0 && static_cast<std::size_t>(id) < sc_cnt) {
                 return RValue::make_string(v.game_data().scripts[static_cast<std::size_t>(id)].name);
+            }
+            if (v.game_data().profile.asset_era >= AssetEra::GMS2_3 && id >= 0) {
+                const std::size_t bi = static_cast<std::size_t>(id) - sc_cnt;
+                if (bi < v.builtin_names().size()) {
+                    return RValue::make_string(v.builtin_names()[bi]);
+                }
             }
         }
         return RValue::make_string("<undefined>");

@@ -515,13 +515,15 @@ inline std::tm current_tm_for_tz(std::int32_t tz_mode) noexcept {
 // ---------------------------------------------------------------------------
 template <typename Pred>
 RValue collect_collision_list(
-    Vm& vm, GameRuntime& r, std::int32_t target, const InstanceObject* ignore,
+    Vm& vm, GameRuntime& r, const RValue& target, const InstanceObject* ignore,
     std::int32_t ds_list_id, bool ordered, double ref_x, double ref_y, Pred&& pred) {
     if (!r.ds().exists(ds_list_id, DsType::List)) return RValue::make_real(0.0);
     std::vector<InstanceObject*> hits;
-    vm.for_each_matching_instance(target, [&](InstanceObject* inst) {
-        if (inst == ignore) return true;
-        if (pred(*inst)) hits.push_back(inst);
+    visit_collision_targets(target, [&](std::int32_t id) {
+        vm.for_each_matching_instance(id, [&](InstanceObject* inst) {
+            if (inst != ignore && pred(*inst)) hits.push_back(inst);
+            return true;
+        });
         return true;
     });
     if (ordered && hits.size() > 1u) {
@@ -2351,7 +2353,7 @@ void register_phase5_std_builtins(GameRuntime& runtime) {
         const double px = a[0].as_real(), py = a[1].as_real();
         const bool prec = a[3].as_bool();
         const InstanceObject* ignore = a[4].as_bool() ? as_inst(self) : nullptr;
-        return collect_collision_list(v, *r, a[2].as_int32(), ignore, a[5].as_int32(), a[6].as_bool(), px, py,
+        return collect_collision_list(v, *r, a[2], ignore, a[5].as_int32(), a[6].as_bool(), px, py,
             [&](const InstanceObject& inst) { return r->collision().point_collides_instance(px, py, inst, prec); });
     });
     vm.register_builtin("collision_rectangle_list", [](Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
@@ -2360,7 +2362,7 @@ void register_phase5_std_builtins(GameRuntime& runtime) {
         const double x1 = a[0].as_real(), y1 = a[1].as_real(), x2 = a[2].as_real(), y2 = a[3].as_real();
         const bool prec = a[5].as_bool();
         const InstanceObject* ignore = a[6].as_bool() ? as_inst(self) : nullptr;
-        return collect_collision_list(v, *r, a[4].as_int32(), ignore, a[7].as_int32(), a[8].as_bool(),
+        return collect_collision_list(v, *r, a[4], ignore, a[7].as_int32(), a[8].as_bool(),
             0.5 * (x1 + x2), 0.5 * (y1 + y2),
             [&](const InstanceObject& inst) { return r->collision().rect_collides_instance(x1, y1, x2, y2, inst, prec); });
     });
@@ -2370,7 +2372,7 @@ void register_phase5_std_builtins(GameRuntime& runtime) {
         const double cx = a[0].as_real(), cy = a[1].as_real(), rad = a[2].as_real();
         const bool prec = a[4].as_bool();
         const InstanceObject* ignore = a[5].as_bool() ? as_inst(self) : nullptr;
-        return collect_collision_list(v, *r, a[3].as_int32(), ignore, a[6].as_int32(), a[7].as_bool(), cx, cy,
+        return collect_collision_list(v, *r, a[3], ignore, a[6].as_int32(), a[7].as_bool(), cx, cy,
             [&](const InstanceObject& inst) { return r->collision().circle_collides_instance(cx, cy, rad, inst, prec); });
     });
     vm.register_builtin("collision_ellipse_list", [](Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
@@ -2379,7 +2381,7 @@ void register_phase5_std_builtins(GameRuntime& runtime) {
         const double x1 = a[0].as_real(), y1 = a[1].as_real(), x2 = a[2].as_real(), y2 = a[3].as_real();
         const bool prec = a[5].as_bool();
         const InstanceObject* ignore = a[6].as_bool() ? as_inst(self) : nullptr;
-        return collect_collision_list(v, *r, a[4].as_int32(), ignore, a[7].as_int32(), a[8].as_bool(),
+        return collect_collision_list(v, *r, a[4], ignore, a[7].as_int32(), a[8].as_bool(),
             0.5 * (x1 + x2), 0.5 * (y1 + y2),
             [&](const InstanceObject& inst) { return r->collision().ellipse_collides_instance(x1, y1, x2, y2, inst, prec); });
     });
@@ -2389,7 +2391,7 @@ void register_phase5_std_builtins(GameRuntime& runtime) {
         const double x1 = a[0].as_real(), y1 = a[1].as_real(), x2 = a[2].as_real(), y2 = a[3].as_real();
         const bool prec = a[5].as_bool();
         const InstanceObject* ignore = a[6].as_bool() ? as_inst(self) : nullptr;
-        return collect_collision_list(v, *r, a[4].as_int32(), ignore, a[7].as_int32(), a[8].as_bool(), x1, y1,
+        return collect_collision_list(v, *r, a[4], ignore, a[7].as_int32(), a[8].as_bool(), x1, y1,
             [&](const InstanceObject& inst) { return r->collision().line_collides_instance(x1, y1, x2, y2, inst, prec); });
     });
     vm.register_builtin("instance_place_list", [](Vm& v, YYObjectBase* self, YYObjectBase*, const RValue* a, std::size_t n) {
@@ -2397,14 +2399,14 @@ void register_phase5_std_builtins(GameRuntime& runtime) {
         auto* me = as_inst(self);
         if (!r || !me || n < 5u) return RValue::make_real(0.0);
         const double px = a[0].as_real(), py = a[1].as_real();
-        return collect_collision_list(v, *r, a[2].as_int32(), me, a[3].as_int32(), a[4].as_bool(), px, py,
+        return collect_collision_list(v, *r, a[2], me, a[3].as_int32(), a[4].as_bool(), px, py,
             [&](const InstanceObject& inst) { return r->collision().instances_collide(*me, px, py, inst, inst.x, inst.y, true); });
     });
     vm.register_builtin("instance_position_list", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
         auto* r = rt(v);
         if (!r || n < 5u) return RValue::make_real(0.0);
         const double px = a[0].as_real(), py = a[1].as_real();
-        return collect_collision_list(v, *r, a[2].as_int32(), nullptr, a[3].as_int32(), a[4].as_bool(), px, py,
+        return collect_collision_list(v, *r, a[2], nullptr, a[3].as_int32(), a[4].as_bool(), px, py,
             [&](const InstanceObject& inst) { return r->collision().point_collides_instance(px, py, inst, true); });
     });
     vm.register_builtin("position_destroy", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {

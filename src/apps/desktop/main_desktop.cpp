@@ -33,6 +33,7 @@ struct DesktopArgs {
     int height = 0;
     bool no_audio = false;
     bool no_vsync = false;
+    bool allow_native_extensions = false;
     bool show_help = false;
 };
 
@@ -44,16 +45,17 @@ void print_usage() {
         "  gmsrunner [path-to-bundle-or-data.win] [options]\n"
         "\n"
         "Options:\n"
-        "  --frames <N>            Run exactly N frames and exit\n"
-        "  --width <W>             Override initial window width\n"
-        "  --height <H>            Override initial window height\n"
-        "  --replay <file.json>    Replay Butterscotch-format gameplay.json input\n"
-        "  --screenshot <out.png>  Save the application surface FBO to PNG\n"
-        "  --screenshot-frame <N>  Frame index to capture screenshot (default: last frame)\n"
-        "  --no-audio              Disable audio device output\n"
-        "  --no-vsync              Disable VSync (useful for fast replay verification)\n"
-        "  --verbose               Enable debug logging\n"
-        "  -h, --help              Show this help text\n");
+        "  --frames <N>               Run exactly N frames and exit\n"
+        "  --width <W>                Override initial window width\n"
+        "  --height <H>               Override initial window height\n"
+        "  --replay <file.json>       Replay Butterscotch-format gameplay.json input\n"
+        "  --screenshot <out.png>     Save the application surface FBO to PNG\n"
+        "  --screenshot-frame <N>     Frame index to capture screenshot (default: last frame)\n"
+        "  --no-audio                 Disable audio device output\n"
+        "  --no-vsync                 Disable VSync (useful for fast replay verification)\n"
+        "  --allow-native-extensions  Enable opt-in native DLL/SO FFI extension loading\n"
+        "  --verbose                  Enable debug logging\n"
+        "  -h, --help                 Show this help text\n");
 }
 
 DesktopArgs parse_args(int argc, char** argv) {
@@ -78,6 +80,8 @@ DesktopArgs parse_args(int argc, char** argv) {
             args.no_audio = true;
         } else if (arg == "--no-vsync") {
             args.no_vsync = true;
+        } else if (arg == "--allow-native-extensions") {
+            args.allow_native_extensions = true;
         } else if (arg == "--verbose") {
             gms::set_log_level(gms::LogLevel::Debug);
         } else if (!arg.starts_with("--") && args.bundle_path.empty()) {
@@ -284,6 +288,7 @@ int main(int argc, char** argv) {
     RuntimeConfig rt_cfg{};
     rt_cfg.headless = false;
     rt_cfg.enable_audio_device = !args.no_audio;
+    rt_cfg.allow_native_extensions = args.allow_native_extensions;
     if (const Status s = runtime.init(data, &renderer, rt_cfg, &vfs); !s) {
         log_error("runtime", s.error().message);
         renderer.shutdown();

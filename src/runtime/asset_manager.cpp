@@ -635,6 +635,8 @@ void AssetManager::sprite_collision_mask(
             bl = union_l; bt = union_t; br = union_r; bb = union_b;
         }
         if (rs->mask_kind == CollisionMaskKind::Precise) {
+            rs->asset.mask_left = 0;
+            rs->asset.mask_top = 0;
             rs->asset.mask_width = static_cast<std::uint32_t>(w);
             rs->asset.mask_height = static_cast<std::uint32_t>(h);
             rs->asset.mask_count = static_cast<std::uint32_t>(mask_frames);
@@ -690,8 +692,9 @@ bool AssetManager::sample_sprite_mask(std::int32_t spr_id, std::int32_t subimg, 
     if (a.mask_count == 0u || a.mask_width == 0u || a.mask_height == 0u || mask_data.empty()) {
         return true;
     }
-    if (px < 0 || py < 0 || static_cast<std::uint32_t>(px) >= a.mask_width ||
-        static_cast<std::uint32_t>(py) >= a.mask_height) {
+    const std::int64_t mx = static_cast<std::int64_t>(px) - a.mask_left;
+    const std::int64_t my = static_cast<std::int64_t>(py) - a.mask_top;
+    if (mx < 0 || my < 0 || mx >= a.mask_width || my >= a.mask_height) {
         return false;
     }
     const std::int32_t mc = static_cast<std::int32_t>(a.mask_count);
@@ -700,12 +703,12 @@ bool AssetManager::sample_sprite_mask(std::int32_t spr_id, std::int32_t subimg, 
     const std::size_t row_bytes = (static_cast<std::size_t>(a.mask_width) + 7u) / 8u;
     const std::size_t frame_bytes = row_bytes * static_cast<std::size_t>(a.mask_height);
     const std::size_t byte_idx = static_cast<std::size_t>(mf) * frame_bytes +
-                                 static_cast<std::size_t>(py) * row_bytes +
-                                 static_cast<std::size_t>(px >> 3);
+                                 static_cast<std::size_t>(my) * row_bytes +
+                                 static_cast<std::size_t>(mx >> 3);
     if (byte_idx >= mask_data.size()) {
         return false;
     }
-    return (mask_data[byte_idx] & static_cast<std::uint8_t>(0x80u >> (px & 7))) != 0u;
+    return (mask_data[byte_idx] & static_cast<std::uint8_t>(0x80u >> (mx & 7))) != 0u;
 }
 
 // ---------------------------------------------------------------------------
