@@ -659,6 +659,18 @@ void Renderer2D::clear_depth(float depth) {
     gl_.clear_depth(depth);
 }
 
+void Renderer2D::clear_stencil(int value) {
+    if (!initialized_) return;
+    flush();
+    gl_.clear_stencil(value);
+}
+
+void Renderer2D::set_stencil(const StencilState& state) {
+    if (!initialized_ || gl_.stencil() == state) return;
+    flush();
+    gl_.set_stencil(state);
+}
+
 void Renderer2D::set_blend_enable(bool enable) {
     if (blend_enabled_ == enable) return;
     flush();
@@ -691,6 +703,7 @@ void Renderer2D::set_zfunc(int gm_cmpfunc) {
 
 GpuStateSnapshot Renderer2D::gpu_get_state() const noexcept {
     GpuStateSnapshot s{};
+    s.stencil = get_stencil();
     s.blend_enable = blend_enabled_;
     s.blend_src = blend_ext_[0];
     s.blend_dst = blend_ext_[1];
@@ -717,6 +730,7 @@ GpuStateSnapshot Renderer2D::gpu_get_state() const noexcept {
 
 void Renderer2D::gpu_set_state(const GpuStateSnapshot& s) {
     flush();
+    set_stencil(s.stencil);
     set_blend_enable(s.blend_enable);
     set_blend_mode_ext_sepalpha(s.blend_src, s.blend_dst, s.blend_src_a, s.blend_dst_a);
     set_alpha_test(s.alpha_test_enable);

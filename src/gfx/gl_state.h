@@ -21,6 +21,19 @@ struct GLContextInfo {
     int max_texture_size = 0;
 };
 
+struct StencilState {
+    bool enabled = false;
+    std::uint32_t func = 8; // cmpfunc_always
+    std::uint32_t ref = 0;
+    std::uint32_t read_mask = 0xffffffffu;
+    std::uint32_t write_mask = 0xffffffffu;
+    std::uint32_t fail = 1; // stencilop_keep
+    std::uint32_t depth_fail = 1;
+    std::uint32_t pass = 1;
+
+    bool operator==(const StencilState&) const = default;
+};
+
 class GLStateCache {
 public:
     static constexpr int kMaxTextureUnits = 8;
@@ -32,6 +45,9 @@ public:
     void set_clear_color(float r, float g, float b, float a);
     void clear(bool color = true, bool depth = false, bool stencil = false);
     void clear_depth(float depth_val);
+    void clear_stencil(int value);
+    void set_stencil(const StencilState& state);
+    [[nodiscard]] const StencilState& stencil() const noexcept { return stencil_; }
 
     void set_blend_enabled(bool enabled);
     void set_blend_mode(BlendMode mode);
@@ -75,6 +91,8 @@ public:
     [[nodiscard]] bool color_mask_a() const noexcept { return mask_a_; }
 
 private:
+    StencilState stencil_{};
+    bool stencil_valid_ = false;
     static std::uint32_t gm_blend_factor_to_gl(int gm_factor) noexcept;
     static std::uint32_t gm_cmp_func_to_gl(int gm_cmp) noexcept;
 

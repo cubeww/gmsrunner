@@ -719,6 +719,7 @@ Status Renderer2D::init(const GameData& data) {
     glGenBuffers(1, &custom_dyn_vbo_);
     shaders_.init(data);
     gl_.reset_cache();
+    gl_.set_stencil({});
 
     vertices_.reserve(4096u);
     current_prim_mode_ = GL_TRIANGLES;
@@ -998,7 +999,11 @@ void Renderer2D::create_surface_gpu(GpuSurface& surf, int width, int height, boo
     glDepthMask(GL_TRUE);
     const GLfloat transparent[4]{};
     glClearBufferfv(GL_COLOR, 0, transparent);
-    if (with_depth) glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+    if (with_depth) {
+        glStencilMask(0xffffffffu);
+        glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+        glStencilMask(gl_.stencil().write_mask);
+    }
     glColorMask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
     glDepthMask(depth_mask);
     gl_.set_scissor(scissor, gl_.scissor_x(), gl_.scissor_y(), gl_.scissor_w(), gl_.scissor_h());
@@ -1812,12 +1817,14 @@ void Renderer2D::composite_application_surface() {
     const float x1 = static_cast<float>(pr.x + pr.width);
     const float y1 = static_cast<float>(pr.y + pr.height);
     // app_surface_ is top-down (v=0 top, v=1 bottom); display_surface_ ortho maps y0 to top.
+    if (gl_.stencil().enabled) glDisable(GL_STENCIL_TEST);
     push_quad(app_surface_.color_tex,
               x0, y0, 0.0f, 0.0f, 0xFFFFFFFFu,
               x1, y0, 1.0f, 0.0f, 0xFFFFFFFFu,
               x1, y1, 1.0f, 1.0f, 0xFFFFFFFFu,
               x0, y1, 0.0f, 1.0f, 0xFFFFFFFFu);
     flush();
+    if (gl_.stencil().enabled) glEnable(GL_STENCIL_TEST);
 
     current_target_surface_ = prev_target;
     active_shader_ = prev_shader;
@@ -2159,6 +2166,7 @@ void Renderer2D::end_frame_and_present(int window_width, int window_height, bool
     const float y0 = static_cast<float>(pr.y);
     const float x1 = static_cast<float>(pr.x + pr.width);
     const float y1 = static_cast<float>(pr.y + pr.height);
+    if (gl_.stencil().enabled) glDisable(GL_STENCIL_TEST);
     push_quad(
         display_surface_.color_tex,
         x0, y0, 0.0f, 1.0f, 0xFFFFFFFFu,
@@ -2166,6 +2174,7 @@ void Renderer2D::end_frame_and_present(int window_width, int window_height, bool
         x1, y1, 1.0f, 0.0f, 0xFFFFFFFFu,
         x0, y1, 0.0f, 0.0f, 0xFFFFFFFFu);
     flush();
+    if (gl_.stencil().enabled) glEnable(GL_STENCIL_TEST);
 
     current_target_surface_ = prev_target;
     active_shader_ = prev_shader;

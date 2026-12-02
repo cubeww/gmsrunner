@@ -108,6 +108,7 @@ void GLStateCache::clear(bool color, bool depth, bool stencil) {
     if (depth) mask |= GL_DEPTH_BUFFER_BIT;
     if (stencil) mask |= GL_STENCIL_BUFFER_BIT;
     if (mask != 0) {
+        if (stencil) glStencilMask(0xffffffffu);
         if (depth && depth_write_valid_ && !depth_write_) {
             glDepthMask(GL_TRUE);
             glClear(mask);
@@ -115,7 +116,37 @@ void GLStateCache::clear(bool color, bool depth, bool stencil) {
         } else {
             glClear(mask);
         }
+        if (stencil) glStencilMask(stencil_.write_mask);
     }
+}
+
+void GLStateCache::clear_stencil(int value) {
+    glStencilMask(0xffffffffu);
+    glClearBufferiv(GL_STENCIL, 0, &value);
+    glStencilMask(stencil_.write_mask);
+}
+
+void GLStateCache::set_stencil(const StencilState& state) {
+    if (!stencil_valid_ || stencil_.enabled != state.enabled) {
+        if (state.enabled) glEnable(GL_STENCIL_TEST);
+        else glDisable(GL_STENCIL_TEST);
+    }
+    if (!stencil_valid_ || stencil_.func != state.func || stencil_.ref != state.ref ||
+        stencil_.read_mask != state.read_mask) {
+        glStencilFunc(gm_cmp_func_to_gl(state.func), state.ref & 0xffu, state.read_mask);
+    }
+    if (!stencil_valid_ || stencil_.write_mask != state.write_mask) {
+        glStencilMask(state.write_mask);
+    }
+    if (!stencil_valid_ || stencil_.fail != state.fail || stencil_.depth_fail != state.depth_fail ||
+        stencil_.pass != state.pass) {
+        // GameMaker uses the D3D stencil operation numbers, starting at 1.
+        static constexpr GLenum ops[] = {GL_KEEP, GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR,
+                                         GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
+        glStencilOp(ops[state.fail], ops[state.depth_fail], ops[state.pass]);
+    }
+    stencil_ = state;
+    stencil_valid_ = true;
 }
 
 void GLStateCache::clear_depth(float depth_val) {
@@ -303,6 +334,7 @@ void GLStateCache::invalidate_texture_binding(std::uint32_t texture) noexcept {
 }
 
 void GLStateCache::reset_cache() {
+    stencil_valid_ = false;
     vp_x_ = vp_y_ = vp_w_ = vp_h_ = -1;
     scissor_valid_ = false;
     scissor_enabled_ = false;

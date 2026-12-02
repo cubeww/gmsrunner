@@ -66,6 +66,7 @@ struct TextureGroupRuntime {
 };
 
 struct GpuStateSnapshot {
+    StencilState stencil{};
     bool blend_enable = true;
     int blend_src = 5;   // bm_src_alpha
     int blend_dst = 6;   // bm_inv_src_alpha
@@ -311,6 +312,9 @@ public:
     // GPU State Stack, Extended GPU State & Matrix Stack (Phase 5)
     // -----------------------------------------------------------------------
     void clear_depth(float depth = 1.0f);
+    void clear_stencil(int value);
+    void set_stencil(const StencilState& state);
+    [[nodiscard]] const StencilState& get_stencil() const noexcept { return gl_.stencil(); }
     void set_blend_enable(bool enable);
     [[nodiscard]] bool get_blend_enable() const noexcept { return blend_enabled_; }
     [[nodiscard]] std::array<int, 4> get_blend_mode_ext_sepalpha() const noexcept { return blend_ext_; }

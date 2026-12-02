@@ -41,6 +41,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -74,6 +75,39 @@ inline std::int32_t resolve_subimg(std::int32_t raw_subimg, YYObjectBase* self) 
 // ---------------------------------------------------------------------------
 // Drawing: Sprites, Backgrounds, Text, Primitives & State
 // ---------------------------------------------------------------------------
+
+template<auto Field>
+RValue bi_set_stencil(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    if (argc != 1u) {
+        vm.throw_runtime_error("Stencil setter requires one argument");
+        return RValue::make_real(-1.0);
+    }
+    auto* r = rt(vm);
+    StencilState state = r && r->renderer() ? r->renderer()->get_stencil() : StencilState{};
+    if constexpr (std::is_same_v<decltype(Field), bool StencilState::*>) {
+        state.*Field = args[0].as_bool();
+    } else {
+        const auto value = static_cast<std::uint32_t>(args[0].as_int64());
+        if constexpr (Field == &StencilState::func || Field == &StencilState::fail ||
+                      Field == &StencilState::depth_fail || Field == &StencilState::pass) {
+            if (value < 1u || value > 8u) {
+                vm.throw_runtime_error("Invalid stencil comparison or operation");
+                return RValue::make_real(-1.0);
+            }
+        }
+        state.*Field = value;
+    }
+    if (r && r->renderer()) r->renderer()->set_stencil(state);
+    return RValue::make_real(-1.0);
+}
+
+template<auto Field>
+RValue bi_get_stencil(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t argc) {
+    if (argc != 0u) vm.throw_runtime_error("Stencil getter takes no arguments");
+    auto* r = rt(vm);
+    const auto& state = r && r->renderer() ? r->renderer()->get_stencil() : StencilState{};
+    return RValue::make_real(state.*Field);
+}
 
 RValue bi_draw_self(Vm& vm, YYObjectBase* self, YYObjectBase*, const RValue*, std::size_t) {
     GameRuntime* runtime = rt(vm);
@@ -10436,6 +10470,27 @@ void register_graphics_builtins(GameRuntime& runtime) {
     // =======================================================================
     // 6. GPU State Stack, Extended GPU Getters/Setters & Matrix Stack
     // =======================================================================
+    vm.register_builtin("gpu_set_stencil_enable", bi_set_stencil<&StencilState::enabled>);
+    vm.register_builtin("gpu_get_stencil_enable", bi_get_stencil<&StencilState::enabled>);
+    vm.register_builtin("gpu_set_stencil_func", bi_set_stencil<&StencilState::func>);
+    vm.register_builtin("gpu_get_stencil_func", bi_get_stencil<&StencilState::func>);
+    vm.register_builtin("gpu_set_stencil_ref", bi_set_stencil<&StencilState::ref>);
+    vm.register_builtin("gpu_get_stencil_ref", bi_get_stencil<&StencilState::ref>);
+    vm.register_builtin("gpu_set_stencil_read_mask", bi_set_stencil<&StencilState::read_mask>);
+    vm.register_builtin("gpu_get_stencil_read_mask", bi_get_stencil<&StencilState::read_mask>);
+    vm.register_builtin("gpu_set_stencil_write_mask", bi_set_stencil<&StencilState::write_mask>);
+    vm.register_builtin("gpu_get_stencil_write_mask", bi_get_stencil<&StencilState::write_mask>);
+    vm.register_builtin("gpu_set_stencil_fail", bi_set_stencil<&StencilState::fail>);
+    vm.register_builtin("gpu_get_stencil_fail", bi_get_stencil<&StencilState::fail>);
+    vm.register_builtin("gpu_set_stencil_depth_fail", bi_set_stencil<&StencilState::depth_fail>);
+    vm.register_builtin("gpu_get_stencil_depth_fail", bi_get_stencil<&StencilState::depth_fail>);
+    vm.register_builtin("gpu_set_stencil_pass", bi_set_stencil<&StencilState::pass>);
+    vm.register_builtin("gpu_get_stencil_pass", bi_get_stencil<&StencilState::pass>);
+    vm.register_builtin("draw_clear_stencil", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
+        if (n != 1u) v.throw_runtime_error("draw_clear_stencil requires one argument");
+        else if (auto* r = rt(v); r && r->renderer()) r->renderer()->clear_stencil(a[0].as_int32());
+        return RValue::make_undefined();
+    });
     vm.register_builtin("gpu_push_state", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
         if (auto* r = rt(v); r && r->renderer()) r->renderer()->gpu_push_state();
         return RValue::make_undefined();
@@ -10449,6 +10504,14 @@ void register_graphics_builtins(GameRuntime& runtime) {
         if (!r) return RValue::make_real(-1.0);
         const std::int32_t mid = r->ds().map_create();
         const GpuStateSnapshot s = r->renderer() ? r->renderer()->gpu_get_state() : GpuStateSnapshot{};
+        r->ds().map_set(mid, RValue::make_string("stencilenable"), RValue::make_real(s.stencil.enabled));
+        r->ds().map_set(mid, RValue::make_string("stencilfunc"), RValue::make_real(s.stencil.func));
+        r->ds().map_set(mid, RValue::make_string("stencilref"), RValue::make_real(s.stencil.ref));
+        r->ds().map_set(mid, RValue::make_string("stencilreadmask"), RValue::make_real(s.stencil.read_mask));
+        r->ds().map_set(mid, RValue::make_string("stencilwritemask"), RValue::make_real(s.stencil.write_mask));
+        r->ds().map_set(mid, RValue::make_string("stencilfail"), RValue::make_real(s.stencil.fail));
+        r->ds().map_set(mid, RValue::make_string("stencilzfail"), RValue::make_real(s.stencil.depth_fail));
+        r->ds().map_set(mid, RValue::make_string("stencilpass"), RValue::make_real(s.stencil.pass));
         r->ds().map_set(mid, RValue::make_string("blendenable"), RValue::make_real(s.blend_enable ? 1.0 : 0.0));
         r->ds().map_set(mid, RValue::make_string("srcblend"), RValue::make_real(s.blend_src));
         r->ds().map_set(mid, RValue::make_string("destblend"), RValue::make_real(s.blend_dst));
@@ -10483,6 +10546,14 @@ void register_graphics_builtins(GameRuntime& runtime) {
         };
         RValue val;
         if (get_k("blendenable", val)) s.blend_enable = val.as_bool();
+        if (get_k("stencilenable", val)) s.stencil.enabled = val.as_bool();
+        if (get_k("stencilfunc", val) && val.as_int32() >= 1 && val.as_int32() <= 8) s.stencil.func = val.as_int32();
+        if (get_k("stencilref", val)) s.stencil.ref = static_cast<std::uint32_t>(val.as_int64());
+        if (get_k("stencilreadmask", val)) s.stencil.read_mask = static_cast<std::uint32_t>(val.as_int64());
+        if (get_k("stencilwritemask", val)) s.stencil.write_mask = static_cast<std::uint32_t>(val.as_int64());
+        if (get_k("stencilfail", val) && val.as_int32() >= 1 && val.as_int32() <= 8) s.stencil.fail = val.as_int32();
+        if (get_k("stencilzfail", val) && val.as_int32() >= 1 && val.as_int32() <= 8) s.stencil.depth_fail = val.as_int32();
+        if (get_k("stencilpass", val) && val.as_int32() >= 1 && val.as_int32() <= 8) s.stencil.pass = val.as_int32();
         if (get_k("srcblend", val)) s.blend_src = val.as_int32();
         if (get_k("destblend", val)) s.blend_dst = val.as_int32();
         if (get_k("srcblendalpha", val)) s.blend_src_a = val.as_int32();
