@@ -71,6 +71,13 @@ bool is_indexed_builtin_arg(std::int32_t scope, const LinkedVarSymbol* sym) noex
     return scope == kScopeBuiltin && sym != nullptr && sym->arg_index >= 0;
 }
 
+// A struct can have a field named "room". Only builtin-scope access in a
+// struct method should invoke the runner's getter or setter for that name.
+bool uses_builtin_vars(const YYObjectBase* target, std::int32_t scope, const YYObjectBase* explicit_obj) noexcept {
+    return target == nullptr || target->object_kind() != ObjectKind::Struct ||
+           (scope == kScopeBuiltin && explicit_obj == nullptr);
+}
+
 // DoDup addresses the VM stack in bytes. A boxed integer takes a full RValue
 // slot, while the same integer from push.i or conv.v.i takes four bytes.
 constexpr std::uint8_t operand_width(VmDataType type) noexcept {
@@ -2063,7 +2070,11 @@ struct CoreBuiltinVars {
     static bool get_room_height(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(vm.room_height_); return true; }
     static bool get_room_speed(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(vm.room_speed_); return true; }
     static bool set_room_speed(Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) { vm.room_speed_ = val.as_real(); return true; }
-    static bool get_room(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) { out = RValue::make_real(static_cast<double>(vm.current_room_index_)); return true; }
+    static bool get_room(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
+        // Global initializers see room 0 until the first room is entered.
+        out = RValue::make_real(std::max(0, vm.current_room_index_));
+        return true;
+    }
     static bool set_room(Vm& vm, YYObjectBase*, std::int32_t, const RValue& val) { vm.request_room_goto(val.as_int32()); return true; }
     static bool get_room_first(Vm& vm, YYObjectBase*, std::int32_t, RValue& out) {
         const std::int32_t first = (!vm.data_->gen8.room_order.empty())
@@ -2722,14 +2733,15 @@ RValue Vm::read_from_target(
         }
     }
 
-    // Check ID-bound built-ins first for Builtin/Self/Other/Instance scopes
-    RValue builtin_val;
-    if (bid >= 0 && read_builtin_var_by_id(bid, target, has_array_index ? array_index : 0, builtin_val)) {
-        return builtin_val;
-    }
-    if (extra_read_fn_ != nullptr && sym != nullptr &&
-        extra_read_fn_(user_data_, sym->name, target, has_array_index ? array_index : 0, builtin_val)) {
-        return builtin_val;
+    if (uses_builtin_vars(target, inst_type, explicit_obj)) {
+        RValue builtin_val;
+        if (bid >= 0 && read_builtin_var_by_id(bid, target, has_array_index ? array_index : 0, builtin_val)) {
+            return builtin_val;
+        }
+        if (extra_read_fn_ != nullptr && sym != nullptr &&
+            extra_read_fn_(user_data_, sym->name, target, has_array_index ? array_index : 0, builtin_val)) {
+            return builtin_val;
+        }
     }
 
     if (target != nullptr && name_id != kInvalidVarNameId) {
@@ -2967,12 +2979,14 @@ void Vm::write_to_target(
         }
     }
 
-    if (bid >= 0 && write_builtin_var_by_id(bid, target, has_array_index ? array_index : 0, value)) {
-        return;
-    }
-    if (extra_write_fn_ != nullptr && sym != nullptr &&
-        extra_write_fn_(user_data_, sym->name, target, has_array_index ? array_index : 0, value)) {
-        return;
+    if (uses_builtin_vars(target, inst_type, explicit_obj)) {
+        if (bid >= 0 && write_builtin_var_by_id(bid, target, has_array_index ? array_index : 0, value)) {
+            return;
+        }
+        if (extra_write_fn_ != nullptr && sym != nullptr &&
+            extra_write_fn_(user_data_, sym->name, target, has_array_index ? array_index : 0, value)) {
+            return;
+        }
     }
 
     if (target != nullptr && name_id != kInvalidVarNameId) {
