@@ -369,6 +369,7 @@ private:
     void invoke_optional_callback(const RValue& fn, YYObjectBase* self = nullptr);
 
     void register_runtime_builtin_vars();
+    void register_builtins();
 
     const GameData* data_ = nullptr;
     const VirtualFileSystem* vfs_ = nullptr;

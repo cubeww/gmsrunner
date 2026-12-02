@@ -215,22 +215,7 @@ gms_apply_compiler_options(gms_ext)
 # gms_runtime: Game loop, input, 2D collisions, views, backgrounds & builtins
 # ---------------------------------------------------------------------------
 add_library(gms_runtime STATIC
-    "${GMS_SRC_DIR}/runtime/builtins_2d.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_2d.h"
-    "${GMS_SRC_DIR}/runtime/builtins_dnd.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_dnd.h"
-    "${GMS_SRC_DIR}/runtime/builtins_phase4.h"
-    "${GMS_SRC_DIR}/runtime/builtins_phase4_gfx.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_phase4_sys.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_phase5.h"
-    "${GMS_SRC_DIR}/runtime/builtins_phase5_gfx.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_phase5_std.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_phase6.h"
-    "${GMS_SRC_DIR}/runtime/builtins_phase6_compat.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_phase6_fx_ui.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_phase6_net_ext.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_phase6_phy.cpp"
-    "${GMS_SRC_DIR}/runtime/builtins_phase6_seq.cpp"
+    "${GMS_SRC_DIR}/runtime/builtins.cpp"
     "${GMS_SRC_DIR}/runtime/camera_manager.cpp"
     "${GMS_SRC_DIR}/runtime/camera_manager.h"
     "${GMS_SRC_DIR}/runtime/collision.cpp"

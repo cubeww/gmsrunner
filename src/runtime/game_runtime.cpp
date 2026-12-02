@@ -3,11 +3,6 @@
 #include "core/log.h"
 #include "platform/clock.h"
 #include "platform/vfs.h"
-#include "runtime/builtins_2d.h"
-#include "runtime/builtins_dnd.h"
-#include "runtime/builtins_phase4.h"
-#include "runtime/builtins_phase5.h"
-#include "runtime/builtins_phase6.h"
 
 #include <algorithm>
 #include <cmath>
@@ -186,11 +181,7 @@ Status GameRuntime::init(
     });
 
     register_runtime_builtin_vars();
-    register_2d_builtins(*this);
-    register_phase4_builtins(*this);
-    register_dnd_builtins(*this);
-    register_phase5_builtins(*this);
-    register_phase6_builtins(*this);
+    register_builtins();
     extensions_.init(data, *this, config.allow_native_extensions);
     ui_layers_.load_from_wad(data, vm_);
 
