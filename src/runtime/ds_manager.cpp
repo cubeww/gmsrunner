@@ -365,7 +365,7 @@ bool DsManager::list_is_map(std::int32_t id, std::int32_t pos) const noexcept {
 
 bool DsMap::insert(const RValue& key, const RValue& value, bool replace) {
     auto [it, added] = entries.try_emplace(key, value);
-    if (added && bucket_count != 0) key_order.emplace(map_bucket(key, bucket_count), key);
+    if (added) key_order.emplace(map_bucket(key, bucket_count), key);
     if (!added && replace) it->second = value;
     return added;
 }
@@ -382,10 +382,8 @@ DsMap::BucketIndex::const_iterator DsMap::find_ordered_key(const RValue& key) co
 }
 
 void DsMap::erase(const RValue& key) {
-    if (bucket_count != 0) {
-        const auto it = find_ordered_key(key);
-        if (it != key_order.end()) key_order.erase(it);
-    }
+    const auto pos = find_ordered_key(key);
+    if (pos != key_order.end()) key_order.erase(pos);
     entries.erase(key);
     tags.erase(key);
 }
@@ -393,7 +391,7 @@ void DsMap::erase(const RValue& key) {
 std::int32_t DsManager::map_create(std::int32_t buckets) {
     while (maps_.contains(next_map_id_)) ++next_map_id_;
     const std::int32_t id = next_map_id_++;
-    maps_.try_emplace(id, native_wad16_ ? static_cast<std::uint32_t>(std::max(1, buckets)) : 0u);
+    maps_.try_emplace(id, static_cast<std::uint32_t>(std::max(1, buckets)));
     return id;
 }
 
@@ -475,45 +473,30 @@ RValue DsManager::map_find_value(std::int32_t id, const RValue& key) const {
 RValue DsManager::map_find_first(std::int32_t id) const {
     const auto it = maps_.find(id);
     if (it == maps_.end() || it->second.entries.empty()) return RValue::make_undefined();
-    if (it->second.bucket_count != 0) return it->second.key_order.begin()->second;
-    return it->second.entries.begin()->first;
+    return it->second.key_order.begin()->second;
 }
 
 RValue DsManager::map_find_last(std::int32_t id) const {
     const auto it = maps_.find(id);
     if (it == maps_.end() || it->second.entries.empty()) return RValue::make_undefined();
-    if (it->second.bucket_count != 0) return it->second.key_order.rbegin()->second;
-    return it->second.entries.rbegin()->first;
+    return it->second.key_order.rbegin()->second;
 }
 
 RValue DsManager::map_find_next(std::int32_t id, const RValue& key) const {
     const auto it = maps_.find(id);
     if (it == maps_.end()) return RValue::make_undefined();
-    if (it->second.bucket_count != 0) {
-        const auto& order = it->second.key_order;
-        auto pos = it->second.find_ordered_key(key);
-        if (pos != order.end() && ++pos != order.end()) return pos->second;
-        return RValue::make_undefined();
-    }
-    auto vit = it->second.entries.find(key);
-    if (vit == it->second.entries.end()) return RValue::make_undefined();
-    ++vit;
-    return (vit != it->second.entries.end()) ? vit->first : RValue::make_undefined();
+    const auto& order = it->second.key_order;
+    auto pos = it->second.find_ordered_key(key);
+    return pos != order.end() && ++pos != order.end() ? pos->second : RValue::make_undefined();
 }
 
 RValue DsManager::map_find_previous(std::int32_t id, const RValue& key) const {
     const auto it = maps_.find(id);
     if (it == maps_.end()) return RValue::make_undefined();
-    if (it->second.bucket_count != 0) {
-        const auto& order = it->second.key_order;
-        auto pos = it->second.find_ordered_key(key);
-        if (pos != order.end() && pos != order.begin()) return std::prev(pos)->second;
-        return RValue::make_undefined();
-    }
-    auto vit = it->second.entries.find(key);
-    if (vit == it->second.entries.end() || vit == it->second.entries.begin()) return RValue::make_undefined();
-    --vit;
-    return vit->first;
+    const auto& order = it->second.key_order;
+    auto pos = it->second.find_ordered_key(key);
+    if (pos == order.end() || pos == order.begin()) return RValue::make_undefined();
+    return std::prev(pos)->second;
 }
 
 void DsManager::map_copy(std::int32_t dst_id, std::int32_t src_id) {
@@ -1056,11 +1039,6 @@ void DsManager::queue_enqueue(std::int32_t id, const RValue& val) {
     if (it == queues_.end()) return;
     auto& q = it->second;
     if (q.tail_idx == q.items.size()) {
-        if (!native_wad16_) {
-            q.items.push_back(val);
-            ++q.tail_idx;
-            return;
-        }
         q.items.resize(q.tail_idx + 16, RValue::make_real(0));
     }
     q.items[q.tail_idx++] = val;
@@ -1071,20 +1049,12 @@ RValue DsManager::queue_dequeue(std::int32_t id) {
     auto& q = it->second;
     if (q.head_idx == q.tail_idx) return RValue::make_undefined();
     const auto head = q.head_idx++;
-    if (native_wad16_) {
-        // WAD 16 serializes the whole allocation, including consumed and unused slots.
-        RValue result = q.items[head];
-        if (head >= 16 && head >= q.tail_idx / 2) {
-            q.tail_idx -= q.head_idx;
-            for (std::size_t i = 0; i < q.tail_idx; ++i) q.items[i] = q.items[q.head_idx + i];
-            q.head_idx = 0;
-        }
-        return result;
-    }
-    RValue result = std::move(q.items[head]);
-    if (q.head_idx >= 64 && q.head_idx * 2 >= q.tail_idx) {
-        q.items.erase(q.items.begin(), q.items.begin() + static_cast<std::ptrdiff_t>(q.head_idx));
+    // Queue streams include consumed slots and unused capacity.
+    RValue result = q.items[head];
+    if (asset_era_ >= AssetEra::GM2022_Plus) q.items[head] = RValue::make_real(0);
+    if (head >= 16 && head >= q.tail_idx / 2) {
         q.tail_idx -= q.head_idx;
+        for (std::size_t i = 0; i < q.tail_idx; ++i) q.items[i] = q.items[q.head_idx + i];
         q.head_idx = 0;
     }
     return result;

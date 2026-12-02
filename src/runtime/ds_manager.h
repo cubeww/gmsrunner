@@ -2,6 +2,7 @@
 
 #include "runtime/runner_random.h"
 #include "vm/yy_object.h"
+#include "wad/format_profile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,7 +16,7 @@
 namespace gms {
 
 class VirtualFileSystem;
-struct FormatProfile;
+class Vm;
 
 enum class DsType : std::int32_t {
     Map = 1,
@@ -44,7 +45,7 @@ struct DsList {
 };
 
 struct DsMap {
-    explicit DsMap(std::uint32_t buckets = 0) : bucket_count(buckets) {}
+    explicit DsMap(std::uint32_t buckets) : bucket_count(buckets) {}
     bool insert(const RValue& key, const RValue& value, bool replace);
     void erase(const RValue& key);
 
@@ -53,11 +54,7 @@ struct DsMap {
 
     template<typename Visitor>
     void for_each_entry(Visitor visit) const {
-        if (bucket_count == 0) {
-            for (const auto& [key, value] : entries) visit(key, value);
-        } else {
-            for (const auto& [bucket, key] : key_order) visit(key, entries.at(key));
-        }
+        for (const auto& [bucket, key] : key_order) visit(key, entries.at(key));
     }
 
     std::uint32_t bucket_count;
@@ -94,7 +91,7 @@ struct DsPriority {
 // Complete GMS 1.x Data Structures + JSON (yyjson) + serialization manager.
 class DsManager {
 public:
-    void configure_serialization(GcHeap& heap, const FormatProfile& profile);
+    void configure_serialization(Vm& vm);
     void clear_all();
     void gather_gc_roots(GcHeap::GcRoots& roots) const;
     void set_precision(double prec) noexcept { precision_ = native_wad16_ ? std::fabs(prec) : std::max(0.0, prec); }
@@ -125,7 +122,8 @@ public:
     bool list_read(std::int32_t id, std::string_view hex, bool legacy = false);
 
     // ds_map
-    std::int32_t map_create(std::int32_t buckets = 256);
+    std::int32_t map_create() { return map_create(stream_version_ == 1 ? 4096 : 256); }
+    std::int32_t map_create(std::int32_t buckets);
     void map_destroy(std::int32_t id);
     void map_clear(std::int32_t id);
     [[nodiscard]] bool map_empty(std::int32_t id) const noexcept;
@@ -240,10 +238,11 @@ public:
     bool priority_read(std::int32_t id, std::string_view hex, bool legacy = false);
 
     // JSON (yyjson)
-    [[nodiscard]] std::string json_encode(std::int32_t map_id) const;
+    [[nodiscard]] std::string json_encode(std::int32_t map_id, bool pretty = false) const;
     std::int32_t json_decode(std::string_view json_text);
 
 private:
+    std::string encode_map_json(std::int32_t map_id, bool pretty, bool secure) const;
     enum class GridOp { Set, Add, Multiply };
     void grid_region_op(GridOp op, std::int32_t dst, std::int32_t src,
                         int x1, int y1, int x2, int y2, int xpos, int ypos);
@@ -255,7 +254,8 @@ private:
     [[nodiscard]] bool values_equal(const RValue& a, const RValue& b) const noexcept;
     [[nodiscard]] bool value_less(const RValue& a, const RValue& b) const noexcept;
 
-    GcHeap* heap_ = nullptr;
+    Vm* vm_ = nullptr;
+    AssetEra asset_era_ = AssetEra::GMS1;
     bool native_wad16_ = false;
     unsigned stream_version_ = 3;
     bool fixed_legacy_values_ = false;

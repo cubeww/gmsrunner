@@ -171,12 +171,11 @@ inline std::int32_t resolve_room_previous(const GameData& data, std::int32_t roo
 template<auto Read>
 RValue bi_ds_read(Vm& v, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
     auto* r = rt(v);
-    const bool ok = r && argc >= 2 && (r->ds().*Read)(args[0].as_int32(), args[1].as_string_view(),
-                                                      argc >= 3 && args[2].as_bool());
-    if (r && r->game_data().profile.wad_version == 16 && !r->game_data().profile.is_gms2) {
-        return RValue::make_real(0); // WAD 16 wrappers discard the reader's success flag.
+    if (r && argc >= 2) {
+        (void)(r->ds().*Read)(args[0].as_int32(), args[1].as_string_view(), argc == 3 && args[2].as_int32() > 0);
     }
-    return RValue::make_bool(ok);
+    return r && r->game_data().profile.asset_era >= AssetEra::GMS2_3
+        ? RValue::make_undefined() : RValue::make_real(0);
 }
 
 } // namespace
@@ -693,7 +692,7 @@ void register_phase4_sys_builtins(GameRuntime& runtime) {
         return RValue::make_undefined();
     });
 
-    runtime.ds().configure_serialization(vm.heap(), runtime.game_data().profile);
+    runtime.ds().configure_serialization(vm);
 
     vm.register_builtin("ds_list_read", bi_ds_read<&DsManager::list_read>);
     vm.register_builtin("ds_map_read", bi_ds_read<&DsManager::map_read>);
@@ -793,7 +792,9 @@ void register_phase4_sys_builtins(GameRuntime& runtime) {
 
     // ds_map
     vm.register_builtin("ds_map_create", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
-        auto* r = rt(v); return RValue::make_real(r ? r->ds().map_create(n == 1 ? a[0].as_int32() : 256) : -1);
+        auto* r = rt(v);
+        if (!r) return RValue::make_real(-1);
+        return RValue::make_real(n == 1 ? r->ds().map_create(a[0].as_int32()) : r->ds().map_create());
     });
     vm.register_builtin("ds_map_destroy", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
         if (auto* r = rt(v); r && n >= 1u) r->ds().map_destroy(a[0].as_int32()); return RValue::make_undefined();
@@ -1156,7 +1157,7 @@ void register_phase4_sys_builtins(GameRuntime& runtime) {
 
     // JSON
     vm.register_builtin("json_encode", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
-        auto* r = rt(v); return RValue::make_string((r && n >= 1u) ? r->ds().json_encode(a[0].as_int32()) : std::string("{}"));
+        auto* r = rt(v); return RValue::make_string((r && n >= 1u) ? r->ds().json_encode(a[0].as_int32(), n >= 2 && a[1].as_bool()) : std::string("{}"));
     });
     vm.register_builtin("json_decode", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
         auto* r = rt(v); return RValue::make_real((r && n >= 1u) ? static_cast<double>(r->ds().json_decode(a[0].as_string_view())) : -1.0);

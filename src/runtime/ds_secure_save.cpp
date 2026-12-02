@@ -161,7 +161,7 @@ std::string DsManager::encode_secure_map(std::int32_t id) const {
     if (!exists(id, DsType::Map)) return {};
     std::string file(secure_save_prefix());
     if (file.empty()) return {};
-    std::string json = json_encode(id);
+    std::string json = encode_map_json(id, false, true);
 #if !defined(__EMSCRIPTEN__)
     json.push_back('\0');
 #endif
@@ -190,9 +190,10 @@ std::int32_t DsManager::decode_secure_map(std::string_view file, std::size_t* co
     if (consumed) *consumed = file.size();
     file = file.substr(0, file.find('\0'));
     auto json = FileIniManager::base64_decode_bytes(file.substr(prefix.size()));
-    if (!json.empty() && json.back() == 0) json.pop_back();
     if (json.empty()) return -1;
-    return json_decode({reinterpret_cast<const char*>(json.data()), json.size()});
+    // Native buffer saves can contain padding beyond the JSON terminator.
+    const std::string_view text(reinterpret_cast<const char*>(json.data()), json.size());
+    return json_decode(text.substr(0, text.find('\0')));
 }
 
 } // namespace gms

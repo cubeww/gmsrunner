@@ -1,6 +1,6 @@
 #include "runtime/ds_manager.h"
 
-#include "wad/format_profile.h"
+#include "vm/vm.h"
 
 #include <bit>
 #include <span>
@@ -115,11 +115,10 @@ struct DsWriter {
 // Decode directly from the hex string. A failed read leaves the live container intact.
 struct DsReader {
     std::string_view hex;
-    GcHeap* heap;
-    bool native_wad16;
+    Vm* vm;
+    unsigned runner_version = 0;
     unsigned version = 0;
     bool fixed_values = false;
-    bool project_format = false;
 
     bool byte(std::uint8_t& result) {
         if (hex.size() < 2) return false;
@@ -160,12 +159,10 @@ struct DsReader {
         return true;
     }
 
-    bool header(unsigned base, unsigned old_project_id, bool legacy) {
+    bool header(unsigned base, bool legacy) {
         std::uint32_t id;
         if (!word(id)) return false;
-        project_format = id == 0x012B0000u + old_project_id;
-        if (project_format) { version = 3; return true; }
-        if (id <= base || id > base + (native_wad16 ? 2u : 3u)) return false;
+        if (id <= base || id > base + runner_version) return false;
         version = id - base;
         fixed_values = legacy;
         return true;
@@ -176,7 +173,7 @@ struct DsReader {
     }
 
     RValue array() const {
-        return RValue::make_array(heap ? heap->alloc_array() : new RefArray());
+        return RValue::make_array(vm ? vm->heap().alloc_array() : new RefArray());
     }
 
     bool values(std::vector<RValue>& target, std::uint32_t n, unsigned depth = 0) {
@@ -186,17 +183,33 @@ struct DsReader {
         return true;
     }
 
-    bool value(RValue& v, unsigned depth = 0) {
+    bool value(RValue& v, unsigned depth = 0, DsNestedTag* nested = nullptr) {
         std::uint32_t tag;
         if (depth > kMaxArrayDepth || !word(tag)) return false;
         std::uint64_t bits = 0;
         if (fixed_values) {
             RValue str;
             if (!wide(bits) || !string(str)) return false;
-            v = tag == 1u ? std::move(str) : RValue::make_real(std::bit_cast<double>(bits));
+            const auto wad = vm ? vm->game_data().profile.wad_version : 0;
+            if (tag == 1u || wad >= 15) {
+                // WAD 15+ legacy import assigns the string last, even for a real.
+                v = std::move(str);
+            } else {
+                // The WAD 14 x86 reader writes the empty string's null pointer
+                // over the low word of the real, retaining the numeric type.
+                if (wad == 14) bits &= 0xffffffff00000000ULL;
+                v = RValue::make_real(std::bit_cast<double>(bits));
+            }
             return true;
         }
-        if (native_wad16 && !project_format && version == 2 && (tag & 0xc0000000u) != 0) {
+        if (version == 1 && nested && (tag == 0x40000000u || tag == 0x80000000u)) {
+            // These records contain only the flagged real type. The legacy
+            // reader leaves the handle at zero and retains its ownership flag.
+            *nested = tag == 0x40000000u ? DsNestedTag::List : DsNestedTag::Map;
+            v = RValue::make_real(0);
+            return true;
+        }
+        if (version == 2 && (tag & 0xc0000000u) != 0) {
             // The reader consumes the unsupported marked type as undefined.
             v = RValue::make_undefined();
             return true;
@@ -213,11 +226,11 @@ struct DsReader {
                 v = array();
                 if (version == 3) return values(v.v.arr->elements, n, depth + 1);
                 // Older versions store rows, even for a one-dimensional GML array.
-                if (n == 1) {
+                if (n == 1 && (version == 2 || runner_version < 3)) {
                     std::uint32_t len;
                     return count(len) && values(v.v.arr->elements, len, depth + 1);
                 }
-                v.v.arr->is_legacy_2d = n > 1;
+                v.v.arr->is_legacy_2d = runner_version < 3 && n > 1;
                 for (std::uint32_t i = 0; i < n; ++i) {
                     std::uint32_t len;
                     auto row = array();
@@ -314,8 +327,10 @@ bool read_old_map(std::string_view text, DsMap& map) {
 
 } // namespace
 
-void DsManager::configure_serialization(GcHeap& heap, const FormatProfile& profile) {
-    heap_ = &heap;
+void DsManager::configure_serialization(Vm& vm) {
+    vm_ = &vm;
+    const FormatProfile& profile = vm.game_data().profile;
+    asset_era_ = profile.asset_era;
     native_wad16_ = profile.wad_version == 16 && !profile.is_gms2;
     precision_ = native_wad16_ ? 1e-8 : 0.00001;
     stream_version_ = profile.wad_version <= 15 ? 1u : profile.asset_era < AssetEra::GMS2_3 ? 2u : 3u;
@@ -328,7 +343,7 @@ std::string DsManager::list_write(std::int32_t id) const {
     DsWriter w{stream_version_, fixed_legacy_values_, {}};
     w.word(300 + stream_version_);
     w.word(static_cast<std::uint32_t>(it->second.items.size()));
-    if (native_wad16_) {
+    if (native_wad16_ || (stream_version_ == 1 && !fixed_legacy_values_)) {
         for (std::size_t i = 0; i < it->second.items.size(); ++i) {
             w.marked_value(it->second.items[i], it->second.tags[i]);
         }
@@ -339,12 +354,16 @@ std::string DsManager::list_write(std::int32_t id) const {
 }
 
 bool DsManager::list_read(std::int32_t id, std::string_view hex, bool legacy) {
-    DsReader r{hex, heap_, native_wad16_};
+    DsReader r{hex, vm_, stream_version_};
     std::uint32_t n;
     DsList list;
-    if (!lists_.contains(id) || !r.header(300, 1, legacy || fixed_legacy_values_) || !r.count(n) ||
-        !r.values(list.items, n) || !r.hex.empty()) return false;
+    if (!lists_.contains(id) || !r.header(300, legacy || fixed_legacy_values_) || !r.count(n)) return false;
+    list.items.resize(n);
     list.tags.resize(n, DsNestedTag::None);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!r.value(list.items[i], 0, &list.tags[i])) return false;
+    }
+    if (!r.hex.empty()) return false;
     list_clear(id);
     lists_.at(id) = std::move(list);
     return true;
@@ -355,14 +374,14 @@ std::string DsManager::map_write(std::int32_t id) const {
     if (it == maps_.end()) return {};
     if (stream_version_ == 1) {
         std::string text;
-        for (const auto& [k, value] : it->second.entries) {
+        it->second.for_each_entry([&](const RValue& k, const RValue& value) {
             if (!text.empty()) text.push_back(',');
             text.push_back(static_cast<char>('0' + k.is_string() + 2 * value.is_string()));
             text.push_back(':');
             append_map_field(text, k);
             text.push_back(':');
             append_map_field(text, value);
-        }
+        });
         return text;
     }
     DsWriter w{stream_version_, false, {}};
@@ -382,9 +401,10 @@ bool DsManager::map_read(std::int32_t id, std::string_view hex, bool legacy) {
     if (hex.empty() || (hex.size() > 1 && hex[1] == ':')) {
         if (!read_old_map(hex, map)) return false;
     } else {
-        DsReader r{hex, heap_, native_wad16_};
+        if (stream_version_ == 1) return false;
+        DsReader r{hex, vm_, stream_version_};
         std::uint32_t n;
-        if (!r.header(400, 2, legacy) || !r.count(n)) return false;
+        if (!r.header(400, legacy) || !r.count(n)) return false;
         for (std::uint32_t i = 0; i < n; ++i) {
             RValue key, value;
             if (!r.value(key) || !r.value(value)) return false;
@@ -416,15 +436,13 @@ std::string DsManager::grid_write(std::int32_t id) const {
 
 bool DsManager::grid_read(std::int32_t id, std::string_view hex, bool legacy) {
     auto it = grids_.find(id);
-    DsReader r{hex, heap_, native_wad16_};
+    DsReader r{hex, vm_, stream_version_};
     std::uint32_t w, h;
-    if (it == grids_.end() || !r.header(600, 5, legacy || fixed_legacy_values_) || !r.word(w) || !r.word(h) ||
+    if (it == grids_.end() || !r.header(600, legacy || fixed_legacy_values_) || !r.word(w) || !r.word(h) ||
         w > INT32_MAX || h > INT32_MAX || static_cast<std::uint64_t>(w) * h > r.hex.size() / 8u) return false;
     DsGrid grid{static_cast<int>(w), static_cast<int>(h), {}};
     grid.cells.resize(static_cast<std::size_t>(w) * h);
-    if (r.project_format) {
-        for (auto& cell : grid.cells) if (!r.value(cell)) return false;
-    } else if (h != 0) {
+    if (h != 0) {
         for (unsigned x = 0; x < w; ++x) {
             for (unsigned y = 0; y < h; ++y) {
                 if (!r.value(grid.cells[static_cast<std::size_t>(y) * w + x])) return false;
@@ -448,10 +466,10 @@ std::string DsManager::stack_write(std::int32_t id) const {
 
 bool DsManager::stack_read(std::int32_t id, std::string_view hex, bool legacy) {
     auto it = stacks_.find(id);
-    DsReader r{hex, heap_, native_wad16_};
+    DsReader r{hex, vm_, stream_version_};
     std::uint32_t n;
     DsStack stack;
-    if (it == stacks_.end() || !r.header(100, 3, legacy || fixed_legacy_values_) || !r.count(n) ||
+    if (it == stacks_.end() || !r.header(100, legacy || fixed_legacy_values_) || !r.count(n) ||
         !r.values(stack.items, n) || !r.hex.empty()) return false;
     it->second = std::move(stack);
     return true;
@@ -461,35 +479,26 @@ std::string DsManager::queue_write(std::int32_t id) const {
     const auto it = queues_.find(id);
     if (it == queues_.end()) return {};
     const auto& queue = it->second;
-    const auto items = native_wad16_ ? std::span(queue.items)
-        : std::span(queue.items).subspan(queue.head_idx, queue.tail_idx - queue.head_idx);
     DsWriter w{stream_version_, fixed_legacy_values_, {}};
     w.word(200 + stream_version_);
-    w.word(static_cast<std::uint32_t>(native_wad16_ ? queue.tail_idx : items.size()));
-    w.word(static_cast<std::uint32_t>(native_wad16_ ? queue.head_idx : 0));
-    w.word(static_cast<std::uint32_t>(items.size()));
-    w.values(items);
+    w.word(static_cast<std::uint32_t>(queue.tail_idx));
+    w.word(static_cast<std::uint32_t>(queue.head_idx));
+    w.word(static_cast<std::uint32_t>(queue.items.size()));
+    w.values(queue.items);
     return w.finish();
 }
 
 bool DsManager::queue_read(std::int32_t id, std::string_view hex, bool legacy) {
     auto it = queues_.find(id);
-    DsReader r{hex, heap_, native_wad16_};
+    DsReader r{hex, vm_, stream_version_};
     std::uint32_t end, begin = 0, capacity;
-    if (it == queues_.end() || !r.header(200, 4, legacy || fixed_legacy_values_) || !r.word(end)) return false;
-    capacity = end;
-    if (!r.project_format && (!r.word(begin) || !r.word(capacity))) return false;
+    if (it == queues_.end() || !r.header(200, legacy || fixed_legacy_values_) || !r.word(end)) return false;
+    if (!r.word(begin) || !r.word(capacity)) return false;
     if (begin > end || end > capacity || capacity > r.hex.size() / 8u) return false;
     DsQueue queue;
     if (!r.values(queue.items, capacity) || !r.hex.empty()) return false;
-    if (native_wad16_) {
-        queue.head_idx = begin;
-        queue.tail_idx = end;
-    } else {
-        queue.items.resize(end);
-        queue.items.erase(queue.items.begin(), queue.items.begin() + static_cast<std::ptrdiff_t>(begin));
-        queue.tail_idx = queue.items.size();
-    }
+    queue.head_idx = begin;
+    queue.tail_idx = end;
     it->second = std::move(queue);
     return true;
 }
@@ -507,24 +516,14 @@ std::string DsManager::priority_write(std::int32_t id) const {
 
 bool DsManager::priority_read(std::int32_t id, std::string_view hex, bool legacy) {
     auto it = priorities_.find(id);
-    DsReader r{hex, heap_, native_wad16_};
+    DsReader r{hex, vm_, stream_version_};
     std::uint32_t n;
-    if (it == priorities_.end() || !r.header(500, 6, legacy || fixed_legacy_values_) || !r.count(n) ||
+    if (it == priorities_.end() || !r.header(500, legacy || fixed_legacy_values_) || !r.count(n) ||
         n > r.hex.size() / 16u) return false;
     DsPriority priority;
     priority.items.resize(n);
-    if (r.project_format) {
-        for (auto& item : priority.items) {
-            std::uint64_t bits;
-            if (!r.value(item.value) || !r.wide(bits)) return false;
-            item.priority = RValue::make_real(std::bit_cast<double>(bits));
-        }
-    } else {
-        for (auto& item : priority.items) {
-            if (!r.value(item.priority)) return false;
-        }
-        for (auto& item : priority.items) if (!r.value(item.value)) return false;
-    }
+    for (auto& item : priority.items) if (!r.value(item.priority)) return false;
+    for (auto& item : priority.items) if (!r.value(item.value)) return false;
     if (!r.hex.empty()) return false;
     it->second = std::move(priority);
     return true;

@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/utf8.h"
 #include "runtime/game_runtime.h"
+#include "runtime/json_value.h"
 
 #include <yyjson.h>
 
@@ -105,33 +106,6 @@ inline void resolve_array_slice(
 // ---------------------------------------------------------------------------
 // JSON Parse / Stringify Helpers (yyjson)
 // ---------------------------------------------------------------------------
-
-RValue decode_json_string(Vm& vm, std::string_view value) {
-    if (value == "@@nan$$") return RValue::make_real(std::numeric_limits<double>::quiet_NaN());
-    if (value == "@@infinity$$") return RValue::make_real(std::numeric_limits<double>::infinity());
-    if (value == "@@-infinity$$") return RValue::make_real(-std::numeric_limits<double>::infinity());
-    if (value.starts_with("@i64@") && value.ends_with("$i64$") && value.size() > 10u) {
-        const auto hex = value.substr(5, value.size() - 10);
-        std::uint64_t bits = 0;
-        const auto [ptr, ec] = std::from_chars(hex.data(), hex.data() + hex.size(), bits, 16);
-        if (ec == std::errc{} && ptr == hex.data() + hex.size())
-            return RValue::make_int64(std::bit_cast<std::int64_t>(bits));
-    }
-    if (value.starts_with("@ref ") && value.ends_with(')')) {
-        const auto open = value.find('(', 5);
-        AssetRefType type;
-        if (open != value.npos && asset_ref_type_from_name(value.substr(5, open - 5), type)) {
-            const auto key = value.substr(open + 1, value.size() - open - 2);
-            std::int32_t id = -1;
-            const auto [ptr, ec] = std::from_chars(key.data(), key.data() + key.size(), id);
-            if (ec == std::errc{} && ptr == key.data() + key.size()) return RValue::make_ref(type, id);
-            std::int32_t kind = -1;
-            if (TagManager::resolve_asset_name(vm.game_data(), rt(vm)->assets(), key, kind, id) &&
-                kind == static_cast<int>(type)) return RValue::make_ref(type, id);
-        }
-    }
-    return RValue::make_string(value);
-}
 
 RValue json_to_rvalue(
     Vm& vm, YYObjectBase* self, yyjson_val* val, const RValue* filter_fn, const RValue& key_rv, int depth) {
@@ -588,6 +562,38 @@ RValue string_trim_impl(const RValue* a, std::size_t n, bool trim_left, bool tri
 }
 
 } // namespace
+
+RValue decode_json_string(Vm& vm, std::string_view value) {
+    if (value == "@@nan$$") return RValue::make_real(std::numeric_limits<double>::quiet_NaN());
+    if (value == "@@infinity$$") return RValue::make_real(std::numeric_limits<double>::infinity());
+    if (value == "@@-infinity$$") return RValue::make_real(-std::numeric_limits<double>::infinity());
+    if (value.starts_with("@i64@") && value.ends_with("$i64$") && value.size() > 10u) {
+        const auto hex = value.substr(5, value.size() - 10);
+        std::uint64_t bits = 0;
+        const auto [ptr, ec] = std::from_chars(hex.data(), hex.data() + hex.size(), bits, 16);
+        if (ec == std::errc{} && ptr == hex.data() + hex.size())
+            return RValue::make_int64(std::bit_cast<std::int64_t>(bits));
+    }
+    if (value.starts_with("@ref ") && value.ends_with(')')) {
+        const auto open = value.find('(', 5);
+        AssetRefType type;
+        if (open != value.npos && asset_ref_type_from_name(value.substr(5, open - 5), type)) {
+            const auto key = value.substr(open + 1, value.size() - open - 2);
+            std::int32_t id = -1;
+            const auto [ptr, ec] = std::from_chars(key.data(), key.data() + key.size(), id);
+            if (ec == std::errc{} && ptr == key.data() + key.size()) return RValue::make_ref(type, id);
+            std::int32_t kind = -1;
+            if (TagManager::resolve_asset_name(vm.game_data(), rt(vm)->assets(), key, kind, id) &&
+                kind == static_cast<int>(type)) return RValue::make_ref(type, id);
+        }
+    }
+    return RValue::make_string(value);
+}
+
+yyjson_mut_val* encode_json_value(Vm& vm, yyjson_mut_doc* doc, const RValue& value) {
+    std::unordered_set<const void*> visiting;
+    return rvalue_to_json(vm, nullptr, doc, value, nullptr, RValue::make_undefined(), visiting, 0);
+}
 
 void register_phase5_std_builtins(GameRuntime& runtime) {
     Vm& vm = runtime.vm();
