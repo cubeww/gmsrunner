@@ -166,6 +166,8 @@ bool start_loaded_game(WasmRuntimeState& state) {
     }
 
     HostWindowBridge bridge{};
+    bridge.show_dialog = [&state](const DialogRequest& request) { return state.host.show_dialog(request); };
+    bridge.begin_dialog = [&state](const DialogRequest& request) { return state.host.begin_dialog(request); };
     bridge.set_caption = [&state](const std::string& cap) { state.host.set_window_title(cap); };
     bridge.set_size = [&state](int w, int h) { state.host.set_window_size(w, h); };
     bridge.set_position = [&state](int x, int y) { state.host.set_window_position(x, y); };

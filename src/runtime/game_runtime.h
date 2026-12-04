@@ -8,6 +8,7 @@
 #include "gfx/vertex_buffer.h"
 #include "physics/physics_world.h"
 #include "platform/net.h"
+#include "platform/dialog.h"
 #include "runtime/asset_manager.h"
 #include "runtime/camera_manager.h"
 #include "runtime/collision.h"
@@ -30,6 +31,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <deque>
 #include <optional>
 #include <random>
 #include <span>
@@ -111,6 +113,8 @@ struct LegacyGameDisplay {
 };
 
 struct HostWindowBridge {
+    std::function<DialogReply(const DialogRequest&)> show_dialog;
+    std::function<std::unique_ptr<PendingDialog>(const DialogRequest&)> begin_dialog;
     std::function<void(const std::string&)> set_caption;
     std::function<void(int, int)> set_size;
     std::function<void(int, int)> set_position;
@@ -207,6 +211,7 @@ public:
 
     // Async event queueing (72 = Save/Load, 75 = System, etc.)
     void queue_async_event(std::int32_t ev_subtype, std::vector<std::pair<std::string, RValue>> entries);
+    int queue_dialog(DialogRequest request);
 
     // Date timezone mode (0 = timezone_local, 1 = timezone_utc)
     [[nodiscard]] std::int32_t timezone_mode() const noexcept { return timezone_mode_; }
@@ -366,6 +371,7 @@ private:
     Status dispatch_step_collisions();
     void render_room_pass(float vx, float vy, float vw, float vh);
     Status dispatch_async_events();
+    void poll_dialogs();
     void invoke_optional_callback(const RValue& fn, YYObjectBase* self = nullptr);
 
     void register_runtime_builtin_vars();
@@ -417,6 +423,9 @@ private:
         std::int32_t owned_buffer = -1;
     };
     std::vector<PendingAsyncEvent> pending_async_events_;
+    std::deque<std::pair<int, DialogRequest>> dialog_queue_;
+    std::unique_ptr<PendingDialog> active_dialog_;
+    int next_dialog_id_ = 0;
 
     bool view_enabled_ = false;
     std::int32_t view_current_ = 0;

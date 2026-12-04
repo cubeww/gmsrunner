@@ -297,6 +297,8 @@ int main(int argc, char** argv) {
     }
 
     HostWindowBridge bridge{};
+    bridge.show_dialog = [&host](const DialogRequest& request) { return host.show_dialog(request); };
+    bridge.begin_dialog = [&host](const DialogRequest& request) { return host.begin_dialog(request); };
     bridge.set_caption = [&host](const std::string& cap) { host.set_window_title(cap); };
     bridge.set_size = [&host](int w, int h) { host.set_window_size(w, h); };
     bridge.set_position = [&host](int x, int y) { host.set_window_position(x, y); };

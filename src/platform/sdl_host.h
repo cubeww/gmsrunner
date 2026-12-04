@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/result.h"
+#include "platform/dialog.h"
 
 #include <array>
 #include <cstdint>
@@ -87,6 +88,8 @@ public:
 
     void swap_buffers();
     void set_window_title(const std::string& title);
+    DialogReply show_dialog(const DialogRequest& request);
+    std::unique_ptr<PendingDialog> begin_dialog(const DialogRequest& request);
     void set_window_size(int width, int height);
     void set_window_position(int x, int y);
     void center_window();

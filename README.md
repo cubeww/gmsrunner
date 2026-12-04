@@ -23,7 +23,7 @@ git clone --recursive <repo-url>
 cmake --preset windows-msvc-debug
 cmake --build --preset windows-msvc-debug
 
-# Linux
+# Linux (requires the GTK 3 development package for game dialogs)
 cmake --preset linux-debug
 cmake --build --preset linux-debug
 

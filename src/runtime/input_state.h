@@ -61,6 +61,7 @@ public:
 
     InputState() { unset_key_map(); }
     void clear_all();
+    void clear_io();
     void begin_frame();
 
     void on_key_down(std::int32_t vk, bool repeat = false, std::int32_t specific_vk = 0);

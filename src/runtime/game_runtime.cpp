@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
+#include <iterator>
 #include <utility>
 
 namespace gms {
@@ -219,6 +221,9 @@ Status GameRuntime::init(
 }
 
 void GameRuntime::shutdown() {
+    active_dialog_.reset();
+    dialog_queue_.clear();
+    next_dialog_id_ = 0;
     vm_.set_gc_roots_callback({});
     vm_.set_persistent_room_callbacks({}, {});
     vm_.set_instance_layer_callbacks({}, {}, {});
@@ -266,6 +271,8 @@ Status GameRuntime::start_game() {
     if (data_ == nullptr) {
         return Error::make(ErrorCode::InvalidFormat, "GameRuntime not initialized");
     }
+    active_dialog_.reset();
+    dialog_queue_.clear();
     input_.clear_all();
     layers_.clear_all();
     action_relative_ = false;
@@ -877,7 +884,38 @@ Status GameRuntime::broadcast_sequence_message(std::int32_t element_id, const RV
     return result;
 }
 
+int GameRuntime::queue_dialog(DialogRequest request) {
+    const int id = next_dialog_id_++;
+    dialog_queue_.emplace_back(id, std::move(request));
+    return id;
+}
+
+void GameRuntime::poll_dialogs() {
+    if (dialog_queue_.empty()) return;
+    const auto& [id, request] = dialog_queue_.front();
+    if (!active_dialog_ && window_bridge_.begin_dialog) {
+        active_dialog_ = window_bridge_.begin_dialog(request);
+    }
+    // A headless host or a dialog creation failure completes as cancelled.
+    auto reply = active_dialog_ ? active_dialog_->poll() : std::optional{DialogReply{}};
+    if (!reply) return;
+
+    const bool ok = reply->button == 1;
+    std::vector<std::pair<std::string, RValue>> entries{
+        {"id", RValue::make_real(id)}, {"status", RValue::make_real(ok ? 1 : 0)}};
+    if (request.kind != DialogKind::Message) {
+        std::string result;
+        if (ok) result = request.kind == DialogKind::Input ? std::move(reply->text) : "1";
+        entries.emplace_back("value", RValue::make_real(std::strtod(result.c_str(), nullptr)));
+        entries.emplace_back("result", RValue::make_string(std::move(result)));
+    }
+    queue_async_event(63, std::move(entries));
+    active_dialog_.reset();
+    dialog_queue_.pop_front();
+}
+
 Status GameRuntime::dispatch_async_events() {
+    poll_dialogs();
     // Poll non-blocking HTTP and network sockets before draining queued async events
     std::vector<HttpEvent> http_evs;
     std::vector<NetworkEvent> net_evs;
@@ -942,7 +980,8 @@ Status GameRuntime::dispatch_async_events() {
     auto queue = std::move(pending_async_events_);
     pending_async_events_.clear();
     constexpr std::int32_t kEvAsync = 7;
-    for (const PendingAsyncEvent& ev : queue) {
+    for (auto it = queue.begin(); it != queue.end(); ++it) {
+        const auto& ev = *it;
         const std::int32_t map_id = ds_.map_create();
         for (const auto& [k, v] : ev.entries) {
             ds_.map_set(map_id, RValue::make_string(k), v);
@@ -955,7 +994,12 @@ Status GameRuntime::dispatch_async_events() {
         if (ev.owned_ds_map >= 0) ds_.map_destroy(ev.owned_ds_map);
         if (ev.owned_buffer >= 0) files_.buffer_delete(ev.owned_buffer);
         if (!s) return s;
-        if (vm_.finish_event_phase()) return Status::ok_result();
+        if (vm_.finish_event_phase()) {
+            // A room change can interrupt the batch before a completed dialog is delivered.
+            pending_async_events_.insert(pending_async_events_.begin(), std::make_move_iterator(std::next(it)),
+                                         std::make_move_iterator(queue.end()));
+            break;
+        }
     }
     return Status::ok_result();
 }

@@ -61,6 +61,21 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(gms_platform_sdl PUBLIC gms_glad)
 endif()
 gms_apply_compiler_options(gms_platform_sdl)
+if(EMSCRIPTEN)
+    target_sources(gms_platform_sdl PRIVATE src/platform/dialog_web.cpp)
+elseif(WIN32)
+    target_sources(gms_platform_sdl PRIVATE src/platform/dialog_win32.cpp)
+elseif(APPLE)
+    enable_language(OBJCXX)
+    target_sources(gms_platform_sdl PRIVATE src/platform/dialog_cocoa.mm)
+    set_target_properties(gms_platform_sdl PROPERTIES OBJCXX_STANDARD 20)
+    target_link_libraries(gms_platform_sdl PRIVATE "-framework AppKit")
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+    target_sources(gms_platform_sdl PRIVATE src/platform/dialog_gtk.cpp)
+    target_link_libraries(gms_platform_sdl PRIVATE PkgConfig::GTK3)
+endif()
 
 # ---------------------------------------------------------------------------
 # gms_wad: Multi-version WAD 8-17 IFF parser, FormatProfile, asset decoders
@@ -286,6 +301,10 @@ else()
     add_executable(gmsrunner
         "${GMS_SRC_DIR}/apps/desktop/main_desktop.cpp"
     )
+    if(WIN32)
+        enable_language(RC)
+        target_sources(gmsrunner PRIVATE src/platform/dialog_win32.rc)
+    endif()
     target_link_libraries(gmsrunner PRIVATE
         gms_platform_sdl
         gms_runtime

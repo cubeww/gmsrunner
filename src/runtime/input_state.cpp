@@ -72,13 +72,19 @@ Result<InputReplay> InputReplay::load_json(const std::filesystem::path& path) {
 }
 
 void InputState::clear_all() {
+    clear_io();
+    unset_key_map();
+    virtual_keys_.clear();
+    for (auto& g : gamepads_) g = GamepadSlotState{};
+}
+
+void InputState::clear_io() {
     key_down_.fill(false);
     key_pressed_.fill(false);
     key_released_.fill(false);
     queued_key_down_.fill(false);
     queued_key_up_.fill(false);
     raw_key_down_.fill(false);
-    unset_key_map();
     frame_pressed_list_.clear();
     frame_released_list_.clear();
     mb_down_.fill(false);
@@ -94,8 +100,6 @@ void InputState::clear_all() {
     last_mb_ = 0;
     queued_wheel_y_ = 0.0f;
     wheel_y_ = 0.0f;
-    virtual_keys_.clear();
-    for (auto& g : gamepads_) g = GamepadSlotState{};
 }
 
 void InputState::unset_key_map() noexcept {

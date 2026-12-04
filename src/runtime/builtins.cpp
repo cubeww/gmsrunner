@@ -57,6 +57,67 @@ inline GameRuntime* rt(Vm& vm) noexcept {
     return static_cast<GameRuntime*>(vm.user_data());
 }
 
+std::string hash_to_newline(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1u < s.size() && s[i + 1u] == '#') {
+            out.push_back('#');
+            ++i;
+        } else if (s[i] == '#') {
+            out.push_back('\n');
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+template<DialogKind Kind, bool Async = false, bool Numeric = false>
+RValue bi_dialog(Vm& vm, YYObjectBase*, YYObjectBase*, const RValue* args, std::size_t argc) {
+    auto* runtime = rt(vm);
+    if (!runtime) return RValue::make_undefined();
+    DialogRequest request;
+    request.kind = Kind;
+    request.prompt = argc ? args[0].to_gml_string() : "";
+    if constexpr (Kind == DialogKind::Choice) {
+        for (std::size_t i = 0; i < request.buttons.size(); ++i) {
+            request.buttons[i] = i + 1 < argc ? args[i + 1].to_gml_string() : "";
+        }
+        if (request.buttons == std::array<std::string, 3>{}) request.buttons[0] = "OK";
+    } else if constexpr (Kind == DialogKind::Question) {
+        request.buttons = {"Yes", "No", ""};
+    } else if constexpr (Kind == DialogKind::Input) {
+        request.buttons = {"OK", "Cancel", ""};
+        if (argc > 1) request.initial = args[1].to_gml_string();
+    }
+    if (!runtime->game_data().profile.is_gms2) {
+        if constexpr (Kind == DialogKind::Input) request.initial = hash_to_newline(request.initial);
+        if constexpr (Kind == DialogKind::Message || Kind == DialogKind::Question) request.prompt = hash_to_newline(request.prompt);
+    }
+    auto& host = runtime->window_bridge();
+    if constexpr (Kind == DialogKind::Error) log_error("gml", request.prompt);
+    if constexpr (Kind == DialogKind::Message) {
+        if (!host.show_dialog) vm.emit_debug_message(request.prompt);
+    }
+    if constexpr (Async) {
+        runtime->input().clear_io();
+        return RValue::make_real(runtime->queue_dialog(std::move(request)));
+    }
+    DialogReply reply;
+    if (host.show_dialog) reply = host.show_dialog(request);
+    else if constexpr (Kind == DialogKind::Input) reply = {1, request.initial};
+    runtime->input().clear_io();
+    if constexpr (Kind == DialogKind::Error) {
+        if (argc > 1 && args[1].as_bool()) vm.request_game_end();
+    }
+    if constexpr (Kind == DialogKind::Question) return RValue::make_bool(reply.button == 1);
+    if constexpr (Kind == DialogKind::Choice) return RValue::make_real(reply.button);
+    if constexpr (Numeric) return RValue::make_real(std::strtod(reply.text.c_str(), nullptr));
+    if constexpr (Kind == DialogKind::Input) return RValue::make_string(std::move(reply.text));
+    return RValue::make_undefined();
+}
+
 inline InstanceObject* as_inst(YYObjectBase* obj) noexcept {
     return (obj != nullptr && obj->object_kind() == ObjectKind::Instance)
         ? static_cast<InstanceObject*>(obj) : nullptr;
@@ -6993,7 +7054,7 @@ void register_system_builtins(GameRuntime& runtime) {
         auto* r = rt(v); return RValue::make_bool(r && r->input().mouse_wheel_down());
     });
     vm.register_builtin("io_clear", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
-        if (auto* r = rt(v)) r->input().clear_all(); return RValue::make_undefined();
+        if (auto* r = rt(v)) r->input().clear_io(); return RValue::make_undefined();
     });
     vm.register_builtin("io_handle", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_undefined(); });
     vm.register_builtin("clipboard_has_text", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) {
@@ -7557,21 +7618,7 @@ void register_system_builtins(GameRuntime& runtime) {
         return RValue::make_string(std::string(1u, ch));
     });
     vm.register_builtin("string_hash_to_newline", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
-        if (n < 1u) return RValue::make_string("");
-        const std::string s = a[0].to_gml_string();
-        std::string out;
-        out.reserve(s.size());
-        for (std::size_t i = 0; i < s.size(); ++i) {
-            if (s[i] == '\\' && i + 1u < s.size() && s[i + 1u] == '#') {
-                out.push_back('#');
-                ++i;
-            } else if (s[i] == '#') {
-                out.push_back('\n');
-            } else {
-                out.push_back(s[i]);
-            }
-        }
-        return RValue::make_string(std::move(out));
+        return RValue::make_string(n ? hash_to_newline(a[0].to_gml_string()) : "");
     });
 
     // Dynamic variable inspection (legacy GM8/GMS1)
@@ -7606,29 +7653,17 @@ void register_system_builtins(GameRuntime& runtime) {
     vm.register_builtin("code_is_compiled", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_bool(false); });
     vm.register_builtin("parameter_count", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_real(0.0); });
     vm.register_builtin("parameter_string", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_string(""); });
-    vm.register_builtin("show_message", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
-        if (n >= 1u) v.emit_debug_message(a[0].to_gml_string());
-        return RValue::make_undefined();
-    });
-    vm.register_builtin("show_message_async", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
-        if (n >= 1u) v.emit_debug_message(a[0].to_gml_string());
-        return RValue::make_real(-1.0);
-    });
-    vm.register_builtin("show_question", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_bool(false); });
-    vm.register_builtin("show_error", [](Vm& v, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
-        const std::string msg = (n >= 1u) ? a[0].to_gml_string() : "GML error";
-        log_error("gml", msg);
-        if (n >= 2u && a[1].as_bool()) v.request_game_end();
-        return RValue::make_undefined();
-    });
+    vm.register_builtin("show_message", bi_dialog<DialogKind::Message>);
+    vm.register_builtin("show_message_async", bi_dialog<DialogKind::Message, true>);
+    vm.register_builtin("show_message_ext", bi_dialog<DialogKind::Choice>);
+    vm.register_builtin("show_question", bi_dialog<DialogKind::Question>);
+    vm.register_builtin("show_question_async", bi_dialog<DialogKind::Question, true>);
+    vm.register_builtin("show_error", bi_dialog<DialogKind::Error>);
+    vm.register_builtin("get_string", bi_dialog<DialogKind::Input>);
+    vm.register_builtin("get_integer", bi_dialog<DialogKind::Input, false, true>);
+    vm.register_builtin("get_string_async", bi_dialog<DialogKind::Input, true>);
+    vm.register_builtin("get_integer_async", bi_dialog<DialogKind::Input, true, true>);
     vm.register_builtin("show_debug_overlay", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_undefined(); });
-    vm.register_builtin("get_string", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
-        return RValue::make_string(n >= 2u ? a[1].to_gml_string() : std::string());
-    });
-    vm.register_builtin("get_string_async", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_real(-1.0); });
-    vm.register_builtin("get_integer", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue* a, std::size_t n) {
-        return RValue::make_real(n >= 2u ? a[1].as_real() : 0.0);
-    });
     vm.register_builtin("get_open_filename", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_string(""); });
     vm.register_builtin("get_save_filename", [](Vm&, YYObjectBase*, YYObjectBase*, const RValue*, std::size_t) { return RValue::make_string(""); });
 
